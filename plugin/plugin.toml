@@ -1,0 +1,7 @@
+schema = 1
+id = "sidebar-app"
+name = "Sidebar Kanban (Rune)"
+version = "0.1.0"
+description = "Standalone native Rune Kanban sidebar docked to Tern with zero panes in sessions."
+icon = "kanban"
+window = "window.luau"

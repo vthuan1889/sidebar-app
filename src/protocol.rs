@@ -255,6 +255,8 @@ pub struct SessionInfo {
     pub status: ItemStatus,
     #[serde(default)]
     pub tabs: Vec<TabInfo>,
+    #[serde(default)]
+    pub dormant: bool,
 }
 
 impl SessionInfo {
@@ -335,6 +337,11 @@ pub enum BridgeToApp {
         skey: String,
         stage: GroupId,
     },
+    SessionRenamed {
+        old_skey: String,
+        new_skey: String,
+        new_name: String,
+    },
     Shutdown,
 }
 
@@ -373,6 +380,10 @@ pub enum AppToBridge {
     },
     RenameSession {
         session_id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        old_skey: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        old_name: Option<String>,
     },
     CloseSession {
         session_id: u64,
@@ -380,6 +391,10 @@ pub enum AppToBridge {
     NewTab {
         host_id: u64,
         session_id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_name: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         cwd: Option<String>,
         omp: bool,
@@ -453,6 +468,7 @@ mod tests {
                     status: ItemStatus::Working,
                     panes: vec![],
                 }],
+                dormant: false,
             }],
             focused_pane: Some(300),
             focused_tab: Some(200),
@@ -476,5 +492,59 @@ mod tests {
         assert!(raw.contains("\"type\":\"set_dock_css\""));
         let back: AppToBridge = serde_json::from_str(&raw).unwrap();
         assert_eq!(cmd, back);
+    }
+
+    #[test]
+    fn roundtrip_dormant_and_session_rename_messages() {
+        let renamed: BridgeToApp = serde_json::from_str(
+            r#"{"type":"session_renamed","old_skey":"local::A","new_skey":"local::B","new_name":"B"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            renamed,
+            BridgeToApp::SessionRenamed {
+                old_skey: "local::A".into(),
+                new_skey: "local::B".into(),
+                new_name: "B".into(),
+            }
+        );
+
+        let nt_resurrect = AppToBridge::NewTab {
+            host_id: 0,
+            session_id: 0,
+            host_name: Some("local".into()),
+            session_name: Some("work".into()),
+            cwd: Some("D:\\proj".into()),
+            omp: true,
+        };
+        let nt_raw = serde_json::to_string(&nt_resurrect).unwrap();
+        assert_eq!(serde_json::from_str::<AppToBridge>(&nt_raw).unwrap(), nt_resurrect);
+
+        let nt_live: AppToBridge =
+            serde_json::from_str(r#"{"type":"new_tab","host_id":1,"session_id":9,"omp":false}"#)
+                .unwrap();
+        assert_eq!(
+            nt_live,
+            AppToBridge::NewTab {
+                host_id: 1,
+                session_id: 9,
+                host_name: None,
+                session_name: None,
+                cwd: None,
+                omp: false,
+            }
+        );
+
+        let ren = AppToBridge::RenameSession {
+            session_id: 0,
+            old_skey: Some("local::A".into()),
+            old_name: Some("A".into()),
+        };
+        let ren_raw = serde_json::to_string(&ren).unwrap();
+        assert_eq!(serde_json::from_str::<AppToBridge>(&ren_raw).unwrap(), ren);
+
+        let sess: SessionInfo =
+            serde_json::from_str(r#"{"id":1,"name":"S","host_id":1}"#).unwrap();
+        assert!(!sess.dormant);
     }
 }

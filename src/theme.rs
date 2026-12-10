@@ -40,6 +40,11 @@ pub struct ThemeColors {
     pub read_bg: Color,
     pub mark_fg: Color,
     pub mark_bg: Color,
+    pub empty_sess_bg: Color,
+    pub empty_sess_hover: Color,
+    pub empty_sess_border: Color,
+    pub empty_sess_bar: Color,
+    pub empty_sess_text: Color,
 }
 
 fn c(hex: &str) -> Color {
@@ -86,6 +91,11 @@ impl ThemeColors {
                 read_bg: c("#7dd387").alpha(0.09),
                 mark_fg: c("#ff6b6b"),
                 mark_bg: c("#ff6b6b").alpha(0.17),
+                empty_sess_bg: c("#181a22"),
+                empty_sess_hover: c("#20232e"),
+                empty_sess_border: Color::WHITE.alpha(0.11),
+                empty_sess_bar: c("#646b7d").alpha(0.55),
+                empty_sess_text: c("#8e95a6"),
             }
         } else {
             Self {
@@ -125,6 +135,11 @@ impl ThemeColors {
                 read_bg: c("#89d281").alpha(0.10),
                 mark_fg: c("#cf222e"),
                 mark_bg: c("#ff6b6b").alpha(0.16),
+                empty_sess_bg: c("#e6e9f0").alpha(0.75),
+                empty_sess_hover: c("#dfe3ec"),
+                empty_sess_border: c("#c5cbd8"),
+                empty_sess_bar: c("#949cad").alpha(0.65),
+                empty_sess_text: c("#636b7d"),
             }
         }
     }

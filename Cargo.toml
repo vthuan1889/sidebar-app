@@ -1,3 +1,7 @@
+[workspace]
+members = [".", "agy-hook"]
+default-members = [".", "agy-hook"]
+
 [package]
 name = "tern-sidebar"
 version = "0.1.0"

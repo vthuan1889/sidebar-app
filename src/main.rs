@@ -415,10 +415,18 @@ fn poll_state(s: &mut AppState, t: f64, tx: &mut Tx) -> bool {
                     s.sync_dock_css_and_window();
                 }
                 BridgeToApp::AssignSessionStage { skey, stage } => {
+                    s.clear_closing(&skey);
                     s.persisted.groups.insert(skey.clone(), stage);
                     s.persisted.manual_groups.insert(skey, true);
                     s.save();
                     s.emit_chrome_summary();
+                }
+                BridgeToApp::SessionRenamed {
+                    old_skey,
+                    new_skey,
+                    new_name,
+                } => {
+                    s.rename_saved_session(&old_skey, &new_skey, &new_name);
                 }
                 BridgeToApp::Shutdown => {
                     s.quit_requested = true;

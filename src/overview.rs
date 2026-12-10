@@ -68,13 +68,16 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         )
         .child(
             pill_chip(
-                format!("{} sessions", s.snapshot.sessions.len()),
+                {
+                    let total_sessions = s.all_sessions().len();
+                    format!("{total_sessions} sessions")
+                },
                 t.text_secondary,
                 t.chip_muted_bg,
             )
             .help(format!(
                 "Tổng {} session trên tất cả host",
-                s.snapshot.sessions.len()
+                s.all_sessions().len()
             )),
         );
 
@@ -268,6 +271,15 @@ fn build_overview_card(
     let skey = sess.skey.clone();
     let is_remote = sess.info.host_kind == "remote";
     let is_cur = sess.info.current;
+    let is_empty = sess.info.tabs.is_empty();
+    let is_dormant = sess.info.dormant;
+    let host_name_opt = Some(if sess.info.host_name.is_empty() {
+        "local".to_string()
+    } else {
+        sess.info.host_name.clone()
+    });
+    let sess_name = sess.info.name.clone();
+    let saved_cwd = s.saved_cwd(&skey);
 
     let mut head = row()
         .w_full()
@@ -280,6 +292,7 @@ fn build_overview_card(
                 .py(1.0)
                 .radius(4.0)
                 .center()
+                .opacity(if is_empty { 0.72 } else { 1.0 })
                 .fill(if is_remote { t.host_remote_bg } else { t.host_local_bg })
                 .child(
                     text(if sess.info.host_name.is_empty() {
@@ -293,8 +306,8 @@ fn build_overview_card(
         )
         .child(
             text(sess.info.name.clone())
-                .font(TextStyle::new(11.5, 600.0))
-                .color(t.text)
+                .font(if is_empty { TextStyle::new(11.5, 500.0) } else { TextStyle::new(11.5, 600.0) })
+                .color(if is_empty { t.empty_sess_text } else { t.text })
                 .truncate()
                 .min_w(0.0)
                 .grow(1.0),
@@ -303,26 +316,40 @@ fn build_overview_card(
     if let Some(badge) = status_pill(sess.info.status, s.pulse_on, t) {
         head = head.child(badge);
     }
-    head = head.child(
-        row()
-            .key(format!("ov-add-tab-{sid}"))
+    let add_btn = {
+        let h_btn = host_name_opt.clone();
+        let n_btn = sess_name.clone();
+        let c_btn = saved_cwd.clone();
+        let base = row()
+            .key(format!("ov-add-tab-{skey}"))
             .size(18.0, 18.0)
             .radius(4.0)
             .center()
             .cursor(Cursor::Pointer)
-            .group_opacity(0.35, 1.0)
-            .hover_fill(t.surface_active)
-            .help("Tạo tab mới trong session")
             .on_press_tx(move |s: &mut AppState, _tx: &mut Tx| {
                 s.send(AppToBridge::NewTab {
                     host_id: hid,
                     session_id: sid,
-                    cwd: None,
+                    host_name: h_btn.clone(),
+                    session_name: Some(n_btn.clone()),
+                    cwd: c_btn.clone(),
                     omp: false,
                 });
-            })
-            .child(icons::svg(&icons::PLUS, 11.0, t.text_secondary)),
-    );
+            });
+        if is_empty {
+            base.fill(t.accent.alpha(0.12))
+                .border(1.0, t.accent.alpha(0.28))
+                .hover_fill(t.accent.alpha(0.24))
+                .help("Mở tab mới")
+                .child(icons::svg(&icons::PLUS, 11.0, t.accent))
+        } else {
+            base.group_opacity(0.35, 1.0)
+                .hover_fill(t.surface_active)
+                .help("Tạo tab mới trong session")
+                .child(icons::svg(&icons::PLUS, 11.0, t.text_secondary))
+        }
+    };
+    head = head.child(add_btn);
 
     let (rim_t, rim_b) = if is_cur {
         (stage_c.alpha(0.65), stage_c.alpha(0.45))
@@ -330,29 +357,46 @@ fn build_overview_card(
         (t.rim_top, t.rim_bottom)
     };
 
-    let mut card = col()
-        .key(format!("ov-card-{sid}"))
+    let mut card_base = col()
+        .key(format!("ov-card-{skey}"))
         .w_full()
         .min_w(0.0)
         .padding(8.0)
         .gap(5.0)
         .radius(8.0)
         .hover_group()
-        .cursor(Cursor::Pointer)
-        .fill(if is_cur { stage_c.alpha(0.14) } else { t.surface })
-        .border_gradient(1.0, rim_t, rim_b)
-        .shadow(2.0, 8.0, t.shadow_card)
-        .hover_fill(if is_cur { stage_c.alpha(0.20) } else { t.surface_hover })
+        .cursor(Cursor::Pointer);
+    card_base = if is_empty {
+        card_base
+            .fill(if is_cur { stage_c.alpha(0.11) } else { t.empty_sess_bg })
+            .border(1.0, if is_cur { stage_c.alpha(0.35) } else { t.empty_sess_border })
+            .hover_fill(if is_cur { stage_c.alpha(0.17) } else { t.empty_sess_hover })
+    } else {
+        card_base
+            .fill(if is_cur { stage_c.alpha(0.14) } else { t.surface })
+            .border_gradient(1.0, rim_t, rim_b)
+            .shadow(2.0, 8.0, t.shadow_card)
+            .hover_fill(if is_cur { stage_c.alpha(0.20) } else { t.surface_hover })
+    };
+
+    let mut card = card_base
         .on_press_tx(move |s: &mut AppState, _tx: &mut Tx| {
-            s.send(AppToBridge::FocusSession { host_id: hid, session_id: sid });
+            if !is_dormant {
+                s.send(AppToBridge::FocusSession { host_id: hid, session_id: sid });
+            }
         })
         .on_secondary_press({
             let sk = skey.clone();
             let cur_grp = sess.group;
+            let locked = sess.info.locked;
+            let host_opt = host_name_opt.clone();
+            let sname = sess_name.clone();
+            let scwd = saved_cwd.clone();
             move |_s: &mut AppState, press: PointerPress, tx: &mut Tx| {
                 let mut menu = PopupMenu::new()
                     .item(PopupItem::new("new_tab", "New tab"))
                     .item(PopupItem::new("new_omp", "New tab omp"))
+                    .item(PopupItem::new("rename", "Rename"))
                     .separator();
                 for g in GroupId::ALL {
                     menu = menu.item(
@@ -360,13 +404,46 @@ fn build_overview_card(
                             .checked(g == cur_grp),
                     );
                 }
+                if is_dormant {
+                    menu = menu.separator().item(PopupItem::new("close", "Xóa session"));
+                } else if !locked {
+                    menu = menu.separator().item(PopupItem::new("close", "Close session"));
+                }
                 let sk_move = sk.clone();
+                let h_act = host_opt.clone();
+                let n_act = sname.clone();
+                let c_act = scwd.clone();
                 tx.popup_menu(menu, press, move |s: &mut AppState, picked, _| {
                     let Some(act) = picked else { return };
                     if act == "new_tab" {
-                        s.send(AppToBridge::NewTab { host_id: hid, session_id: sid, cwd: None, omp: false });
+                        s.send(AppToBridge::NewTab {
+                            host_id: hid,
+                            session_id: sid,
+                            host_name: h_act.clone(),
+                            session_name: Some(n_act.clone()),
+                            cwd: c_act.clone(),
+                            omp: false,
+                        });
                     } else if act == "new_omp" {
-                        s.send(AppToBridge::NewTab { host_id: hid, session_id: sid, cwd: None, omp: true });
+                        s.send(AppToBridge::NewTab {
+                            host_id: hid,
+                            session_id: sid,
+                            host_name: h_act.clone(),
+                            session_name: Some(n_act.clone()),
+                            cwd: c_act.clone(),
+                            omp: true,
+                        });
+                    } else if act == "rename" {
+                        s.send(AppToBridge::RenameSession {
+                            session_id: sid,
+                            old_skey: Some(sk_move.clone()),
+                            old_name: Some(n_act.clone()),
+                        });
+                    } else if act == "close" {
+                        s.remove_saved_session(&sk_move);
+                        if !is_dormant {
+                            s.send(AppToBridge::CloseSession { session_id: sid });
+                        }
                     } else if let Some(gid) = act.strip_prefix("mv:").and_then(GroupId::from_str_id) {
                         s.move_session_to(&sk_move, gid, None);
                     }

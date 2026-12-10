@@ -45,6 +45,15 @@ impl Default for BadgeVis {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedSession {
+    pub host_name: String,
+    pub host_kind: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_cwd: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PersistedState {
     #[serde(default = "yes")]
@@ -61,6 +70,8 @@ pub struct PersistedState {
     pub manual_groups: HashMap<String, bool>,
     #[serde(default)]
     pub session_order: HashMap<String, f64>,
+    #[serde(default)]
+    pub saved_sessions: HashMap<String, SavedSession>,
     #[serde(default)]
     pub fold_groups: HashMap<GroupId, bool>,
     #[serde(default)]
@@ -91,6 +102,7 @@ impl Default for PersistedState {
             groups: HashMap::new(),
             manual_groups: HashMap::new(),
             session_order: HashMap::new(),
+            saved_sessions: HashMap::new(),
             fold_groups: HashMap::new(),
             fold_sessions: HashMap::new(),
             fold_tabs: HashMap::new(),
@@ -213,6 +225,7 @@ pub struct AppState {
     pub quit_requested: bool,
     last_sent_dock: Option<(bool, Side, u32, bool)>,
     last_sent_chrome_fp: String,
+    closing_skeys: HashMap<String, std::time::Instant>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -260,6 +273,7 @@ impl Default for AppState {
             quit_requested: false,
             last_sent_dock: None,
             last_sent_chrome_fp: String::new(),
+            closing_skeys: HashMap::new(),
         }
     }
 }
@@ -360,16 +374,174 @@ impl AppState {
         if let Some(f) = &self.on_snapshot_diag {
             f(self.snapshot.sessions.len());
         }
-        let changed = self.apply_auto_promotion();
+        let live_skeys: HashSet<String> = self.snapshot.sessions.iter().map(SessionInfo::skey).collect();
+        let ttl = std::time::Duration::from_secs(3);
+        self.closing_skeys
+            .retain(|k, inst| inst.elapsed() < ttl && live_skeys.contains(k));
+
+        let mut changed = false;
+        for s in &self.snapshot.sessions {
+            if s.name == "Kanban Tổng quan" && s.host_kind == "local" {
+                continue;
+            }
+            let skey = s.skey();
+            if self.closing_skeys.contains_key(&skey) {
+                continue;
+            }
+            let host_name = if s.host_name.is_empty() {
+                "local".to_string()
+            } else {
+                s.host_name.clone()
+            };
+            let host_kind = if s.host_kind.is_empty() {
+                "local".to_string()
+            } else {
+                s.host_kind.clone()
+            };
+            let live_cwd = best_session_cwd(s);
+            let prev_cwd = self
+                .persisted
+                .saved_sessions
+                .get(&skey)
+                .and_then(|x| x.last_cwd.clone());
+            let entry = SavedSession {
+                host_name,
+                host_kind,
+                name: s.name.clone(),
+                last_cwd: live_cwd.or(prev_cwd),
+            };
+            if self.persisted.saved_sessions.get(&skey) != Some(&entry) {
+                self.persisted.saved_sessions.insert(skey, entry);
+                changed = true;
+            }
+        }
+
+        if self.apply_auto_promotion() {
+            changed = true;
+        }
         if changed {
             self.save();
         }
         self.emit_chrome_summary();
     }
 
+    pub fn clear_closing(&mut self, skey: &str) {
+        self.closing_skeys.remove(skey);
+    }
+
+    pub fn saved_cwd(&self, skey: &str) -> Option<String> {
+        self.persisted
+            .saved_sessions
+            .get(skey)
+            .and_then(|x| x.last_cwd.clone())
+    }
+
+    pub fn all_sessions(&self) -> Vec<SessionInfo> {
+        let mut out = self.snapshot.sessions.clone();
+        let live_skeys: HashSet<String> = out.iter().map(SessionInfo::skey).collect();
+        for (skey, saved) in &self.persisted.saved_sessions {
+            if live_skeys.contains(skey) {
+                continue;
+            }
+            let host = self
+                .snapshot
+                .hosts
+                .iter()
+                .find(|h| h.name == saved.host_name)
+                .or_else(|| {
+                    if saved.host_name == "local" {
+                        self.snapshot.hosts.iter().find(|h| h.kind == "local")
+                    } else {
+                        None
+                    }
+                });
+            let (host_id, host_state, host_kind) = match host {
+                Some(h) => (h.id, h.state.clone(), h.kind.clone()),
+                None => (0, "disconnected".to_string(), saved.host_kind.clone()),
+            };
+            out.push(SessionInfo {
+                id: 0,
+                name: saved.name.clone(),
+                host_id,
+                host_name: saved.host_name.clone(),
+                host_kind,
+                host_state,
+                current: false,
+                locked: false,
+                busy: false,
+                status: ItemStatus::None,
+                tabs: Vec::new(),
+                dormant: true,
+            });
+        }
+        out
+    }
+
+    pub fn remove_saved_session(&mut self, skey: &str) {
+        self.closing_skeys
+            .insert(skey.to_string(), std::time::Instant::now());
+        self.persisted.saved_sessions.remove(skey);
+        self.persisted.groups.remove(skey);
+        self.persisted.manual_groups.remove(skey);
+        self.persisted.session_order.remove(skey);
+        self.persisted.fold_sessions.remove(skey);
+        self.save();
+        self.emit_chrome_summary();
+    }
+
+    pub fn rename_saved_session(&mut self, old_skey: &str, new_skey: &str, new_name: &str) {
+        self.closing_skeys.remove(new_skey);
+        if old_skey == new_skey {
+            if let Some(ent) = self.persisted.saved_sessions.get_mut(new_skey)
+                && ent.name != new_name
+            {
+                ent.name = new_name.to_string();
+                self.save();
+                self.emit_chrome_summary();
+            }
+            return;
+        }
+        if let Some(mut ent) = self.persisted.saved_sessions.remove(old_skey) {
+            ent.name = new_name.to_string();
+            self.persisted.saved_sessions.insert(new_skey.to_string(), ent);
+        } else {
+            let host_prefix = new_skey.split("::").next().unwrap_or("local").to_string();
+            let host_kind = self
+                .snapshot
+                .hosts
+                .iter()
+                .find(|h| h.name == host_prefix)
+                .map(|h| h.kind.clone())
+                .unwrap_or_else(|| "local".to_string());
+            self.persisted.saved_sessions.insert(
+                new_skey.to_string(),
+                SavedSession {
+                    host_name: host_prefix,
+                    host_kind,
+                    name: new_name.to_string(),
+                    last_cwd: None,
+                },
+            );
+        }
+        if let Some(v) = self.persisted.groups.remove(old_skey) {
+            self.persisted.groups.insert(new_skey.to_string(), v);
+        }
+        if let Some(v) = self.persisted.manual_groups.remove(old_skey) {
+            self.persisted.manual_groups.insert(new_skey.to_string(), v);
+        }
+        if let Some(v) = self.persisted.session_order.remove(old_skey) {
+            self.persisted.session_order.insert(new_skey.to_string(), v);
+        }
+        if let Some(v) = self.persisted.fold_sessions.remove(old_skey) {
+            self.persisted.fold_sessions.insert(new_skey.to_string(), v);
+        }
+        self.save();
+        self.emit_chrome_summary();
+    }
+
     pub fn apply_auto_promotion(&mut self) -> bool {
         let mut changed = false;
-        for s in &self.snapshot.sessions {
+        for s in self.all_sessions() {
             let skey = s.skey();
             let manual = self.persisted.manual_groups.get(&skey).copied().unwrap_or(false);
             let cur = self.persisted.groups.get(&skey).copied();
@@ -377,7 +549,7 @@ impl AppState {
                 self.persisted.groups.insert(skey.clone(), GroupId::Todo);
                 changed = true;
             }
-            if !manual {
+            if !s.dormant && !manual {
                 let effective = cur.unwrap_or(GroupId::Todo);
                 if effective == GroupId::Todo && (s.busy || s.status == ItemStatus::Working) {
                     self.persisted.groups.insert(skey, GroupId::Doing);
@@ -410,7 +582,7 @@ impl AppState {
             );
         }
 
-        for s in &self.snapshot.sessions {
+        for s in &self.all_sessions() {
             let skey = s.skey();
             let group = self.persisted.groups.get(&skey).copied().unwrap_or(GroupId::Todo);
             if let Some(gc) = counts.get_mut(&group) {
@@ -464,7 +636,9 @@ impl AppState {
                         lb.cmp(&la)
                     })
                     .then_with(|| a.info.host_name.cmp(&b.info.host_name))
+                    .then_with(|| a.info.dormant.cmp(&b.info.dormant))
                     .then_with(|| a.info.id.cmp(&b.info.id))
+                    .then_with(|| a.info.name.cmp(&b.info.name))
             });
             for (idx, item) in list.iter_mut().enumerate() {
                 item.pos = idx + 1;
@@ -770,6 +944,36 @@ impl AppState {
     }
 }
 
+fn best_session_cwd(s: &SessionInfo) -> Option<String> {
+    let non_empty = |opt: &Option<String>| opt.as_ref().filter(|c| !c.trim().is_empty()).cloned();
+    if let Some(active_tab) = s.tabs.iter().find(|t| t.active) {
+        if let Some(focused_pane) = active_tab.panes.iter().find(|p| p.focused)
+            && let Some(c) = non_empty(&focused_pane.cwd)
+        {
+            return Some(c);
+        }
+        if let Some(c) = non_empty(&active_tab.cwd) {
+            return Some(c);
+        }
+        for p in &active_tab.panes {
+            if let Some(c) = non_empty(&p.cwd) {
+                return Some(c);
+            }
+        }
+    }
+    for t in &s.tabs {
+        if let Some(c) = non_empty(&t.cwd) {
+            return Some(c);
+        }
+        for p in &t.panes {
+            if let Some(c) = non_empty(&p.cwd) {
+                return Some(c);
+            }
+        }
+    }
+    None
+}
+
 fn session_matches_query(s: &SessionInfo, q: &str) -> bool {
     if s.name.to_lowercase().contains(q) || s.host_name.to_lowercase().contains(q) {
         return true;
@@ -1001,6 +1205,7 @@ pub fn make_demo_snapshot() -> TernSnapshot {
                     }],
                 },
             ],
+            dormant: false,
         },
         SessionInfo {
             id: 102,
@@ -1044,6 +1249,7 @@ pub fn make_demo_snapshot() -> TernSnapshot {
                     status: ItemStatus::Unread,
                 }],
             }],
+            dormant: false,
         },
         SessionInfo {
             id: 103,
@@ -1087,6 +1293,7 @@ pub fn make_demo_snapshot() -> TernSnapshot {
                     status: ItemStatus::Working,
                 }],
             }],
+            dormant: false,
         },
         SessionInfo {
             id: 104,
@@ -1130,6 +1337,7 @@ pub fn make_demo_snapshot() -> TernSnapshot {
                     status: ItemStatus::Read,
                 }],
             }],
+            dormant: false,
         },
         SessionInfo {
             id: 105,
@@ -1143,6 +1351,7 @@ pub fn make_demo_snapshot() -> TernSnapshot {
             busy: false,
             status: ItemStatus::None,
             tabs: vec![],
+            dormant: false,
         },
     ];
     TernSnapshot {
@@ -1240,5 +1449,303 @@ mod tests {
         st.persisted.hide_empty = true;
         assert!(st.is_group_hidden(GroupId::Stuck, 0));
         assert!(!st.is_group_hidden(GroupId::Doing, 2));
+    }
+
+    #[test]
+    fn agy_agent_panes_counted_in_groups_attention_and_chrome() {
+        let mut st = AppState::default();
+        let make_agy_pane = |id: u64, title: &str, status: ItemStatus| PaneInfo {
+            id,
+            title: title.into(),
+            subtitle: if status == ItemStatus::Waiting {
+                Some("chờ trả lời".into())
+            } else {
+                None
+            },
+            program: "powershell.exe".into(),
+            kind: "terminal".into(),
+            cwd: Some(r"D:\Dev\proj".into()),
+            focused: false,
+            busy: status == ItemStatus::Working,
+            floating: false,
+            is_agent: true,
+            agent_kind: Some("agy".into()),
+            agent_state: Some(match status {
+                ItemStatus::Working => "working".into(),
+                ItemStatus::Waiting => "waiting_input".into(),
+                _ => "idle".into(),
+            }),
+            plan_pending: false,
+            unread: status == ItemStatus::Unread,
+            alert: false,
+            icon: "app-agy".into(),
+            status,
+        };
+
+        let snap = TernSnapshot {
+            hosts: vec![HostInfo {
+                id: 0,
+                name: "TT-PC-2".into(),
+                kind: "local".into(),
+                state: "connected".into(),
+                current: true,
+                rtt_ms: None,
+            }],
+            sessions: vec![SessionInfo {
+                id: 1,
+                name: "agy-work".into(),
+                host_id: 0,
+                host_name: "TT-PC-2".into(),
+                host_kind: "local".into(),
+                host_state: "connected".into(),
+                current: true,
+                locked: false,
+                busy: true,
+                status: ItemStatus::Working,
+                tabs: vec![
+                    TabInfo {
+                        id: 10,
+                        pos: 1,
+                        title: "Build Feature A".into(),
+                        name: None,
+                        cwd: Some(r"D:\Dev\proj".into()),
+                        active: true,
+                        busy: true,
+                        icon: "app-agy".into(),
+                        has_agent: true,
+                        status: ItemStatus::Working,
+                        panes: vec![make_agy_pane(100, "Build Feature A", ItemStatus::Working)],
+                    },
+                    TabInfo {
+                        id: 11,
+                        pos: 2,
+                        title: "Clarify Schema".into(),
+                        name: None,
+                        cwd: Some(r"D:\Dev\proj".into()),
+                        active: false,
+                        busy: false,
+                        icon: "app-agy".into(),
+                        has_agent: true,
+                        status: ItemStatus::Waiting,
+                        panes: vec![make_agy_pane(101, "Clarify Schema", ItemStatus::Waiting)],
+                    },
+                    TabInfo {
+                        id: 12,
+                        pos: 3,
+                        title: "Refactor Auth".into(),
+                        name: None,
+                        cwd: Some(r"D:\Dev\proj".into()),
+                        active: false,
+                        busy: false,
+                        icon: "app-agy".into(),
+                        has_agent: true,
+                        status: ItemStatus::Unread,
+                        panes: vec![make_agy_pane(102, "Refactor Auth", ItemStatus::Unread)],
+                    },
+                ],
+                dormant: false,
+            }],
+            focused_pane: Some(100),
+            focused_tab: Some(10),
+            focused_session: Some(1),
+            theme_dark: true,
+        };
+
+        st.apply_snapshot(snap);
+        let (_, counts) = st.grouped_sessions("");
+        let gc = &counts[&GroupId::Doing];
+        assert_eq!(gc.total, 3);
+        assert_eq!(gc.running, 1);
+        assert_eq!(gc.waiting, 1);
+        assert_eq!(gc.unread, 1);
+        assert_eq!(gc.idle, 2);
+
+        let att = st.collect_attention();
+        assert_eq!(att.waiting.len(), 1);
+        assert_eq!(att.waiting[0].tab_title, "Clarify Schema");
+        assert_eq!(att.waiting[0].detail, "chờ trả lời");
+        assert!(!att.waiting[0].is_plan);
+        assert_eq!(att.unread.len(), 1);
+        assert_eq!(att.unread[0].tab_title, "Refactor Auth");
+
+        st.emit_chrome_summary();
+        assert!(st.last_sent_chrome_fp.contains("1:1:1:3"));
+        assert!(st.last_sent_chrome_fp.contains("Clarify Schema"));
+        assert!(st.last_sent_chrome_fp.contains("Refactor Auth"));
+    }
+
+    #[test]
+    fn dormant_session_preserved_when_removed_from_snapshot_with_last_cwd() {
+        let mut st = AppState::default();
+        // Historical stale group entry that was never seen live should not resurrect
+        st.persisted
+            .groups
+            .insert("TT-PC-2::NeverSeenLegacy".into(), GroupId::Review);
+
+        let snap = TernSnapshot {
+            hosts: vec![HostInfo {
+                id: 1,
+                name: "TT-PC-2".into(),
+                kind: "local".into(),
+                state: "connected".into(),
+                current: true,
+                rtt_ms: None,
+            }],
+            sessions: vec![SessionInfo {
+                id: 77,
+                name: "Work".into(),
+                host_id: 1,
+                host_name: "TT-PC-2".into(),
+                host_kind: "local".into(),
+                host_state: "connected".into(),
+                current: true,
+                locked: false,
+                busy: false,
+                status: ItemStatus::None,
+                tabs: vec![TabInfo {
+                    id: 700,
+                    pos: 1,
+                    title: "shell".into(),
+                    name: None,
+                    cwd: Some(r"D:\Developer\proj".into()),
+                    active: true,
+                    busy: false,
+                    icon: "terminal".into(),
+                    has_agent: false,
+                    status: ItemStatus::None,
+                    panes: vec![],
+                }],
+                dormant: false,
+            }],
+            focused_pane: None,
+            focused_tab: Some(700),
+            focused_session: Some(77),
+            theme_dark: true,
+        };
+        st.apply_snapshot(snap);
+        st.move_session_to("TT-PC-2::Work", GroupId::Review, Some(1));
+
+        // Now Tern removes the session after its last tab closes
+        let empty_snap = TernSnapshot {
+            hosts: vec![HostInfo {
+                id: 1,
+                name: "TT-PC-2".into(),
+                kind: "local".into(),
+                state: "connected".into(),
+                current: true,
+                rtt_ms: None,
+            }],
+            sessions: vec![],
+            focused_pane: None,
+            focused_tab: None,
+            focused_session: None,
+            theme_dark: true,
+        };
+        st.apply_snapshot(empty_snap);
+
+        let all = st.all_sessions();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].name, "Work");
+        assert!(all[0].dormant);
+        assert_eq!(all[0].id, 0);
+        assert!(all[0].tabs.is_empty());
+        assert_eq!(st.saved_cwd("TT-PC-2::Work").as_deref(), Some(r"D:\Developer\proj"));
+
+        let (grouped, _) = st.grouped_sessions("");
+        assert_eq!(grouped[&GroupId::Review].len(), 1);
+        assert_eq!(grouped[&GroupId::Review][0].skey, "TT-PC-2::Work");
+    }
+
+    #[test]
+    fn remove_saved_session_prevents_inflight_resurrection() {
+        let mut st = AppState::default();
+        let snap = TernSnapshot {
+            hosts: vec![HostInfo {
+                id: 1,
+                name: "TT-PC-2".into(),
+                kind: "local".into(),
+                state: "connected".into(),
+                current: true,
+                rtt_ms: None,
+            }],
+            sessions: vec![SessionInfo {
+                id: 55,
+                name: "TempSess".into(),
+                host_id: 1,
+                host_name: "TT-PC-2".into(),
+                host_kind: "local".into(),
+                host_state: "connected".into(),
+                current: false,
+                locked: false,
+                busy: false,
+                status: ItemStatus::None,
+                tabs: vec![],
+                dormant: false,
+            }],
+            focused_pane: None,
+            focused_tab: None,
+            focused_session: None,
+            theme_dark: true,
+        };
+        st.apply_snapshot(snap.clone());
+        assert!(st.persisted.saved_sessions.contains_key("TT-PC-2::TempSess"));
+
+        st.remove_saved_session("TT-PC-2::TempSess");
+        assert!(!st.persisted.saved_sessions.contains_key("TT-PC-2::TempSess"));
+
+        // In-flight stale snapshot still containing TempSess arrives immediately after
+        st.apply_snapshot(snap);
+        assert!(!st.persisted.saved_sessions.contains_key("TT-PC-2::TempSess"));
+
+        // Follow-up clean snapshot without TempSess arrives
+        st.apply_snapshot(TernSnapshot::default());
+        assert!(st.all_sessions().is_empty());
+        assert!(!st.persisted.saved_sessions.contains_key("TT-PC-2::TempSess"));
+    }
+
+    #[test]
+    fn rename_saved_session_migrates_metadata_without_phantom() {
+        let mut st = AppState::default();
+        let make_snap = |id: u64, name: &str| TernSnapshot {
+            hosts: vec![HostInfo {
+                id: 1,
+                name: "TT-PC-2".into(),
+                kind: "local".into(),
+                state: "connected".into(),
+                current: true,
+                rtt_ms: None,
+            }],
+            sessions: vec![SessionInfo {
+                id,
+                name: name.into(),
+                host_id: 1,
+                host_name: "TT-PC-2".into(),
+                host_kind: "local".into(),
+                host_state: "connected".into(),
+                current: true,
+                locked: false,
+                busy: false,
+                status: ItemStatus::None,
+                tabs: vec![],
+                dormant: false,
+            }],
+            focused_pane: None,
+            focused_tab: None,
+            focused_session: Some(id),
+            theme_dark: true,
+        };
+        st.apply_snapshot(make_snap(10, "KKAgent"));
+        st.move_session_to("TT-PC-2::KKAgent", GroupId::Review, Some(1));
+
+        st.rename_saved_session("TT-PC-2::KKAgent", "TT-PC-2::RenamedAgent", "RenamedAgent");
+        st.apply_snapshot(make_snap(10, "RenamedAgent"));
+
+        let all = st.all_sessions();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].name, "RenamedAgent");
+        assert!(!all[0].dormant);
+        assert_eq!(st.persisted.groups.get("TT-PC-2::RenamedAgent"), Some(&GroupId::Review));
+        assert_eq!(st.persisted.manual_groups.get("TT-PC-2::RenamedAgent"), Some(&true));
+        assert!(!st.persisted.saved_sessions.contains_key("TT-PC-2::KKAgent"));
     }
 }

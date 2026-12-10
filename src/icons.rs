@@ -162,6 +162,11 @@ pub static AGENT_OPENCODE: Icon = lucide(
     r#"<path d="m8 8-4 4 4 4M16 8l4 4-4 4M13.5 6l-3 12" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>"#,
 );
 
+pub static AGENT_AGY: Icon = lucide(
+    "sb-agent-agy",
+    r#"<path d="M5.5 18.5 11.1 5.2a1 1 0 0 1 1.8 0l5.6 13.3" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/><path d="M7.5 14.5c2.2-1.8 6.8-1.8 9 0" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>"#,
+);
+
 pub static GIT_BRANCH: Icon = lucide(
     "sb-git-branch",
     r#"<circle cx="6.5" cy="6" r="2.5" fill="none" stroke="currentColor" stroke-width="1.9"/><circle cx="17.5" cy="8" r="2.5" fill="none" stroke="currentColor" stroke-width="1.9"/><circle cx="6.5" cy="18" r="2.5" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M6.5 8.5v7M17.5 10.5c0 3.8-5.5 3.3-11 5" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>"#,

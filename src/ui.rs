@@ -92,7 +92,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
 }
 
 fn build_toolbar(s: &AppState, t: ThemeColors) -> El {
-    let sess_count = s.snapshot.sessions.len();
+    let sess_count = s.all_sessions().len();
     let dock_icon = match s.persisted.dock_mode {
         DockMode::Inside => &icons::DOCK_INSIDE,
         DockMode::Beside => &icons::DOCK_BESIDE,
@@ -436,7 +436,7 @@ fn build_search_bar(s: &AppState, t: ThemeColors) -> El {
             let q = s.search_edit.text.trim().to_string();
             let (by_g, _) = s.grouped_sessions(&q);
             for g in GroupId::ALL {
-                if let Some(first) = by_g.get(&g).and_then(|v| v.first()) {
+                if let Some(first) = by_g.get(&g).and_then(|v| v.iter().find(|x| !x.info.dormant)) {
                     s.send(AppToBridge::FocusSession {
                         host_id: first.info.host_id,
                         session_id: first.info.id,
@@ -710,6 +710,15 @@ fn build_session_block(
     let skey = sess.skey.clone();
     let is_cur = sess.info.current;
     let is_remote = sess.info.host_kind == "remote";
+    let is_empty = sess.info.tabs.is_empty();
+    let is_dormant = sess.info.dormant;
+    let host_name_opt = Some(if sess.info.host_name.is_empty() {
+        "local".to_string()
+    } else {
+        sess.info.host_name.clone()
+    });
+    let sess_name = sess.info.name.clone();
+    let saved_cwd = s.saved_cwd(&skey);
     let sess_folded = s.persisted.fold_sessions.get(&skey).copied().unwrap_or(false);
 
     let is_picked = matches!(
@@ -728,7 +737,58 @@ fn build_session_block(
         Some(false) => ([2.0, 0.0, 0.0, 0.0], t.accent),
         Some(true) => ([0.0, 0.0, 2.0, 0.0], t.accent),
         None if is_cur => ([1.0, 1.0, 1.0, 1.0], stage_c.alpha(0.35)),
+        None if is_empty => ([1.0, 1.0, 1.0, 1.0], t.empty_sess_border),
         None => ([1.0, 1.0, 1.0, 1.0], Color::TRANSPARENT),
+    };
+
+    let row_fill = if is_empty {
+        if is_cur { stage_c.alpha(0.11) } else { t.empty_sess_bg }
+    } else if is_cur {
+        stage_c.alpha(0.14)
+    } else {
+        t.surface.alpha(0.72)
+    };
+    let row_hover_fill = if is_empty {
+        if is_cur { stage_c.alpha(0.17) } else { t.empty_sess_hover }
+    } else if is_cur {
+        stage_c.alpha(0.20)
+    } else {
+        t.surface_hover
+    };
+
+    let add_tab_btn = {
+        let h_btn = host_name_opt.clone();
+        let n_btn = sess_name.clone();
+        let c_btn = saved_cwd.clone();
+        let base = row()
+            .key(format!("add-tab-{skey}"))
+            .size(18.0, 18.0)
+            .radius(4.0)
+            .center()
+            .cursor(Cursor::Pointer)
+            .on_press_tx(move |s: &mut AppState, _tx: &mut Tx| {
+                s.send(AppToBridge::NewTab {
+                    host_id: hid,
+                    session_id: sid,
+                    host_name: h_btn.clone(),
+                    session_name: Some(n_btn.clone()),
+                    cwd: c_btn.clone(),
+                    omp: false,
+                });
+                s.return_focus();
+            });
+        if is_empty {
+            base.fill(t.accent.alpha(0.12))
+                .border(1.0, t.accent.alpha(0.28))
+                .hover_fill(t.accent.alpha(0.24))
+                .help("Mở tab mới")
+                .child(icons::svg(&icons::PLUS, 11.0, t.accent))
+        } else {
+            base.group_opacity(0.0, 1.0)
+                .hover_fill(t.surface_active)
+                .help("New tab")
+                .child(icons::svg(&icons::PLUS, 11.0, t.text_secondary))
+        }
     };
 
     let mut l1 = row()
@@ -742,11 +802,13 @@ fn build_session_block(
         .hover_group()
         .cursor(Cursor::Pointer)
         .opacity(if is_picked { 0.50 } else { 1.0 })
-        .fill(if is_cur { stage_c.alpha(0.14) } else { t.surface.alpha(0.72) })
+        .fill(row_fill)
         .border_sides(drop_sides, drop_c)
-        .hover_fill(if is_cur { stage_c.alpha(0.20) } else { t.surface_hover })
+        .hover_fill(row_hover_fill)
         .on_press_tx(move |s: &mut AppState, _tx: &mut Tx| {
-            s.send(AppToBridge::FocusSession { host_id: hid, session_id: sid });
+            if !is_dormant {
+                s.send(AppToBridge::FocusSession { host_id: hid, session_id: sid });
+            }
             s.return_focus();
         })
         .drag_threshold(5.0)
@@ -760,11 +822,17 @@ fn build_session_block(
             let sk = skey.clone();
             let cur_grp = sess.group;
             let locked = sess.info.locked;
+            let host_opt = host_name_opt.clone();
+            let sname = sess_name.clone();
+            let scwd = saved_cwd.clone();
             move |_s: &mut AppState, press: PointerPress, tx: &mut Tx| {
                 let mut menu = PopupMenu::new()
                     .item(PopupItem::new("new_tab", "New tab here"))
-                    .item(PopupItem::new("new_omp", "New tab omp"))
-                    .item(PopupItem::new("focus", "Focus"))
+                    .item(PopupItem::new("new_omp", "New tab omp"));
+                if !is_dormant {
+                    menu = menu.item(PopupItem::new("focus", "Focus"));
+                }
+                menu = menu
                     .item(PopupItem::new("rename", "Rename"))
                     .separator();
                 for g in GroupId::ALL {
@@ -777,26 +845,52 @@ fn build_session_block(
                     .separator()
                     .item(PopupItem::new("up", "Move up"))
                     .item(PopupItem::new("down", "Move down"));
-                if !locked {
+                if is_dormant {
+                    menu = menu.separator().item(PopupItem::new("close", "Xóa session"));
+                } else if !locked {
                     menu = menu.separator().item(PopupItem::new("close", "Close session"));
                 }
                 let sk_act = sk.clone();
+                let h_act = host_opt.clone();
+                let n_act = sname.clone();
+                let c_act = scwd.clone();
                 tx.popup_menu(menu, press, move |s: &mut AppState, picked, _| {
                     if let Some(act) = picked {
                         if act == "new_tab" {
-                            s.send(AppToBridge::NewTab { host_id: hid, session_id: sid, cwd: None, omp: false });
+                            s.send(AppToBridge::NewTab {
+                                host_id: hid,
+                                session_id: sid,
+                                host_name: h_act.clone(),
+                                session_name: Some(n_act.clone()),
+                                cwd: c_act.clone(),
+                                omp: false,
+                            });
                         } else if act == "new_omp" {
-                            s.send(AppToBridge::NewTab { host_id: hid, session_id: sid, cwd: None, omp: true });
-                        } else if act == "focus" {
+                            s.send(AppToBridge::NewTab {
+                                host_id: hid,
+                                session_id: sid,
+                                host_name: h_act.clone(),
+                                session_name: Some(n_act.clone()),
+                                cwd: c_act.clone(),
+                                omp: true,
+                            });
+                        } else if act == "focus" && !is_dormant {
                             s.send(AppToBridge::FocusSession { host_id: hid, session_id: sid });
                         } else if act == "rename" {
-                            s.send(AppToBridge::RenameSession { session_id: sid });
+                            s.send(AppToBridge::RenameSession {
+                                session_id: sid,
+                                old_skey: Some(sk_act.clone()),
+                                old_name: Some(n_act.clone()),
+                            });
                         } else if act == "up" {
                             s.step_session(&sk_act, -1);
                         } else if act == "down" {
                             s.step_session(&sk_act, 1);
                         } else if act == "close" {
-                            s.send(AppToBridge::CloseSession { session_id: sid });
+                            s.remove_saved_session(&sk_act);
+                            if !is_dormant {
+                                s.send(AppToBridge::CloseSession { session_id: sid });
+                            }
                         } else if let Some(gid) = act.strip_prefix("mv:").and_then(GroupId::from_str_id) {
                             s.move_session_to(&sk_act, gid, None);
                         }
@@ -810,7 +904,13 @@ fn build_session_block(
                 .w(2.5)
                 .h(14.0)
                 .radius(999.0)
-                .fill(if is_cur { stage_c } else { stage_c.alpha(0.55) }),
+                .fill(if is_empty {
+                    if is_cur { stage_c.alpha(0.75) } else { t.empty_sess_bar }
+                } else if is_cur {
+                    stage_c
+                } else {
+                    stage_c.alpha(0.55)
+                }),
         )
         .child(
             row()
@@ -826,6 +926,7 @@ fn build_session_block(
                 .py(1.5)
                 .radius(4.0)
                 .center()
+                .opacity(if is_empty { 0.72 } else { 1.0 })
                 .fill(if is_remote { t.host_remote_bg } else { t.host_local_bg })
                 .child(
                     text(if sess.info.host_name.is_empty() {
@@ -839,69 +940,54 @@ fn build_session_block(
         )
         .child(
             text(sess.info.name.clone())
-                .font(TextStyle::new(12.0, 600.0))
-                .color(t.text)
+                .font(if is_empty { TextStyle::new(11.5, 500.0) } else { TextStyle::new(12.0, 600.0) })
+                .color(if is_empty { t.empty_sess_text } else { t.text })
                 .truncate()
                 .min_w(0.0)
                 .grow(1.0),
         )
-        .child(
-            row()
-                .key(format!("add-tab-{sid}"))
-                .size(18.0, 18.0)
-                .radius(4.0)
-                .center()
-                .cursor(Cursor::Pointer)
-                .group_opacity(0.0, 1.0)
-                .hover_fill(t.surface_active)
-                .help("New tab")
-                .on_press_tx(move |s: &mut AppState, _tx: &mut Tx| {
-                    s.send(AppToBridge::NewTab {
-                        host_id: hid,
-                        session_id: sid,
-                        cwd: None,
-                        omp: false,
-                    });
-                    s.return_focus();
-                })
-                .child(icons::svg(&icons::PLUS, 11.0, t.text_secondary)),
-        )
-        .child(
+        .child(add_tab_btn);
+
+    if !is_empty {
+        l1 = l1.child(
             text(format!("{}t", sess.info.tabs.len()))
                 .font(TextStyle::new(10.0, 500.0).features("'tnum' 1"))
                 .color(t.text_muted),
         );
+    }
 
     if let Some(st) = status_pill(sess.info.status, s.pulse_on, t) {
         l1 = l1.child(st);
     }
 
-    let sk_fold = skey.clone();
-    l1 = l1.child(
-        row()
-            .key(format!("fold-sess-{sid}"))
-            .size(18.0, 18.0)
-            .radius(4.0)
-            .center()
-            .hover_fill(t.surface_active)
-            .on_press_tx(move |s: &mut AppState, _tx: &mut Tx| {
-                let cur = s.persisted.fold_sessions.get(&sk_fold).copied().unwrap_or(false);
-                if cur {
-                    s.persisted.fold_sessions.remove(&sk_fold);
-                } else {
-                    s.persisted.fold_sessions.insert(sk_fold.clone(), true);
-                }
-                s.save();
-                s.return_focus();
-            })
-            .child(icons::svg(
-                if sess_folded { &icons::CHEVRON_RIGHT } else { &icons::CHEVRON_DOWN },
-                10.5,
-                t.text_muted,
-            )),
-    );
+    if !is_empty {
+        let sk_fold = skey.clone();
+        l1 = l1.child(
+            row()
+                .key(format!("fold-sess-{skey}"))
+                .size(18.0, 18.0)
+                .radius(4.0)
+                .center()
+                .hover_fill(t.surface_active)
+                .on_press_tx(move |s: &mut AppState, _tx: &mut Tx| {
+                    let cur = s.persisted.fold_sessions.get(&sk_fold).copied().unwrap_or(false);
+                    if cur {
+                        s.persisted.fold_sessions.remove(&sk_fold);
+                    } else {
+                        s.persisted.fold_sessions.insert(sk_fold.clone(), true);
+                    }
+                    s.save();
+                    s.return_focus();
+                })
+                .child(icons::svg(
+                    if sess_folded { &icons::CHEVRON_RIGHT } else { &icons::CHEVRON_DOWN },
+                    10.5,
+                    t.text_muted,
+                )),
+        );
+    }
 
-    let mut block = col().key(format!("sess-block-{sid}")).w_full().gap(2.0).child(l1);
+    let mut block = col().key(format!("sess-block-{skey}")).w_full().gap(2.0).child(l1);
     if !sess_folded && !sess.info.tabs.is_empty() {
         let tab_count = sess.info.tabs.len();
         let mut tabs_col = col().w_full().grow(1.0).min_w(0.0).gap(1.5);
@@ -1008,9 +1094,23 @@ fn build_tab_block(
             tx.popup_menu(menu, press, move |s: &mut AppState, picked, _| {
                 if let Some(act) = picked {
                     if act == "new_tab" {
-                        s.send(AppToBridge::NewTab { host_id: hid, session_id: sid, cwd: cwd_for_menu.clone(), omp: false });
+                        s.send(AppToBridge::NewTab {
+                            host_id: hid,
+                            session_id: sid,
+                            host_name: None,
+                            session_name: None,
+                            cwd: cwd_for_menu.clone(),
+                            omp: false,
+                        });
                     } else if act == "new_omp" {
-                        s.send(AppToBridge::NewTab { host_id: hid, session_id: sid, cwd: cwd_for_menu.clone(), omp: true });
+                        s.send(AppToBridge::NewTab {
+                            host_id: hid,
+                            session_id: sid,
+                            host_name: None,
+                            session_name: None,
+                            cwd: cwd_for_menu.clone(),
+                            omp: true,
+                        });
                     } else if act == "mark" {
                         s.toggle_tab_mark(tid);
                     } else if act == "focus" {
@@ -1249,25 +1349,31 @@ fn build_move_drawer(s: &AppState, t: ThemeColors) -> El {
         .gap(3.0)
         .scroll(ScrollSpec { stick_bottom: false });
 
-    for sess in &s.snapshot.sessions {
+    for sess in s.all_sessions() {
         let sk = sess.skey();
+        let is_empty = sess.tabs.is_empty();
         let cur_g = s.persisted.groups.get(&sk).copied().unwrap_or(GroupId::Todo);
         let mut row_el = row()
-            .key(format!("mv-row-{}", sess.id))
+            .key(format!("mv-row-{sk}"))
             .w_full()
             .px(6.0)
             .py(4.0)
             .gap(4.0)
             .center_y()
             .radius(5.0)
-            .fill(t.surface)
+            .fill(if is_empty { t.empty_sess_bg } else { t.surface })
+            .border(1.0, if is_empty { t.empty_sess_border } else { Color::TRANSPARENT })
             .child(
-                text(format!("{} · {}", sess.host_name, sess.name))
-                    .font(TextStyle::new(11.0, 500.0))
-                    .color(t.text)
-                    .truncate()
-                    .min_w(0.0)
-                    .grow(1.0),
+                text(format!(
+                    "{} · {}",
+                    if sess.host_name.is_empty() { "local" } else { sess.host_name.as_str() },
+                    sess.name
+                ))
+                .font(TextStyle::new(11.0, 500.0))
+                .color(if is_empty { t.empty_sess_text } else { t.text })
+                .truncate()
+                .min_w(0.0)
+                .grow(1.0),
             );
         for g in GroupId::ALL {
             let active = g == cur_g;
@@ -1275,7 +1381,7 @@ fn build_move_drawer(s: &AppState, t: ThemeColors) -> El {
             let sk_m = sk.clone();
             row_el = row_el.child(
                 row()
-                    .key(format!("mv-btn-{}-{}", sess.id, g.id_str()))
+                    .key(format!("mv-btn-{sk}-{}", g.id_str()))
                     .size(18.0, 18.0)
                     .radius(4.0)
                     .center()
@@ -1823,8 +1929,10 @@ pub fn status_pill(status: ItemStatus, pulse_on: bool, t: ThemeColors) -> Option
 
 pub fn tab_kind_badge(icon: &str, is_agent: bool, size: f32, t: ThemeColors) -> El {
     let claude_fg = Color::from_oklab([0.75, 0.12, 0.08, 1.0]);
+    let agy_fg = Color::from_oklab([0.74, -0.02, -0.14, 1.0]);
     let (ic, fg) = match icon {
         "app-omp" => (&icons::AGENT_OMP, t.accent),
+        "app-agy" => (&icons::AGENT_AGY, agy_fg),
         "app-claude" => (&icons::AGENT_CLAUDE, claude_fg),
         "app-codex" => (&icons::AGENT_CODEX, t.unread_fg),
         "mi-gemini-ai" => (&icons::AGENT_GEMINI, t.info),

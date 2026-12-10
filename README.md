@@ -26,10 +26,20 @@ that lives next to the main window.
 ## Build
 
 ```powershell
-cargo build --release
+cargo build --release --workspace
 ```
 
-The binary is written to `target/release/tern-sidebar.exe`.
+This builds `target/release/tern-sidebar.exe` and `target/release/tern-agy-hook.exe`.
+
+### Antigravity CLI (`agy`) hook setup
+
+To map `agy` tabs 1:1 with conversation titles and real-time running/waiting/idle states:
+
+```powershell
+.\target\release\tern-agy-hook.exe --install-hooks
+```
+
+This safely adds the `"tern-sidebar-agy"` block to `~/.gemini/config/hooks.json` (preserving existing hooks) while `plugin/window.luau` also provides a zero-config SQLite + screen-read fallback.
 
 ## Run
 

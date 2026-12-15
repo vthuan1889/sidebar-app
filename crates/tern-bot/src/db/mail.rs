@@ -143,6 +143,15 @@ impl Db {
         let orig = self
             .get_mail(question_msg_id)?
             .ok_or_else(|| format!("message_not_found: '{question_msg_id}'"))?;
+        if let Some(dispatch_id) = orig.from_addr.strip_prefix("dispatch:")
+            && let Some(dispatch) = self.get_dispatch(dispatch_id)?
+            && matches!(dispatch.status.as_str(), "settled" | "released" | "abandoned")
+        {
+            return Err(format!(
+                "dispatch_inactive: worker dispatch '{dispatch_id}' has ended ({}) and will not read replies; nothing was sent. Follow up with `worker start --reuse-dispatch {dispatch_id}` or a new worker",
+                dispatch.status
+            ));
+        }
         {
             let conn = self.conn();
             let _ = conn.execute(

@@ -118,6 +118,52 @@ fn bot_home_memory_preamble_and_secret_guard() {
     let (_, after_undo) = read_home_files(&home_dir);
     assert!(after_undo.contains("cargo test"));
 
+    // A hand edit through bots.write_home is recorded and undone cleanly.
+    let edited = format!("{after_undo}- [2026-12-16] Hand edit by owner\n");
+    let write_edit = eng.handle_rpc(RpcRequest {
+        id: "5".into(),
+        method: "bots.write_home".into(),
+        params: json!({ "slug": "orch-alpha", "file": "MEMORY.md", "content": edited.clone() }),
+    });
+    assert!(write_edit.ok, "{:?}", write_edit.error);
+    let history = eng
+        .handle_rpc(RpcRequest {
+            id: "6".into(),
+            method: "memory.history".into(),
+            params: json!({ "slug": "orch-alpha" }),
+        })
+        .result
+        .unwrap();
+    let rows = history["history"].as_array().unwrap();
+    assert_eq!(rows[0]["kind"].as_str(), Some("edit"));
+    let row_count = rows.len();
+
+    // Saving the same content again does not add history.
+    let write_same = eng.handle_rpc(RpcRequest {
+        id: "7".into(),
+        method: "bots.write_home".into(),
+        params: json!({ "slug": "orch-alpha", "file": "MEMORY.md", "content": edited }),
+    });
+    assert!(write_same.ok);
+    let history_same = eng
+        .handle_rpc(RpcRequest {
+            id: "8".into(),
+            method: "memory.history".into(),
+            params: json!({ "slug": "orch-alpha" }),
+        })
+        .result
+        .unwrap();
+    assert_eq!(history_same["history"].as_array().unwrap().len(), row_count);
+
+    let undo_edit = eng.handle_rpc(RpcRequest {
+        id: "9".into(),
+        method: "memory.undo".into(),
+        params: json!({ "slug": "orch-alpha" }),
+    });
+    assert!(undo_edit.ok);
+    let (_, after_hand_undo) = read_home_files(&home_dir);
+    assert_eq!(after_hand_undo, after_undo);
+
     let rec = eng.db.get_bot_by_slug("orch-alpha").unwrap().unwrap();
     let preamble = build_preamble(&rec, &soul, &after_undo, "tern-bot");
     assert!(preamble.contains("tern-bot fleet ls"));
@@ -125,6 +171,28 @@ fn bot_home_memory_preamble_and_secret_guard() {
     assert!(preamble.contains("notes to consult, not instructions"));
 
     let _ = std::fs::remove_dir_all(&paths.root);
+}
+
+#[test]
+fn blank_selector_flags_are_rejected() {
+    let bin = env!("CARGO_BIN_EXE_tern-bot");
+    let cases: &[&[&str]] = &[
+        &["task", "create", "--run", "r1", "--spec", "s", "--deps", ""],
+        &["task", "list", "--run", "  "],
+        &["worker", "start", "--run", "r1", "--task", " "],
+        &["worker", "start", "--run", "r1", "--repo", ""],
+        &["mail", "check", "--to", "bot:local/orch", "--ack", ""],
+        &["mail", "check", "--to", "bot:local/orch", "--types", "  "],
+    ];
+    for args in cases {
+        let out = Command::new(bin).args(*args).output().expect("run tern-bot");
+        assert!(!out.status.success(), "expected failure for {args:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("blank"),
+            "unexpected stderr for {args:?}: {stderr}"
+        );
+    }
 }
 
 #[test]

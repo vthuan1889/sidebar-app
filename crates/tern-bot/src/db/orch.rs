@@ -723,6 +723,27 @@ impl Db {
         })
     }
 
+    pub fn fail_dispatch_start(&self, dispatch_id: &str, error: &str) -> Result<(), String> {
+        let conn = self.conn();
+        let updated = conn
+            .execute(
+                "UPDATE dispatches SET status='settled', progress_note=?2, settled_at=?3
+                 WHERE id=?1 AND status IN ('spawning','running')",
+                params![dispatch_id, error, now_unix_ms()],
+            )
+            .map_err(|e| format!("fail dispatch start failed: {e}"))?;
+        if updated == 0 {
+            return Ok(());
+        }
+        conn.execute(
+            "UPDATE tasks SET status='failed', result_summary=?2
+             WHERE id=(SELECT task_id FROM dispatches WHERE id=?1) AND status='running'",
+            params![dispatch_id, error],
+        )
+        .map_err(|e| format!("fail task on dispatch start failed: {e}"))?;
+        Ok(())
+    }
+
     pub fn mark_dispatch_released(
         &self,
         dispatch_id: &str,

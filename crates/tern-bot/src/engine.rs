@@ -220,7 +220,27 @@ impl LocalEngine {
             .get_bot_by_slug(slug)?
             .ok_or_else(|| format!("bot_not_found: '{slug}'"))?;
         let home_dir = self.paths.bot_home(&rec.slug);
+        let is_memory = matches!(
+            file.trim().to_ascii_uppercase().as_str(),
+            "MEMORY" | "MEMORY.MD"
+        );
+        let before_memory = if is_memory {
+            fs::read_to_string(home_dir.join("MEMORY.md")).ok()
+        } else {
+            None
+        };
         write_home_file(&home_dir, file, content)?;
+        if let Some(before) = before_memory
+            && before != content
+        {
+            self.db.record_memory_change(
+                &rec.id,
+                "edit",
+                &before,
+                content,
+                "Edited by owner",
+            )?;
+        }
         if file.to_ascii_uppercase().contains("SOUL") {
             let p = first_soul_purpose(content);
             if !p.is_empty() {
@@ -493,6 +513,7 @@ impl LocalEngine {
             .to_string();
         let model = params.get("model").and_then(Value::as_str);
 
+        let mut created_worktree: Option<(String, PathBuf, String)> = None;
         let (work_dir, worktree_path, git_branch) = if let Some(prev) = &reuse_prev {
             if model.is_some() {
                 return Err("cannot_override_model_on_reused_terminal: omit --model when reusing dispatch".into());
@@ -519,6 +540,7 @@ impl LocalEngine {
                 let (wt_path, branch) =
                     worktree::create_worktree(&PathBuf::from(base_repo), &dispatch_id)?;
                 let wt_str = wt_path.to_string_lossy().to_string();
+                created_worktree = Some((base_repo.to_string(), wt_path.clone(), branch.clone()));
                 (wt_path, Some(wt_str), Some(branch))
             } else {
                 (PathBuf::from(base_repo), None, None)
@@ -531,7 +553,7 @@ impl LocalEngine {
             format!("bot:{}/{}", self.resolved_host(&bot), bot.slug)
         };
         let work_dir_str = work_dir.to_string_lossy().to_string();
-        let (prompt_path, initial_prompt) = self.write_worker_prompt_file(
+        let (prompt_path, initial_prompt) = match self.write_worker_prompt_file(
             &bot.slug,
             &dispatch_id,
             &run.id,
@@ -539,7 +561,21 @@ impl LocalEngine {
             &task.spec,
             &work_dir_str,
             &reply_to,
-        )?;
+        ) {
+            Ok(value) => value,
+            Err(err) => {
+                if let Some((repo, wt, branch)) = &created_worktree {
+                    let _ = worktree::remove_worktree(
+                        &PathBuf::from(repo.as_str()),
+                        wt,
+                        Some(branch.as_str()),
+                        true,
+                        true,
+                    );
+                }
+                return Err(err);
+            }
+        };
         let launch = build_worker_launch_spec(
             &agent,
             model,
@@ -557,7 +593,7 @@ impl LocalEngine {
             .as_ref()
             .and_then(|p| p.tern_pane_id)
             .or_else(|| params.get("terminal").and_then(Value::as_u64));
-        let dispatch = self.db.create_dispatch(NewDispatchInput {
+        let dispatch = match self.db.create_dispatch(NewDispatchInput {
             id: dispatch_id.clone(),
             run_id: run.id.clone(),
             task_id: task.id.clone(),
@@ -572,7 +608,21 @@ impl LocalEngine {
             worktree_path,
             git_branch,
             prompt_file: Some(prompt_path.to_string_lossy().to_string()),
-        })?;
+        }) {
+            Ok(dispatch) => dispatch,
+            Err(err) => {
+                if let Some((repo, wt, branch)) = &created_worktree {
+                    let _ = worktree::remove_worktree(
+                        &PathBuf::from(repo.as_str()),
+                        wt,
+                        Some(branch.as_str()),
+                        true,
+                        true,
+                    );
+                }
+                return Err(err);
+            }
+        };
         let focus = params.get("focus").and_then(Value::as_bool).unwrap_or(false);
         let op = UiCommandOp::SpawnWorkerPane {
             host: self.resolved_host(&bot),

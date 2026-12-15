@@ -1538,6 +1538,11 @@ impl Hub {
         }
     }
 
+    fn fail_worker_start(&self, dispatch_id: &str, error: &str) {
+        let _ = self.engine.db.fail_dispatch_start(dispatch_id, error);
+        self.broadcast_snapshot();
+    }
+
     pub fn start_worker(self: &Arc<Self>, params: &Value) -> Result<Value, String> {
         let req_host = params
             .get("host")
@@ -1567,22 +1572,34 @@ impl Hub {
 
             if !no_wait_ui && self.has_bridge_subscriber() {
                 if let Some(reuse_pid) = prep.reuse_pane_id {
-                    let _ = self.execute_ui_command(
+                    if let Err(err) = self.execute_ui_command(
                         UiCommandOp::SendToPane {
                             pane_id: reuse_pid,
                             text: prep.initial_prompt.clone(),
                             use_agent_ask: true,
                         },
                         Duration::from_secs(10),
-                    )?;
+                    ) {
+                        self.fail_worker_start(&dispatch_id, &err);
+                        return Err(err);
+                    }
                 } else {
-                    let ack = self.execute_ui_command(prep.op, Duration::from_secs(15))?;
-                    let _ = self.engine.db.bind_dispatch_pane(
+                    let ack = match self.execute_ui_command(prep.op, Duration::from_secs(15)) {
+                        Ok(ack) => ack,
+                        Err(err) => {
+                            self.fail_worker_start(&dispatch_id, &err);
+                            return Err(err);
+                        }
+                    };
+                    if let Err(err) = self.engine.db.bind_dispatch_pane(
                         &dispatch_id,
                         Some(&format!("orch:{}", prep.dispatch.run_id)),
                         ack.pane_id,
                         None,
-                    );
+                    ) {
+                        self.fail_worker_start(&dispatch_id, &err);
+                        return Err(err);
+                    }
                 }
             }
             let final_disp = self
@@ -1765,7 +1782,7 @@ impl Hub {
         })?;
 
         if !no_wait_ui && self.has_bridge_subscriber() {
-            let ack = self.execute_ui_command(
+            let ack = match self.execute_ui_command(
                 UiCommandOp::SpawnWorkerPane {
                     host: target_host,
                     session_name: sess_name.clone(),
@@ -1778,13 +1795,22 @@ impl Hub {
                     focus: params.get("focus").and_then(Value::as_bool).unwrap_or(false),
                 },
                 Duration::from_secs(18),
-            )?;
-            let _ = self.engine.db.bind_dispatch_pane(
+            ) {
+                Ok(ack) => ack,
+                Err(err) => {
+                    self.fail_worker_start(&dispatch_id, &err);
+                    return Err(err);
+                }
+            };
+            if let Err(err) = self.engine.db.bind_dispatch_pane(
                 &dispatch_id,
                 Some(&sess_name),
                 ack.pane_id,
                 None,
-            );
+            ) {
+                self.fail_worker_start(&dispatch_id, &err);
+                return Err(err);
+            }
         }
 
         let final_disp = self

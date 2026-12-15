@@ -13,6 +13,14 @@ use tern_bot::paths::{Paths, base64_decode};
 use tern_bot::serve_stdio::run_serve_stdio;
 use tern_bot::transport::relay::{RPC_BEGIN_MARKER, RPC_END_MARKER};
 
+fn non_blank_value(value: &str) -> Result<String, String> {
+    if value.trim().is_empty() {
+        Err("value must not be blank".into())
+    } else {
+        Ok(value.to_string())
+    }
+}
+
 #[derive(Parser)]
 #[command(
     name = "tern-bot",
@@ -291,21 +299,21 @@ enum RunCommands {
 #[derive(Subcommand)]
 enum TaskCommands {
     Create {
-        #[arg(long)]
+        #[arg(long, value_parser = non_blank_value)]
         run: Option<String>,
         #[arg(long)]
         title: Option<String>,
         #[arg(long)]
         spec: String,
-        #[arg(long)]
+        #[arg(long, value_parser = non_blank_value)]
         deps: Option<String>,
-        #[arg(long)]
+        #[arg(long, value_parser = non_blank_value)]
         host: Option<String>,
-        #[arg(long)]
+        #[arg(long, value_parser = non_blank_value)]
         repo: Option<String>,
         #[arg(long)]
         agent: Option<String>,
-        #[arg(long, default_value = "keep")]
+        #[arg(long, default_value = "keep", value_parser = non_blank_value)]
         worktree: String,
         #[arg(long)]
         auto_dispatch: bool,
@@ -313,7 +321,7 @@ enum TaskCommands {
         item: Option<i64>,
     },
     List {
-        #[arg(long)]
+        #[arg(long, value_parser = non_blank_value)]
         run: String,
         #[arg(long)]
         ready: bool,
@@ -323,31 +331,31 @@ enum TaskCommands {
 #[derive(Subcommand)]
 enum WorkerCommands {
     Start {
-        #[arg(long)]
+        #[arg(long, value_parser = non_blank_value)]
         run: Option<String>,
-        #[arg(long)]
+        #[arg(long, value_parser = non_blank_value)]
         task: Option<String>,
         #[arg(long)]
         spec: Option<String>,
         #[arg(long)]
         title: Option<String>,
-        #[arg(long, value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        #[arg(long, value_parser = non_blank_value)]
         host: Option<String>,
         #[arg(long)]
         agent: Option<String>,
         #[arg(long)]
         model: Option<String>,
-        #[arg(long)]
+        #[arg(long, value_parser = non_blank_value)]
         repo: Option<String>,
-        #[arg(long, value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        #[arg(long, value_parser = non_blank_value)]
         worktree: Option<String>,
         #[arg(long, default_value = "tern_pane")]
         mode: String,
-        #[arg(long)]
+        #[arg(long, value_parser = non_blank_value)]
         reuse_dispatch: Option<String>,
         #[arg(long)]
         terminal: Option<u64>,
-        #[arg(long)]
+        #[arg(long, value_parser = non_blank_value)]
         creator_dispatch: Option<String>,
         #[arg(long)]
         no_wait_ui: bool,
@@ -428,9 +436,9 @@ enum MailCommands {
     Check {
         #[arg(long)]
         to: String,
-        #[arg(long)]
+        #[arg(long, value_parser = non_blank_value)]
         types: Option<String>,
-        #[arg(long)]
+        #[arg(long, value_parser = non_blank_value)]
         ack: Option<String>,
         #[arg(long)]
         wait: bool,

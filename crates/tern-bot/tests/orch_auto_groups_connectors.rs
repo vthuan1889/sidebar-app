@@ -171,6 +171,22 @@ fn orch_dag_worktree_and_mailbox() {
     let exclude_txt = std::fs::read_to_string(repo_dir.join(".git/info/exclude")).unwrap();
     assert!(exclude_txt.contains(".tern-bots/"));
 
+    // A failed create_dispatch must remove the worktree it just created.
+    let wt_base = repo_dir.join(".tern-bots").join("worktrees");
+    let before_worktrees = std::fs::read_dir(&wt_base).unwrap().count();
+    let duplicate_start = hub.start_worker(&json!({
+        "run_id": run_id,
+        "task_id": tid_a,
+        "worktree": "new",
+        "mode": "tern_pane",
+        "no_wait_ui": true,
+    }));
+    assert!(duplicate_start.is_err());
+    assert_eq!(
+        std::fs::read_dir(&wt_base).unwrap().count(),
+        before_worktrees
+    );
+
     // Dirty the worktree to verify dirty preservation on release.
     std::fs::write(Path::new(&wt_path).join("wip.txt"), "uncommitted change\n").unwrap();
 
@@ -259,6 +275,15 @@ fn orch_dag_worktree_and_mailbox() {
     assert!(!Path::new(&wt_path).exists());
     let _ = branch;
 
+    // Replying to a mail from an ended dispatch is refused.
+    let late_reply = eng.handle_rpc(RpcRequest {
+        id: "m5".into(),
+        method: "mail.reply".into(),
+        params: json!({ "id": qid, "from": "bot:TT-PC-2/orch", "body": "too late" }),
+    });
+    assert!(!late_reply.ok);
+    assert_eq!(late_reply.error.unwrap().code, "dispatch_inactive");
+
     // Now run complete succeeds cleanly.
     let done_run = eng.handle_rpc(RpcRequest {
         id: "r3".into(),
@@ -270,6 +295,121 @@ fn orch_dag_worktree_and_mailbox() {
         done_run.result.unwrap()["run"]["status"].as_str(),
         Some("completed")
     );
+
+    drop(hub);
+    let _ = std::fs::remove_dir_all(&paths.root);
+}
+
+#[test]
+fn failed_worker_start_settles_dispatch_and_task() {
+    use tern_bot_proto::{BridgeToHub, HubToBridge, UiCommandAck};
+
+    let paths = temp_paths("fail_start");
+    let repo_dir = paths.root.join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    git_in(&repo_dir, &["init"]);
+    git_in(&repo_dir, &["config", "user.email", "bot@tern.local"]);
+    git_in(&repo_dir, &["config", "user.name", "Tern Bot Test"]);
+    std::fs::write(repo_dir.join("README.md"), "# Test Repo\n").unwrap();
+    git_in(&repo_dir, &["add", "README.md"]);
+    git_in(&repo_dir, &["commit", "-m", "init"]);
+
+    let eng = Arc::new(LocalEngine::open(paths.clone()).unwrap());
+    eng.set_local_host_name("TT-PC-2");
+    let hub = Arc::new(Hub::new(Arc::clone(&eng)));
+
+    eng.create_bot(CreateBotInput {
+        host: "TT-PC-2".into(),
+        name: "Orch".into(),
+        slug: Some("orch".into()),
+        purpose: "Coordinator".into(),
+        template: Some("orchestrator".into()),
+        agent: Some("omp".into()),
+        model: None,
+        effort: None,
+        role: Some(BotRole::Orchestrator),
+        default_cwd: None,
+    })
+    .unwrap();
+    let run_id = eng
+        .handle_rpc(RpcRequest {
+            id: "r1".into(),
+            method: "runs.create".into(),
+            params: json!({
+                "slug": "orch",
+                "objective": "Retry a failed worker start",
+                "cwd": repo_dir.to_string_lossy(),
+            }),
+        })
+        .result
+        .unwrap()["run"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let tid = eng
+        .handle_rpc(RpcRequest {
+            id: "t1".into(),
+            method: "tasks.create".into(),
+            params: json!({
+                "run_id": run_id,
+                "title": "Step A",
+                "spec": "Implement module A",
+                "repo_path": repo_dir.to_string_lossy(),
+                "worktree_mode": "new",
+            }),
+        })
+        .result
+        .unwrap()["task"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let rx = hub.add_subscriber();
+    let hub_ack = Arc::clone(&hub);
+    let responder = std::thread::spawn(move || {
+        while let Ok(msg) = rx.recv_timeout(Duration::from_secs(5)) {
+            if let HubToBridge::UiCommand(cmd) = msg {
+                hub_ack.handle_bridge_msg(BridgeToHub::UiCommandAck(UiCommandAck {
+                    id: cmd.id,
+                    ok: false,
+                    pane_id: None,
+                    session_id: None,
+                    output: None,
+                    error: Some("spawn failed".into()),
+                }));
+                break;
+            }
+        }
+    });
+
+    let started = hub.start_worker(&json!({
+        "run_id": run_id,
+        "task_id": tid,
+        "worktree": "new",
+        "mode": "tern_pane",
+    }));
+    assert!(started.is_err(), "expected spawn failure");
+    assert!(started.unwrap_err().contains("spawn failed"));
+    responder.join().unwrap();
+
+    let dispatches = eng
+        .db
+        .list_dispatches(Some(run_id.as_str()), false)
+        .unwrap();
+    assert_eq!(dispatches.len(), 1);
+    assert_eq!(dispatches[0].status, "settled");
+    let task = eng.db.get_task(&tid).unwrap().unwrap();
+    assert_eq!(task.status, "failed");
+
+    // The task can be retried right away.
+    let retry = hub.start_worker(&json!({
+        "run_id": run_id,
+        "task_id": tid,
+        "worktree": "keep",
+        "mode": "tern_pane",
+        "no_wait_ui": true,
+    }));
+    assert!(retry.is_ok(), "{retry:?}");
 
     drop(hub);
     let _ = std::fs::remove_dir_all(&paths.root);

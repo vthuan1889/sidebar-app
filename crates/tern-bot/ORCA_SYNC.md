@@ -3,7 +3,7 @@
 TTbot (`crates/tern-bot`, `crates/tern-bot-proto`) is a Rust port of the bot core of [Orca](https://github.com/stablyai/orca).
 This file pins the last upstream commit that was triaged and records what each sync ported or skipped.
 
-Synced upstream: `df906b679ab`
+Synced upstream: `ff4b4e66496`
 
 ## Checking for new upstream changes
 
@@ -31,6 +31,21 @@ Slack/Linear/Google/Composio/MCP tool relay, harness specifics (Antigravity, Cod
 native-chat journal, i18n, and TypeScript-only performance work.
 
 ## Log
+
+### 2026-12-16 — `df906b679ab` → `ff4b4e66496`
+
+211 upstream bot-core commits triaged. Ported:
+
+| Upstream | TTbot behavior |
+| --- | --- |
+| 1a3490b7d33, 3e8557ae907, ed0c15e1a26, 1308056234a | Blank or whitespace-only selector flags are rejected on `task create/list`, `worker start` and `mail check` instead of being read as omitted. |
+| 4309899881c | `mail.reply` to a worker dispatch that has ended (`settled`, `released`, `abandoned`) is refused with `dispatch_inactive` instead of storing an unread reply. |
+| 56ac90a6149 | A failed worker start settles its dispatch and task so the task can be retried; a fresh local worktree is removed when `create_dispatch` fails. |
+| b5487dc6cc9 | `bots.write_home` records an owner's `MEMORY.md` edit in `memory_history` so `memory undo` keeps hand edits coherent. |
+
+Skipped on purpose: everything in items, groups, memory-preamble-skills and other-bot was UI/mobile/markdown,
+Slack/connector, native-chat/Tidy-up, paired-server/WSL, harness-specific, TS-only performance, or a feature
+TTbot does not have; corrupt `orchestration.db` auto-reset would wipe TTbot's shared `bots.db`.
 
 ### 2026-12-11 — `b922311a8fa` → `df906b679ab`
 

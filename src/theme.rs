@@ -45,6 +45,10 @@ pub struct ThemeColors {
     pub empty_sess_border: Color,
     pub empty_sess_bar: Color,
     pub empty_sess_text: Color,
+    pub cmd_tab_bg: Color,
+    pub cmd_tab_border: Color,
+    pub agent_tab_bg: Color,
+    pub agent_tab_border: Color,
 }
 
 fn c(hex: &str) -> Color {
@@ -96,6 +100,10 @@ impl ThemeColors {
                 empty_sess_border: Color::WHITE.alpha(0.11),
                 empty_sess_bar: c("#646b7d").alpha(0.55),
                 empty_sess_text: c("#8e95a6"),
+                cmd_tab_bg: c("#171820"),
+                cmd_tab_border: Color::WHITE.alpha(0.075),
+                agent_tab_bg: Color::WHITE.alpha(0.03),
+                agent_tab_border: Color::WHITE.alpha(0.115),
             }
         } else {
             Self {
@@ -140,6 +148,10 @@ impl ThemeColors {
                 empty_sess_border: c("#c5cbd8"),
                 empty_sess_bar: c("#949cad").alpha(0.65),
                 empty_sess_text: c("#636b7d"),
+                cmd_tab_bg: Color::BLACK.alpha(0.035),
+                cmd_tab_border: c("#d8dce5"),
+                agent_tab_bg: Color::WHITE.alpha(0.68),
+                agent_tab_border: c("#c8cedb"),
             }
         }
     }
@@ -173,6 +185,22 @@ impl ThemeColors {
             ItemStatus::Unread => Some((self.unread_fg, self.unread_bg)),
             ItemStatus::Read => Some((self.read_fg, self.read_bg)),
             ItemStatus::None => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agent_tab_tokens_distinct_from_cmd_tab_in_both_themes() {
+        for dark in [true, false] {
+            let t = ThemeColors::resolve(dark);
+            assert_ne!(t.agent_tab_bg, Color::TRANSPARENT);
+            assert_ne!(t.agent_tab_border, Color::TRANSPARENT);
+            assert_ne!(t.agent_tab_bg, t.cmd_tab_bg);
+            assert_ne!(t.agent_tab_border, t.cmd_tab_border);
         }
     }
 }

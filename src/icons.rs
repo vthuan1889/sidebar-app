@@ -201,3 +201,58 @@ pub static NOTEBOOK: Icon = lucide(
     "sb-notebook",
     r#"<path d="M6 4h11a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H6a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1Z" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M9 4v16M12.5 9h3M12.5 13h3" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>"#,
 );
+
+pub static BOT: Icon = lucide(
+    "sb-bot",
+    r#"<path d="M12 8V4H8" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"/><rect width="16" height="12" x="4" y="8" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.85"/><path d="M2 14h2M20 14h2M15 13v2M9 13v2" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round"/>"#,
+);
+
+pub static SERVER: Icon = lucide(
+    "sb-server",
+    r#"<rect width="20" height="8" x="2" y="3" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><rect width="20" height="8" x="2" y="13" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M6 7h.01M6 17h.01" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>"#,
+);
+
+pub static PLAY: Icon = lucide(
+    "sb-play",
+    r#"<polygon points="7 4 19 12 7 20 7 4" fill="currentColor" fill-opacity="0.24" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>"#,
+);
+
+pub static PAUSE: Icon = lucide(
+    "sb-pause",
+    r#"<rect x="6" y="4" width="4" height="16" rx="1" fill="none" stroke="currentColor" stroke-width="1.8"/><rect x="14" y="4" width="4" height="16" rx="1" fill="none" stroke="currentColor" stroke-width="1.8"/>"#,
+);
+
+pub static INBOX: Icon = lucide(
+    "sb-inbox",
+    r#"<polyline points="22 12 16 12 14 15 10 15 8 12 2 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>"#,
+);
+
+pub static MESSAGE: Icon = lucide(
+    "sb-message",
+    r#"<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>"#,
+);
+
+pub static SEND: Icon = lucide(
+    "sb-send",
+    r#"<path d="m22 2-7 20-4-9-9-4Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M22 2 11 13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>"#,
+);
+
+pub static USERS: Icon = lucide(
+    "sb-users",
+    r#"<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="9" cy="7" r="4" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>"#,
+);
+
+pub static CLOCK: Icon = lucide(
+    "sb-clock",
+    r#"<circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M12 7v5l3 2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
+);
+
+pub static TRASH: Icon = lucide(
+    "sb-trash",
+    r#"<path d="M3 6h18M8 6V4h8v2M6 6l1 14a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
+);
+
+pub static PENCIL: Icon = lucide(
+    "sb-pencil",
+    r#"<path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><path d="m15 5 4 4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>"#,
+);

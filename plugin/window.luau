@@ -3,7 +3,8 @@
 -- Zero canvas panes, zero fake sessions, zero polling drag helpers.
 -- Streams state snapshots and receives commands over `tern.process.spawn` NDJSON stdio.
 
-local APP_NAME = "tern-sidebar.exe"
+local APP_NAME = if tern.runtime.os == "windows" then "tern-sidebar.exe" else "tern-sidebar"
+local BOT_APP_NAME = if tern.runtime.os == "windows" then "tern-bot.exe" else "tern-bot"
 local PLAN_SWEEP_MAX = 2
 
 local SIDEBAR_TITLE = "Kanban"
@@ -286,6 +287,10 @@ end
 -- ---------------------------------------------------------------------------
 local child: Child? = nil
 local app_ready = false
+local bot_child: Child? = nil
+local bot_restart_timestamps: { number } = {}
+local last_fleet_fp = ""
+local last_bots_snapshot_msg: { [string]: any }? = nil
 local unloading = false
 local last_css_src = ""
 local last_snapshot_fp = ""
@@ -294,6 +299,7 @@ local restart_timestamps: { number } = {}
 local suppress_snapshot_depth = 0
 local ignored_transient_sids: { [number]: number } = {}
 local resurrect_inflight: { [string]: number } = {}
+local bot_launched_panes: { [number]: boolean } = {}
 
 local function normalize_cwd_for_host(cwd: string?, host_kind: string?): string?
 	if type(cwd) ~= "string" or cwd == "" then
@@ -1412,19 +1418,28 @@ local chrome_state = {
 local widget_card_rows: { WidgetCardRow } = {}
 local widget_card_targets: { [string]: { host_id: number, session_id: number, tab_id: number?, pane_id: number? } } = {}
 
-local function resolve_app_exe(): string?
+local function resolve_bin_exe(name: string): string?
 	local base = tern.plugin.dir
 	local candidates = {
-		base .. "/../target/release/" .. APP_NAME,
-		base .. "/" .. APP_NAME,
-		base .. "/../target/debug/" .. APP_NAME,
+		base .. "/../target/release/" .. name,
+		base .. "/" .. name,
+		base .. "/../target/debug/" .. name,
 	}
 	for _, p in ipairs(candidates) do
-		if tern.fs.exists(p) then
+		local ok_ex, exists = pcall(tern.fs.exists, p)
+		if ok_ex and exists then
 			return p
 		end
 	end
 	return nil
+end
+
+local function resolve_app_exe(): string?
+	return resolve_bin_exe(APP_NAME)
+end
+
+local function resolve_bot_exe(): string?
+	return resolve_bin_exe(BOT_APP_NAME)
 end
 
 local function apply_dock_css(visible: boolean, side: string, width_px: number, reserve_space: boolean)
@@ -1432,7 +1447,12 @@ local function apply_dock_css(visible: boolean, side: string, width_px: number, 
 	if visible and reserve_space then
 		local w = math.max(220, math.min(760, math.floor(width_px + 0.5)))
 		if side == "right" then
-			src = string.format("main#panel { margin-right: %dpx !important; }", w)
+			src = string.format(
+				"main#panel { margin-right: %dpx !important; }\n"
+					.. "footer#widgetbar { margin-right: calc(%dpx / var(--tn-zoom, 1)) !important; }",
+				w,
+				w
+			)
 		else
 			src = string.format(
 				"main#panel { margin-left: %dpx !important; }\n"
@@ -1462,6 +1482,22 @@ local function send_msg(msg: { [string]: any }): boolean
 	local ok_w = pcall(function()
 		if child then
 			child:write(encoded .. "\n")
+		end
+	end)
+	return ok_w
+end
+
+local function send_bot_msg(msg: { [string]: any }): boolean
+	if not bot_child then
+		return false
+	end
+	local ok_enc, encoded = pcall(tern.json.encode, msg)
+	if not ok_enc or type(encoded) ~= "string" then
+		return false
+	end
+	local ok_w = pcall(function()
+		if bot_child then
+			bot_child:write(encoded .. "\n")
 		end
 	end)
 	return ok_w
@@ -1500,6 +1536,7 @@ local function collect_snapshot(cx: WindowCx): { [string]: any }
 				id = h.id,
 				name = h.name,
 				kind = h.kind or "local",
+				address = h.address,
 				state = h.state or "connected",
 				current = h.current == true,
 				rtt_ms = h.rtt_ms,
@@ -1931,14 +1968,45 @@ local function collect_snapshot(cx: WindowCx): { [string]: any }
 	}
 end
 
+local function push_fleet_to_bot(snap: { [string]: any }, force: boolean?)
+	if not bot_child then
+		return
+	end
+	local payload = {
+		type = "fleet_snapshot",
+		hosts = snap.hosts,
+		sessions = snap.sessions,
+		focused_pane = snap.focused_pane,
+		focused_tab = snap.focused_tab,
+		focused_session = snap.focused_session,
+	}
+	local ok_e, encoded = pcall(tern.json.encode, payload)
+	if not ok_e or type(encoded) ~= "string" then
+		return
+	end
+	if not force and encoded == last_fleet_fp then
+		return
+	end
+	last_fleet_fp = encoded
+	pcall(function()
+		if bot_child then
+			bot_child:write(encoded .. "\n")
+		end
+	end)
+end
+
 push_snapshot_now = function(cx: WindowCx, force: boolean?)
+	if unloading then
+		return
+	end
+	local snap = collect_snapshot(cx)
+	push_fleet_to_bot(snap, force)
 	if not child or not app_ready then
 		return
 	end
 	if suppress_snapshot_depth > 0 then
 		return
 	end
-	local snap = collect_snapshot(cx)
 	local ok_e, snap_json = pcall(tern.json.encode, snap)
 	if not ok_e or type(snap_json) ~= "string" then
 		return
@@ -2327,6 +2395,9 @@ local function handle_app_command(msg: { [string]: any }, cx: WindowCx)
 		app_ready = true
 		pcall(refresh_agy_panes, cx)
 		push_snapshot_now(cx, true)
+		if last_bots_snapshot_msg ~= nil then
+			send_msg(last_bots_snapshot_msg)
+		end
 	elseif kind == "set_dock_css" then
 		apply_dock_css(
 			msg.visible == true,
@@ -2727,6 +2798,33 @@ local function handle_app_command(msg: { [string]: any }, cx: WindowCx)
 		end
 	elseif kind == "request_refresh" then
 		push_snapshot_now(cx, true)
+	elseif kind == "bot_create"
+		or kind == "bot_toggle_pause"
+		or kind == "bot_open_chat"
+		or kind == "bot_open_worker"
+		or kind == "bot_answer_item"
+		or kind == "bot_delete"
+		or kind == "bot_request_home_files"
+		or kind == "bot_save_home_file"
+		or kind == "bot_add_item"
+		or kind == "bot_update_item_status"
+		or kind == "bot_worker_stop"
+		or kind == "bot_worker_release"
+		or kind == "bot_auto_create"
+		or kind == "bot_auto_update"
+		or kind == "bot_auto_toggle"
+		or kind == "bot_auto_run_now"
+		or kind == "bot_auto_delete"
+		or kind == "bot_group_create"
+		or kind == "bot_group_post"
+		or kind == "bot_connector_toggle"
+		or kind == "bot_member_set_allowed"
+		or kind == "bot_host_set_enabled"
+		or kind == "bot_host_update"
+		or kind == "bot_host_update_all"
+		or kind == "bot_refresh"
+	then
+		send_bot_msg(msg)
 	elseif kind == "chrome_summary" then
 		chrome_state.visible = msg.visible ~= false
 		chrome_state.stage_label = if type(msg.current_stage_label) == "string" then msg.current_stage_label else "TODO"
@@ -2835,15 +2933,692 @@ local function spawn_companion(cx: WindowCx)
 	if ok_sp and proc then
 		child = proc
 		app_ready = false
+		local cur_title: string? = nil
+		local ok_cs, cur_s = pcall(function()
+			return cx.sessions:current()
+		end)
+		if ok_cs and cur_s and type(cur_s.name) == "string" and cur_s.name ~= "" then
+			cur_title = cur_s.name
+		end
 		send_msg({
 			type = "init",
 			window_key = wkey,
 			data_dir = tern.plugin.data,
 			theme_dark = is_theme_dark(cx),
 			active_pane = cx.session:focused(),
+			window_title = cur_title,
 		})
 	else
 		tern.log.warn("sidebar-app spawn failed:", tostring(proc))
+	end
+end
+
+-- ---------------------------------------------------------------------------
+-- TTbot Bridge (`tern-bot bridge-stdio`) & UI Command Executor
+-- ---------------------------------------------------------------------------
+local function ack_bot_ui(id: string, ok: boolean, pane_id: number?, session_id: number?, output: string?, err_msg: string?)
+	send_bot_msg({
+		type = "ui_command_ack",
+		id = id,
+		ok = ok,
+		pane_id = pane_id,
+		session_id = session_id,
+		output = output,
+		error = err_msg,
+	})
+end
+
+local function quote_shell_arg(s: string, is_windows: boolean): string
+	if is_windows then
+		return "'" .. string.gsub(s, "'", "''") .. "'"
+	end
+	return "'" .. string.gsub(s, "'", "'\\''") .. "'"
+end
+
+local function build_launch_cmd_line(op: { [string]: any }, host_kind: string, cwd: string?): string
+	local prog = tostring(op.program or "omp")
+	local is_win = (host_kind == "local" and tern.runtime.os == "windows")
+		or (type(cwd) == "string" and string.match(cwd, "^[A-Za-z]:") ~= nil)
+	local parts: { string } = { prog }
+	if type(op.args) == "table" then
+		for _, a in ipairs(op.args) do
+			table.insert(parts, quote_shell_arg(tostring(a), is_win))
+		end
+	end
+	return table.concat(parts, " ")
+end
+
+local function collect_session_panes(scx: WindowCx, sess_id: number): { number }
+	local out: { number } = {}
+	local seen: { [number]: boolean } = {}
+	local in_sess_tabs: { [number]: boolean } = {}
+	local function add_pane(pid: any)
+		if type(pid) == "number" and not seen[pid] then
+			seen[pid] = true
+			table.insert(out, pid)
+		end
+	end
+	local ok_t, tlist = pcall(function()
+		return scx.session:tabs()
+	end)
+	if ok_t and type(tlist) == "table" then
+		for _, t in ipairs(tlist) do
+			if t.session == sess_id then
+				in_sess_tabs[t.id] = true
+				add_pane(t.pane)
+				for _, pid in ipairs(tab_all_panes(scx, t.id)) do
+					add_pane(pid)
+				end
+			end
+		end
+	end
+	local ok_p, plist = pcall(function()
+		return scx.session:panes()
+	end)
+	if ok_p and type(plist) == "table" then
+		for _, p in ipairs(plist) do
+			if p.tab ~= nil and in_sess_tabs[p.tab] then
+				add_pane(p.pane)
+			end
+		end
+	end
+	return out
+end
+
+local function collect_non_bot_session_panes(scx: WindowCx, sess_id: number): { number }
+	local ignored = collect_ignored_panes(scx, nil)
+	local out: { number } = {}
+	for _, pid in ipairs(collect_session_panes(scx, sess_id)) do
+		if not ignored[pid] and not bot_launched_panes[pid] then
+			table.insert(out, pid)
+		end
+	end
+	return out
+end
+
+local function is_default_shell_pane_info(pinfo: PaneInfo?): boolean
+	if not pinfo then
+		return false
+	end
+	if is_ignored_pane_info(pinfo) then
+		return false
+	end
+	if pinfo.kind ~= nil and pinfo.kind ~= "terminal" then
+		return false
+	end
+	if is_ai_agent_pane(pinfo, nil, nil, nil) then
+		return false
+	end
+	if pinfo.running and type(pinfo.running.line) == "string" and pinfo.running.line ~= "" then
+		return false
+	end
+	if pinfo.program == nil or pinfo.program == "" then
+		return true
+	end
+	return is_shell_program(pinfo.program) or is_generic_shell_title(pinfo.title)
+end
+
+local function schedule_late_shell_cleanup(sess_id: number, keep_pane: number, want_focus: boolean)
+	local delays = { 80, 200, 450 }
+	local function step(idx: number)
+		if idx > #delays then
+			return
+		end
+		tern.timer(delays[idx], function(fcx: WindowCx?)
+			if not fcx or unloading then
+				return
+			end
+			local ok_keep, keep_info = pcall(function()
+				return fcx.session:pane(keep_pane)
+			end)
+			if not ok_keep or not keep_info then
+				return
+			end
+			local closed = false
+			for _, pid in ipairs(collect_non_bot_session_panes(fcx, sess_id)) do
+				if pid ~= keep_pane then
+					local ok_pi, pinfo = pcall(function()
+						return fcx.session:pane(pid)
+					end)
+					if is_default_shell_pane_info(if ok_pi then pinfo else nil) then
+						pcall(function()
+							fcx.layout:close(pid)
+						end)
+						closed = true
+					end
+				end
+			end
+			if closed then
+				if want_focus then
+					pcall(function()
+						fcx.layout:focus(keep_pane)
+					end)
+				end
+				push_snapshot_now(fcx, true)
+			else
+				step(idx + 1)
+			end
+		end)
+	end
+	step(1)
+end
+
+local function serve_bot_ui_command(cx: WindowCx, cmd: { [string]: any })
+	local cmd_id = tostring(cmd.id or "")
+	local op = cmd.op
+	if type(op) ~= "table" then
+		ack_bot_ui(cmd_id, false, nil, nil, nil, "missing op")
+		return
+	end
+	local kind = op.kind
+	if kind == "open_bot_chat" or kind == "spawn_worker_pane" then
+		local existing_pid = tonumber(op.existing_pane_id)
+		if existing_pid then
+			local ok_p, pinfo = pcall(function()
+				return cx.session:pane(existing_pid)
+			end)
+			if ok_p and pinfo then
+				if op.focus ~= false then
+					focus_session_tab_pane(cx, nil, nil, existing_pid)
+				end
+				ack_bot_ui(cmd_id, true, existing_pid, nil, nil, nil)
+				return
+			end
+		end
+		local target_host = if type(op.host) == "string" and op.host ~= "" then op.host else "local"
+		local sess_name = tostring(op.session_name or ("bot:" .. tostring(op.bot_slug or "bot")))
+		local want_focus = (op.focus ~= false)
+		run_on_host(cx, target_host, function(tcx: WindowCx, info: HostSwitchInfo)
+			local norm_cwd = normalize_cwd_for_host(
+				if type(op.cwd) == "string" and op.cwd ~= "" then op.cwd else nil,
+				info.target_kind
+			)
+			local existing_sid: number? = nil
+			local auto_sids: { number } = {}
+			local ok_sl, sl = pcall(function()
+				return tcx.sessions:list()
+			end)
+			if ok_sl and type(sl) == "table" then
+				for _, s in ipairs(sl) do
+					if s.host == info.target_id then
+						if s.name == sess_name then
+							existing_sid = existing_sid or s.id
+						elseif info.switched_empty and not info.before_sids[s.id] then
+							table.insert(auto_sids, s.id)
+						end
+					end
+				end
+			end
+
+			local function close_transient(ids: { number }, keep_id: number?)
+				for _, aid in ipairs(ids) do
+					if aid ~= keep_id then
+						ignored_transient_sids[aid] = os.clock() + 4.0
+						pcall(function()
+							tcx.sessions:close(aid)
+						end)
+					end
+				end
+			end
+
+			local target_sid: number? = nil
+			local created_new_session = false
+			if existing_sid then
+				target_sid = existing_sid
+				close_transient(auto_sids, target_sid)
+				pcall(function()
+					tcx.sessions:switch(target_sid)
+				end)
+			else
+				local ok_c, created = pcall(function()
+					if norm_cwd then
+						return tcx.sessions:create({ name = sess_name, cwd = norm_cwd })
+					else
+						return tcx.sessions:create({ name = sess_name })
+					end
+				end)
+				if (not ok_c or not created) and norm_cwd ~= nil then
+					local ok_sl2, sl2 = pcall(function()
+						return tcx.sessions:list()
+					end)
+					if ok_sl2 and type(sl2) == "table" then
+						for _, s in ipairs(sl2) do
+							if
+								s.host == info.target_id
+								and s.name == sess_name
+								and not info.before_sids[s.id]
+							then
+								ok_c = true
+								created = s
+								break
+							end
+						end
+					end
+					if not ok_c or not created then
+						ok_c, created = pcall(function()
+							return tcx.sessions:create({ name = sess_name })
+						end)
+					end
+				end
+				if ok_c and created then
+					target_sid = created.id
+					created_new_session = true
+					close_transient(auto_sids, target_sid)
+					pcall(function()
+						tcx.sessions:switch(target_sid)
+					end)
+				elseif #auto_sids > 0 then
+					local keep_id = auto_sids[1]
+					target_sid = keep_id
+					created_new_session = true
+					close_transient(auto_sids, keep_id)
+					pcall(function()
+						tcx.sessions:rename(keep_id, sess_name)
+					end)
+					pcall(function()
+						tcx.sessions:switch(keep_id)
+					end)
+				end
+			end
+
+			local local_suppressed = false
+			local local_released = false
+			local function release_local_suppress()
+				if local_suppressed and not local_released then
+					local_released = true
+					suppress_snapshot_depth = math.max(0, suppress_snapshot_depth - 1)
+				end
+			end
+			if created_new_session then
+				local_suppressed = true
+				suppress_snapshot_depth += 1
+				tern.timer(2500, function(_scx: WindowCx?)
+					release_local_suppress()
+				end)
+			end
+
+			local function launch_and_cleanup(scx: WindowCx, initial_panes: { number })
+				if target_sid then
+					pcall(function()
+						scx.sessions:switch(target_sid)
+					end)
+				end
+				local launched_pane: number? = nil
+				local cmd_line = build_launch_cmd_line(op, info.target_kind, norm_cwd)
+				if
+					op.use_tern_native_agent == true
+					and type(op.initial_prompt) == "string"
+					and op.initial_prompt ~= ""
+				then
+					local ok_st, pid = pcall(function()
+						return scx.agents:start({
+							prompt = op.initial_prompt,
+							cwd = norm_cwd or "~",
+							command = cmd_line,
+							how = "tab",
+						})
+					end)
+					if ok_st and type(pid) == "number" then
+						launched_pane = pid
+					end
+				end
+				if not launched_pane then
+					local ok_nt, pid = pcall(function()
+						return scx.layout:new_tab({
+							command = cmd_line,
+							cwd = norm_cwd,
+						}, { focus = want_focus })
+					end)
+					if ok_nt and type(pid) == "number" then
+						launched_pane = pid
+					end
+				end
+				if launched_pane then
+					local kept_pane: number = launched_pane
+					bot_launched_panes[kept_pane] = true
+					if created_new_session then
+						local closed_initial = false
+						for _, pid in ipairs(initial_panes) do
+							if pid ~= kept_pane and not bot_launched_panes[pid] then
+								pcall(function()
+									scx.layout:close(pid)
+								end)
+								closed_initial = true
+							end
+						end
+						if not closed_initial and target_sid then
+							for _, pid in ipairs(collect_non_bot_session_panes(scx, target_sid)) do
+								if pid ~= kept_pane then
+									local ok_pi, pinfo = pcall(function()
+										return scx.session:pane(pid)
+									end)
+									if is_default_shell_pane_info(if ok_pi then pinfo else nil) then
+										pcall(function()
+											scx.layout:close(pid)
+										end)
+										closed_initial = true
+									end
+								end
+							end
+						end
+						if want_focus then
+							pcall(function()
+								scx.layout:focus(kept_pane)
+							end)
+						end
+						if not closed_initial and target_sid then
+							schedule_late_shell_cleanup(target_sid, kept_pane, want_focus)
+						end
+					end
+				end
+				release_local_suppress()
+				info.release_suppress()
+				push_snapshot_now(scx, true)
+				if created_new_session then
+					tern.timer(120, function(fcx: WindowCx?)
+						if fcx and not unloading then
+							pcall(push_snapshot_now, fcx, true)
+						end
+					end)
+				end
+				if launched_pane then
+					ack_bot_ui(cmd_id, true, launched_pane, target_sid, nil, nil)
+				else
+					ack_bot_ui(cmd_id, false, nil, target_sid, nil, "failed to open pane")
+				end
+			end
+
+			if created_new_session and target_sid then
+				local sid: number = target_sid
+				local initial_panes = collect_non_bot_session_panes(tcx, sid)
+				if #initial_panes > 0 then
+					launch_and_cleanup(tcx, initial_panes)
+				else
+					local tries = 0
+					local function wait_initial(scx: WindowCx?)
+						if not scx or unloading then
+							release_local_suppress()
+							info.release_suppress()
+							ack_bot_ui(cmd_id, false, nil, sid, nil, "window unloading")
+							return
+						end
+						tries += 1
+						local panes = collect_non_bot_session_panes(scx, sid)
+						if #panes > 0 or tries >= 6 then
+							launch_and_cleanup(scx, panes)
+						else
+							tern.timer(30, wait_initial)
+						end
+					end
+					tern.timer(30, wait_initial)
+				end
+			else
+				launch_and_cleanup(tcx, {})
+			end
+		end, function()
+			ack_bot_ui(cmd_id, false, nil, nil, nil, "host unreachable")
+		end)
+	elseif kind == "focus_pane" then
+		local pid = tonumber(op.pane_id)
+		if pid then
+			focus_session_tab_pane(cx, nil, nil, pid)
+			ack_bot_ui(cmd_id, true, pid, nil, nil, nil)
+			return
+		end
+		local sname = if type(op.session_name) == "string" then op.session_name else nil
+		local hname = if type(op.host) == "string" then op.host else nil
+		if sname and sname ~= "" then
+			local found_sid: number? = nil
+			local ok_s, slist = pcall(function()
+				return cx.sessions:list()
+			end)
+			local host_id_by_name: { [number]: string } = {}
+			local ok_h, hlist = pcall(function()
+				return cx.hosts:list()
+			end)
+			if ok_h and type(hlist) == "table" then
+				for _, h in ipairs(hlist) do
+					host_id_by_name[h.id] = h.name
+				end
+			end
+			if ok_s and type(slist) == "table" then
+				for _, s in ipairs(slist) do
+					if s.name == sname and (not hname or hname == "" or host_id_by_name[s.host] == hname) then
+						found_sid = s.id
+						break
+					end
+				end
+			end
+			if found_sid then
+				focus_session_tab_pane(cx, found_sid, nil, nil)
+				ack_bot_ui(cmd_id, true, nil, found_sid, nil, nil)
+				return
+			end
+		end
+		ack_bot_ui(cmd_id, false, nil, nil, nil, "target pane/session not found")
+	elseif kind == "send_to_pane" then
+		local pid = tonumber(op.pane_id)
+		local text = tostring(op.text or "")
+		if not pid then
+			ack_bot_ui(cmd_id, false, nil, nil, nil, "missing pane_id")
+			return
+		end
+		local sent = false
+		if op.use_agent_ask == true then
+			sent = pcall(function()
+				cx.agents:ask(pid, text)
+			end)
+		end
+		if not sent then
+			sent = pcall(function()
+				cx:run(pid, text .. "\r")
+			end)
+		end
+		ack_bot_ui(cmd_id, sent, pid, nil, nil, if sent then nil else "send failed")
+	elseif kind == "read_pane" then
+		local pid = tonumber(op.pane_id)
+		if not pid then
+			ack_bot_ui(cmd_id, false, nil, nil, nil, "missing pane_id")
+			return
+		end
+		if op.transcript == true then
+			local ok_t, msgs = pcall(function()
+				return cx.agents:transcript(pid, { last = tonumber(op.lines) or 30 })
+			end)
+			if ok_t and msgs then
+				local ok_e, enc = pcall(tern.json.encode, msgs)
+				ack_bot_ui(cmd_id, ok_e, pid, nil, if ok_e then enc else nil, nil)
+				return
+			end
+		end
+		local ok_r, res = pcall(function()
+			return cx.session:read(pid, { lines = tonumber(op.lines) or 60, scrollback = true })
+		end)
+		if ok_r and type(res) == "table" and type((res :: any).lines) == "table" then
+			ack_bot_ui(cmd_id, true, pid, nil, table.concat((res :: any).lines, "\n"), nil)
+		else
+			ack_bot_ui(cmd_id, false, pid, nil, nil, "read failed")
+		end
+	elseif kind == "interrupt_pane" then
+		local pid = tonumber(op.pane_id)
+		if pid then
+			local ok_i = pcall(function()
+				cx.agents:interrupt(pid)
+			end)
+			if not ok_i then
+				pcall(function()
+					cx:run(pid, "\u{3}")
+				end)
+			end
+			ack_bot_ui(cmd_id, true, pid, nil, nil, nil)
+		else
+			ack_bot_ui(cmd_id, false, nil, nil, nil, "missing pane_id")
+		end
+	elseif kind == "close_pane" then
+		local pid = tonumber(op.pane_id)
+		if pid then
+			pcall(function()
+				cx.layout:close(pid)
+			end)
+			ack_bot_ui(cmd_id, true, pid, nil, nil, nil)
+		else
+			ack_bot_ui(cmd_id, false, nil, nil, nil, "missing pane_id")
+		end
+	elseif kind == "remote_exec_via_tern_pane" then
+		local host = tostring(op.host or "")
+		local command = tostring(op.command or "")
+		local timeout_ms = tonumber(op.timeout_ms) or 15000
+		if host == "" or command == "" then
+			ack_bot_ui(cmd_id, false, nil, nil, nil, "missing host or command")
+			return
+		end
+		local ok_t, pane = pcall(function()
+			return cx.hosts:terminal(host, {
+				cwd = if type(op.cwd) == "string" and op.cwd ~= "" then op.cwd else nil,
+			})
+		end)
+		if not ok_t or type(pane) ~= "number" then
+			ack_bot_ui(cmd_id, false, nil, nil, nil, "cannot open remote relay terminal: " .. tostring(pane))
+			return
+		end
+		tern.timer(450, function(tcx: WindowCx?)
+			local live_cx = tcx or cx
+			if unloading then
+				pcall(function()
+					live_cx.layout:close(pane)
+				end)
+				ack_bot_ui(cmd_id, false, pane, nil, nil, "window unloading")
+				return
+			end
+			local ok_run, run_err = pcall(function()
+				live_cx:run(pane, command .. "\r")
+			end)
+			if not ok_run then
+				pcall(function()
+					live_cx.layout:close(pane)
+				end)
+				ack_bot_ui(cmd_id, false, pane, nil, nil, "cannot run command in relay pane: " .. tostring(run_err))
+				return
+			end
+			local ok_s, awaitable = pcall(function()
+				return live_cx.session:settle(pane, timeout_ms)
+			end)
+			if not ok_s or not awaitable then
+				pcall(function()
+					live_cx.layout:close(pane)
+				end)
+				ack_bot_ui(cmd_id, false, pane, nil, nil, "failed to await remote terminal")
+				return
+			end
+			awaitable:next(function(out: string?, err: string?, scx: WindowCx?)
+				local live = scx or live_cx
+				local text = if type(out) == "string" then out else ""
+				if
+					not string.find(text, "__TERN_BOT_RPC_BEGIN__", 1, true)
+					and not string.find(text, "__TB_PROBE__", 1, true)
+					and not string.find(text, "__TERN_BOT_INSTALL_OK__", 1, true)
+				then
+					local ok_r, res = pcall(function()
+						return live.session:read(pane, { lines = 120, scrollback = true })
+					end)
+					if ok_r and type(res) == "table" and type((res :: any).lines) == "table" then
+						text = table.concat((res :: any).lines, "\n")
+					end
+				end
+				pcall(function()
+					live.layout:close(pane)
+				end)
+				if err and text == "" then
+					ack_bot_ui(cmd_id, false, pane, nil, nil, tostring(err))
+				else
+					ack_bot_ui(cmd_id, true, pane, nil, text, nil)
+				end
+			end)
+		end)
+	else
+		ack_bot_ui(cmd_id, false, nil, nil, nil, "unsupported op: " .. tostring(kind))
+	end
+end
+
+local function handle_bot_bridge_msg(msg: { [string]: any }, cx: WindowCx)
+	local kind = msg.type
+	if kind == "bots_snapshot" then
+		last_bots_snapshot_msg = msg
+		send_msg(msg)
+	elseif kind == "bot_home_files" then
+		send_msg(msg)
+	elseif kind == "ui_command" then
+		serve_bot_ui_command(cx, msg)
+	elseif kind == "notice" then
+		local lvl: ToastLevel = if msg.level == "error"
+			then "error"
+			elseif msg.level == "success" then "success"
+			else "info"
+		pcall(function()
+			cx:toast(lvl, tostring(msg.title or "TTbot"), if type(msg.detail) == "string" then msg.detail else nil)
+		end)
+	end
+end
+
+local function spawn_bot_bridge(cx: WindowCx)
+	if bot_child or unloading then
+		return
+	end
+	local exe = resolve_bot_exe()
+	if not exe then
+		tern.log.info("tern-bot executable not found next to plugin yet")
+		return
+	end
+	local ok_sp, proc = pcall(tern.process.spawn, { exe, "bridge-stdio" }, {
+		split = "lines",
+		stdout = function(line: string, cb_cx: WindowCx?)
+			if not cb_cx or line == "" then
+				return
+			end
+			local ok_d, msg = pcall(tern.json.decode, line)
+			if ok_d and type(msg) == "table" then
+				local ok_h, err_h = pcall(handle_bot_bridge_msg, msg, cb_cx)
+				if not ok_h then
+					tern.log.warn("tern-bot bridge error:", tostring(err_h))
+				end
+			end
+		end,
+		stderr = function(err_line: string, _cb_cx: WindowCx?)
+			if err_line ~= "" then
+				tern.log.warn("tern-bot bridge stderr:", err_line)
+			end
+		end,
+		exit = function(res: SpawnExit, cb_cx: WindowCx?)
+			bot_child = nil
+			if unloading then
+				return
+			end
+			tern.log.warn("tern-bot bridge exited with status", tostring(res.status))
+			local now = tern.now()
+			local recent: { number } = {}
+			for _, ts in ipairs(bot_restart_timestamps) do
+				if now - ts < 30000 then
+					table.insert(recent, ts)
+				end
+			end
+			table.insert(recent, now)
+			bot_restart_timestamps = recent
+			if #recent <= 3 and cb_cx then
+				tern.timer(800, function(tcx: WindowCx?)
+					if tcx and not unloading then
+						spawn_bot_bridge(tcx)
+					end
+				end)
+			end
+		end,
+	})
+	if ok_sp and proc then
+		bot_child = proc
+		last_fleet_fp = ""
+		local snap = collect_snapshot(cx)
+		push_fleet_to_bot(snap, true)
+	else
+		tern.log.warn("tern-bot bridge spawn failed:", tostring(proc))
 	end
 end
 
@@ -3094,6 +3869,7 @@ end)
 tern.on("window_start", function(cx: WindowCx)
 	unloading = false
 	spawn_companion(cx)
+	spawn_bot_bridge(cx)
 	pcall(refresh_agy_panes, cx)
 	schedule_plan_sweep()
 end)
@@ -3101,6 +3877,8 @@ end)
 tern.on("unload", function(_cx: WindowCx?)
 	unloading = true
 	plan_sweep_started = false
+	last_bots_snapshot_msg = nil
+	bot_launched_panes = {}
 	if push_timer then
 		push_timer:cancel()
 		push_timer = nil
@@ -3111,6 +3889,14 @@ tern.on("unload", function(_cx: WindowCx?)
 	end
 	agy_db_handle = nil
 	apply_dock_css(false, "left", 340, false)
+	if bot_child then
+		pcall(function()
+			if bot_child then
+				bot_child:kill("terminate")
+			end
+		end)
+		bot_child = nil
+	end
 	if child then
 		send_msg({ type = "shutdown" })
 		pcall(function()
@@ -3140,6 +3926,12 @@ end)
 
 tern.on("agent_state", function(ev: AgentStateEvent, cx: WindowCx)
 	if type(ev) == "table" and type(ev.pane) == "number" then
+		send_bot_msg({
+			type = "tern_event",
+			event = "agent_state",
+			pane_id = ev.pane,
+			state = ev.new,
+		})
 		if ev.new == "waiting_input" then
 			pane_notif[ev.pane] = "waiting"
 		elseif ev.new == "working" then
@@ -3155,6 +3947,12 @@ end)
 
 tern.on("agent_finished", function(ev: AgentFinishedEvent, cx: WindowCx)
 	if type(ev) == "table" and type(ev.pane) == "number" then
+		send_bot_msg({
+			type = "tern_event",
+			event = "agent_finished",
+			pane_id = ev.pane,
+			result = ev.result,
+		})
 		if ev.result == "failed" then
 			pane_notif[ev.pane] = "error"
 		elseif ev.result == "done" and cx.session:focused() ~= ev.pane then
@@ -3178,10 +3976,22 @@ for _, ev_name in ipairs({
 }) do
 	tern.on(ev_name, function(ev: any, cx: WindowCx)
 		if ev_name == "pane_closed" and type(ev) == "table" and type(ev.pane) == "number" then
+			send_bot_msg({
+				type = "tern_event",
+				event = "pane_closed",
+				pane_id = ev.pane,
+			})
+			bot_launched_panes[ev.pane] = nil
 			agy_pane_cache[ev.pane] = nil
 			agy_screen_cache[ev.pane] = nil
 			pcall(tern.fs.remove, agy_hook_state_path(ev.pane))
 		elseif ev_name == "command_finished" and type(ev) == "table" and type(ev.pane) == "number" then
+			send_bot_msg({
+				type = "tern_event",
+				event = "command_finished",
+				pane_id = ev.pane,
+				status = ev.status,
+			})
 			if agy_pane_cache[ev.pane] ~= nil then
 				agy_pane_cache[ev.pane] = nil
 				agy_screen_cache[ev.pane] = nil
@@ -3203,6 +4013,9 @@ tern.timer(30, function(cx: WindowCx?)
 	if cx and not unloading then
 		if not child then
 			spawn_companion(cx)
+		end
+		if not bot_child then
+			spawn_bot_bridge(cx)
 		end
 		pcall(refresh_agy_panes, cx)
 		schedule_plan_sweep()

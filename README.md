@@ -69,6 +69,8 @@ Additional Rune arguments (`--snap`, `--tree`, `--dump`, …) are passed through
 | `src/protocol.rs` | JSON messages exchanged with the Tern plugin. |
 | `src/theme.rs` / `src/icons.rs` | Theme tokens and vector icons. |
 | `plugin/` | Tern plugin (`plugin.toml`, `window.luau`) that spawns and drives the sidebar. |
+| `crates/tern-bot`, `crates/tern-bot-proto` | TTbot: the `tern-bot` engine, daemon and CLI, ported from Orca's bots. Upstream sync state and decisions live in [`crates/tern-bot/ORCA_SYNC.md`](crates/tern-bot/ORCA_SYNC.md). |
+| `scripts/orca-sync.sh` | Lists Orca bot commits newer than the TTbot sync baseline, grouped by area. |
 
 ## License
 

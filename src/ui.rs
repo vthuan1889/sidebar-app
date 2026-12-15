@@ -4,12 +4,13 @@ use rune::{
     PopupMenu, ScrollSpec, Tx, col, el, row, spacer, text, text_input,
 };
 
+use crate::bots_ui;
 use crate::icons;
 use crate::overview;
 use crate::protocol::{AppToBridge, DockMode, GroupId, ItemStatus, PaneInfo, Side, TabInfo};
 use crate::state::{
-    ActiveDrag, AppState, DragKind, DropTarget, FilterDrawer, MAX_WIDTH_PX, MIN_WIDTH_PX,
-    OrderedSession, PersistedState,
+    ActiveDrag, AppState, BotSessionMode, DragKind, DropTarget, FilterDrawer, GroupCounts,
+    GroupPartition, MAX_WIDTH_PX, MIN_WIDTH_PX, OrderedSession, PersistedState, SidebarTab,
 };
 use crate::theme::ThemeColors;
 
@@ -21,7 +22,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     } else {
         String::new()
     };
-    let (by_group, counts) = s.grouped_sessions(&query);
+    let parts = s.partitioned_groups(&query);
 
     let toolbar = build_toolbar(s, t);
     let mut board = col()
@@ -35,12 +36,14 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .scroll(ScrollSpec { stick_bottom: false });
 
     for g in GroupId::ALL {
-        let list = by_group.get(&g).map(Vec::as_slice).unwrap_or(&[]);
-        if s.is_group_hidden(g, list.len()) {
+        let part = &parts[&g];
+        if s.is_group_hidden(g, part.visible_session_count()) {
             continue;
         }
-        board = board.child(build_group(s, g, list, &counts[&g], t));
+        board = board.child(build_group(s, g, part, !query.is_empty(), t));
     }
+
+    let active_tab = s.persisted.effective_sidebar_tab();
 
     let mut root_col = col()
         .key("sb-content")
@@ -49,18 +52,26 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .min_h(0.0)
         .child(toolbar);
 
+    if s.persisted.show_bots_in_sidebar {
+        root_col = root_col.child(build_sidebar_tabs(s, t));
+    }
+
     if let Some(att_strip) = build_attention_strip(s, t) {
         root_col = root_col.child(att_strip);
     }
     if s.search_open {
         root_col = root_col.child(build_search_bar(s, t));
     }
-    if s.move_picker_open {
-        root_col = root_col.child(build_move_drawer(s, t));
-    }
-    root_col = root_col.child(board);
-    if let Some(drawer) = s.filter_drawer {
-        root_col = root_col.child(build_filter_drawer(s, drawer, t));
+    if active_tab == SidebarTab::Bots {
+        root_col = root_col.child(bots_ui::build_sidebar_bots_board(s, &query, t));
+    } else {
+        if s.move_picker_open {
+            root_col = root_col.child(build_move_drawer(s, t));
+        }
+        root_col = root_col.child(board);
+        if let Some(drawer) = s.filter_drawer {
+            root_col = root_col.child(build_filter_drawer(s, drawer, t));
+        }
     }
     root_col = root_col.child(build_dock(s, t));
 
@@ -91,8 +102,117 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .child(main_row)
 }
 
+fn build_sidebar_tabs(s: &AppState, t: ThemeColors) -> El {
+    let active_tab = s.persisted.effective_sidebar_tab();
+    let is_sess = active_tab == SidebarTab::Sessions;
+    let is_bots = active_tab == SidebarTab::Bots;
+    let bots_n = s.bots.bots.len();
+    let ny_n = s.bots.needs_you_total;
+
+    let sess_tab = row()
+        .key("sb-tab-sessions")
+        .grow(1.0)
+        .min_w(0.0)
+        .h(24.0)
+        .gap(5.0)
+        .radius(6.0)
+        .center()
+        .cursor(Cursor::Pointer)
+        .fill(if is_sess { t.surface } else { Color::TRANSPARENT })
+        .border(1.0, if is_sess { t.border } else { Color::TRANSPARENT })
+        .hover_fill(if is_sess { t.surface } else { t.surface_hover })
+        .on_press_tx(|s: &mut AppState, tx: &mut Tx| {
+            s.persisted.sidebar_tab = SidebarTab::Sessions;
+            if s.bot_create_open {
+                s.bot_create_open = false;
+                tx.blur();
+            }
+            s.save();
+            s.return_focus();
+        })
+        .child(icons::svg(
+            &icons::KANBAN,
+            11.5,
+            if is_sess { t.accent } else { t.text_muted },
+        ))
+        .child(
+            text("Sessions")
+                .font(TextStyle::new(11.0, if is_sess { 600.0 } else { 500.0 }))
+                .color(if is_sess { t.text } else { t.text_secondary }),
+        );
+
+    let mut bots_tab = row()
+        .key("sb-tab-bots")
+        .grow(1.0)
+        .min_w(0.0)
+        .h(24.0)
+        .gap(5.0)
+        .radius(6.0)
+        .center()
+        .cursor(Cursor::Pointer)
+        .fill(if is_bots { t.surface } else { Color::TRANSPARENT })
+        .border(1.0, if is_bots { t.border } else { Color::TRANSPARENT })
+        .hover_fill(if is_bots { t.surface } else { t.surface_hover })
+        .on_press_tx(|s: &mut AppState, _tx: &mut Tx| {
+            s.persisted.sidebar_tab = SidebarTab::Bots;
+            s.save();
+            s.return_focus();
+        })
+        .child(icons::svg(
+            &icons::BOT,
+            12.0,
+            if is_bots { t.accent } else { t.text_muted },
+        ))
+        .child(
+            text(if bots_n > 0 {
+                format!("Bots ({bots_n})")
+            } else {
+                "Bots".into()
+            })
+            .font(TextStyle::new(11.0, if is_bots { 600.0 } else { 500.0 }))
+            .color(if is_bots { t.text } else { t.text_secondary }),
+        );
+
+    if ny_n > 0 {
+        bots_tab = bots_tab.child(
+            row()
+                .px(4.5)
+                .py(1.0)
+                .radius(999.0)
+                .fill(t.waiting_bg)
+                .child(
+                    text(ny_n.to_string())
+                        .font(TextStyle::new(9.0, 700.0).features("'tnum' 1"))
+                        .color(t.waiting_fg),
+                ),
+        );
+    }
+
+    row()
+        .key("sb-mode-tabs")
+        .w_full()
+        .px(8.0)
+        .py(5.0)
+        .gap(4.0)
+        .fill(t.header_bg)
+        .border_sides([0.0, 0.0, 1.0, 0.0], t.border_subtle)
+        .child(sess_tab)
+        .child(bots_tab)
+}
+
 fn build_toolbar(s: &AppState, t: ThemeColors) -> El {
-    let sess_count = s.all_sessions().len();
+    let (reg_count, bot_count) = s.session_kind_counts();
+    let (sess_count, sess_tip) = if s.persisted.bot_session_mode == BotSessionMode::Mixed {
+        let total = reg_count + bot_count;
+        (total, format!("Tổng {total} session"))
+    } else if bot_count > 0 {
+        (
+            reg_count,
+            format!("Tổng {reg_count} session (+ {bot_count} bot)"),
+        )
+    } else {
+        (reg_count, format!("Tổng {reg_count} session"))
+    };
     let dock_icon = match s.persisted.dock_mode {
         DockMode::Inside => &icons::DOCK_INSIDE,
         DockMode::Beside => &icons::DOCK_BESIDE,
@@ -106,6 +226,14 @@ fn build_toolbar(s: &AppState, t: ThemeColors) -> El {
         &icons::CHEVRONS_EXPAND
     } else {
         &icons::CHEVRONS_COLLAPSE
+    };
+    let show_bots = s.persisted.show_bots_in_sidebar;
+    let bots_tip = if show_bots {
+        "Ẩn Bots trong sidebar".to_string()
+    } else if s.bots.needs_you_total > 0 {
+        format!("Hiện Bots trong sidebar ({} chờ)", s.bots.needs_you_total)
+    } else {
+        "Hiện Bots trong sidebar".to_string()
     };
 
     row()
@@ -133,7 +261,7 @@ fn build_toolbar(s: &AppState, t: ThemeColors) -> El {
                         t.text_secondary,
                         t.chip_muted_bg,
                     )
-                    .help(format!("Tổng {sess_count} session")),
+                    .help(sess_tip),
                 ),
         )
         .child(spacer())
@@ -153,6 +281,17 @@ fn build_toolbar(s: &AppState, t: ThemeColors) -> El {
                             f(false);
                         }
                     }
+                }),
+        )
+        .child(
+            toolbar_icon_btn("btn-toggle-bots", &bots_tip, &icons::BOT, show_bots, t)
+                .on_press_tx(|s: &mut AppState, tx: &mut Tx| {
+                    let was_create_open = s.bot_create_open;
+                    s.toggle_show_bots_in_sidebar();
+                    if was_create_open && !s.bot_create_open {
+                        tx.blur();
+                    }
+                    s.return_focus();
                 }),
         )
         .child(
@@ -195,7 +334,13 @@ fn build_toolbar(s: &AppState, t: ThemeColors) -> El {
         .child(
             toolbar_icon_btn("btn-refresh", "Làm mới dữ liệu", &icons::REFRESH, false, t)
                 .on_press_tx(|s: &mut AppState, _tx: &mut Tx| {
-                    s.send(AppToBridge::RequestRefresh);
+                    if s.persisted.effective_sidebar_tab() == SidebarTab::Bots {
+                        if !s.demo_mode {
+                            s.send(AppToBridge::BotRefresh);
+                        }
+                    } else {
+                        s.send(AppToBridge::RequestRefresh);
+                    }
                     s.return_focus();
                 }),
         )
@@ -283,10 +428,8 @@ fn dock_action_btn(
 
 fn build_attention_strip(s: &AppState, t: ThemeColors) -> Option<El> {
     let att = s.collect_attention();
-    let total = att.waiting.len() + att.unread.len() + att.marked.len();
-    if total == 0 {
-        return None;
-    }
+    let hide_bots = s.persisted.bot_session_mode == BotSessionMode::Hidden;
+    let show_bot_icon = s.persisted.bot_session_mode != BotSessionMode::Mixed;
 
     #[derive(Clone, Copy)]
     enum AttKind {
@@ -297,13 +440,22 @@ fn build_attention_strip(s: &AppState, t: ThemeColors) -> Option<El> {
 
     let mut items = Vec::new();
     for it in &att.waiting {
-        items.push((AttKind::Waiting, it));
+        if !hide_bots || !it.is_bot {
+            items.push((AttKind::Waiting, it));
+        }
     }
     for it in &att.unread {
-        items.push((AttKind::Unread, it));
+        if !hide_bots || !it.is_bot {
+            items.push((AttKind::Unread, it));
+        }
     }
     for it in &att.marked {
-        items.push((AttKind::Marked, it));
+        if !hide_bots || !it.is_bot {
+            items.push((AttKind::Marked, it));
+        }
+    }
+    if items.is_empty() {
+        return None;
     }
 
     let max_chips = 4usize;
@@ -357,6 +509,10 @@ fn build_attention_strip(s: &AppState, t: ThemeColors) -> Option<El> {
             AttKind::Marked => chip.child(icons::svg(&icons::FLAG_FILLED, 10.0, fg)),
             _ => chip.child(el().size(6.0, 6.0).radius(999.0).fill(fg)),
         };
+
+        if show_bot_icon && it.is_bot {
+            chip = chip.child(icons::svg(&icons::BOT, 9.5, t.accent));
+        }
 
         chip = chip.child(
             text(format!("{} #{}", it.session_name, it.tab_pos))
@@ -418,7 +574,14 @@ fn build_search_bar(s: &AppState, t: ThemeColors) -> El {
         .grow(1.0)
         .min_w(0.0)
         .color(t.text)
-        .placeholder("Lọc session, tab, pane…", t.text_muted)
+        .placeholder(
+            if s.persisted.effective_sidebar_tab() == SidebarTab::Bots {
+                "Lọc bot, host, worker…"
+            } else {
+                "Lọc session, tab, pane…"
+            },
+            t.text_muted,
+        )
         .on_edit(|s: &mut AppState| &mut s.search_edit)
         .on_input_key(|s: &mut AppState, ev: &KeyEvent, tx: &mut Tx| {
             if ev.key == Key::Escape {
@@ -434,15 +597,24 @@ fn build_search_bar(s: &AppState, t: ThemeColors) -> El {
         })
         .on_submit(|s: &mut AppState, tx: &mut Tx| {
             let q = s.search_edit.text.trim().to_string();
-            let (by_g, _) = s.grouped_sessions(&q);
+            let parts = s.partitioned_groups(&q);
+            let mut found = None;
             for g in GroupId::ALL {
-                if let Some(first) = by_g.get(&g).and_then(|v| v.iter().find(|x| !x.info.dormant)) {
-                    s.send(AppToBridge::FocusSession {
-                        host_id: first.info.host_id,
-                        session_id: first.info.id,
-                    });
+                if let Some(first) = parts[&g].regular.iter().find(|x| !x.info.dormant) {
+                    found = Some((first.info.host_id, first.info.id));
                     break;
                 }
+            }
+            if found.is_none() {
+                for g in GroupId::ALL {
+                    if let Some(first) = parts[&g].bots.iter().find(|x| !x.info.dormant) {
+                        found = Some((first.info.host_id, first.info.id));
+                        break;
+                    }
+                }
+            }
+            if let Some((host_id, session_id)) = found {
+                s.send(AppToBridge::FocusSession { host_id, session_id });
             }
             tx.blur();
             if let Some(f) = &s.focus_tern {
@@ -502,92 +674,12 @@ fn build_search_bar(s: &AppState, t: ThemeColors) -> El {
         .child(pill)
 }
 
-fn build_group(
+fn append_group_count_badges(
+    mut head: El,
     s: &AppState,
-    g: GroupId,
-    sessions: &[OrderedSession],
-    gc: &crate::state::GroupCounts,
+    gc: &GroupCounts,
     t: ThemeColors,
 ) -> El {
-    let stage_c = t.stage_color(g);
-    let folded = s.persisted.fold_groups.get(&g).copied().unwrap_or(false);
-    let is_drop_head = matches!(
-        &s.active_drag,
-        Some(ActiveDrag {
-            kind: DragKind::Session { .. },
-            target: Some(DropTarget::GroupHeader(tg)),
-        }) if *tg == g
-    );
-
-    let mut head = row()
-        .key(format!("drag-grp|{}", g.id_str()))
-        .w_full()
-        .h(26.0)
-        .px(5.0)
-        .gap(5.0)
-        .radius(6.0)
-        .center_y()
-        .cursor(Cursor::Pointer)
-        .fill(if is_drop_head { t.accent.alpha(0.18) } else { Color::TRANSPARENT })
-        .border(if is_drop_head { 1.0 } else { 0.0 }, t.accent)
-        .hover_fill(t.surface_hover.alpha(0.55))
-        .on_press_tx(move |s: &mut AppState, _tx: &mut Tx| {
-            let cur = s.persisted.fold_groups.get(&g).copied().unwrap_or(false);
-            if cur {
-                s.persisted.fold_groups.remove(&g);
-            } else {
-                s.persisted.fold_groups.insert(g, true);
-            }
-            s.save();
-            s.return_focus();
-        })
-        .on_secondary_press(move |s: &mut AppState, press: PointerPress, tx: &mut Tx| {
-            let is_folded = s.persisted.fold_groups.get(&g).copied().unwrap_or(false);
-            let menu = PopupMenu::new()
-                .item(PopupItem::new("new_sess", format!("New session in {}", g.label())))
-                .item(PopupItem::new(
-                    "fold",
-                    if is_folded { "Expand column" } else { "Collapse column" },
-                ));
-            tx.popup_menu(menu, press, move |s: &mut AppState, picked, _| {
-                if let Some(act) = picked {
-                    if act == "new_sess" {
-                        s.send(AppToBridge::NewSession {
-                            stage: g,
-                            prompt_name: true,
-                            name: None,
-                        });
-                    } else if act == "fold" {
-                        if is_folded {
-                            s.persisted.fold_groups.remove(&g);
-                        } else {
-                            s.persisted.fold_groups.insert(g, true);
-                        }
-                        s.save();
-                    }
-                }
-                s.return_focus();
-            });
-        })
-        .child(icons::svg(
-            if folded { &icons::CHEVRON_RIGHT } else { &icons::CHEVRON_DOWN },
-            11.0,
-            t.text_muted,
-        ))
-        .child(el().size(6.0, 6.0).radius(999.0).fill(stage_c))
-        .child(
-            text(g.label())
-                .font(TextStyle::new(10.5, 700.0).tracking(0.6))
-                .color(stage_c),
-        )
-        .child(
-            text(sessions.len().to_string())
-                .font(TextStyle::new(10.5, 600.0).features("'tnum' 1"))
-                .color(t.text_muted)
-                .help(format!("{} session trong {}", sessions.len(), g.label())),
-        )
-        .child(spacer());
-
     let bv = &s.persisted.badge_vis;
     if bv.total && (!bv.hide_zero || gc.total > 0) {
         let (fg, bg) = if gc.total > 0 {
@@ -664,6 +756,104 @@ fn build_group(
                 ),
         );
     }
+    head
+}
+
+fn build_group(
+    s: &AppState,
+    g: GroupId,
+    part: &GroupPartition,
+    force_expand_bots: bool,
+    t: ThemeColors,
+) -> El {
+    let stage_c = t.stage_color(g);
+    let folded = s.persisted.fold_groups.get(&g).copied().unwrap_or(false);
+    let is_drop_head = matches!(
+        &s.active_drag,
+        Some(ActiveDrag {
+            kind: DragKind::Session { .. },
+            target: Some(DropTarget::GroupHeader(tg)),
+        }) if *tg == g
+    );
+
+    let reg_len = part.regular.len();
+    let bot_len = part.bots.len();
+    let count_tip = if bot_len > 0 {
+        format!("{reg_len} session trong {} (+ {bot_len} bot)", g.label())
+    } else {
+        format!("{reg_len} session trong {}", g.label())
+    };
+
+    let mut head = row()
+        .key(format!("drag-grp|{}", g.id_str()))
+        .w_full()
+        .h(26.0)
+        .px(5.0)
+        .gap(5.0)
+        .radius(6.0)
+        .center_y()
+        .cursor(Cursor::Pointer)
+        .fill(if is_drop_head { t.accent.alpha(0.18) } else { Color::TRANSPARENT })
+        .border(if is_drop_head { 1.0 } else { 0.0 }, t.accent)
+        .hover_fill(t.surface_hover.alpha(0.55))
+        .on_press_tx(move |s: &mut AppState, _tx: &mut Tx| {
+            let cur = s.persisted.fold_groups.get(&g).copied().unwrap_or(false);
+            if cur {
+                s.persisted.fold_groups.remove(&g);
+            } else {
+                s.persisted.fold_groups.insert(g, true);
+            }
+            s.save();
+            s.return_focus();
+        })
+        .on_secondary_press(move |s: &mut AppState, press: PointerPress, tx: &mut Tx| {
+            let is_folded = s.persisted.fold_groups.get(&g).copied().unwrap_or(false);
+            let menu = PopupMenu::new()
+                .item(PopupItem::new("new_sess", format!("New session in {}", g.label())))
+                .item(PopupItem::new(
+                    "fold",
+                    if is_folded { "Expand column" } else { "Collapse column" },
+                ));
+            tx.popup_menu(menu, press, move |s: &mut AppState, picked, _| {
+                if let Some(act) = picked {
+                    if act == "new_sess" {
+                        s.send(AppToBridge::NewSession {
+                            stage: g,
+                            prompt_name: true,
+                            name: None,
+                        });
+                    } else if act == "fold" {
+                        if is_folded {
+                            s.persisted.fold_groups.remove(&g);
+                        } else {
+                            s.persisted.fold_groups.insert(g, true);
+                        }
+                        s.save();
+                    }
+                }
+                s.return_focus();
+            });
+        })
+        .child(icons::svg(
+            if folded { &icons::CHEVRON_RIGHT } else { &icons::CHEVRON_DOWN },
+            11.0,
+            t.text_muted,
+        ))
+        .child(el().size(6.0, 6.0).radius(999.0).fill(stage_c))
+        .child(
+            text(g.label())
+                .font(TextStyle::new(10.5, 700.0).tracking(0.6))
+                .color(stage_c),
+        )
+        .child(
+            text(reg_len.to_string())
+                .font(TextStyle::new(10.5, 600.0).features("'tnum' 1"))
+                .color(t.text_muted)
+                .help(count_tip),
+        )
+        .child(spacer());
+
+    head = append_group_count_badges(head, s, &part.regular_counts, t);
 
     let mut box_col = col()
         .key(format!("grp-box-{}", g.id_str()))
@@ -676,7 +866,7 @@ fn build_group(
         .child(head);
 
     if !folded {
-        if sessions.is_empty() {
+        if part.regular.is_empty() && part.bots.is_empty() {
             box_col = box_col.child(
                 row()
                     .w_full()
@@ -690,9 +880,93 @@ fn build_group(
                     ),
             );
         } else {
-            for sess in sessions {
+            for sess in &part.regular {
                 box_col = box_col.child(build_session_block(s, sess, stage_c, t));
             }
+            if !part.bots.is_empty() {
+                box_col = box_col.child(build_group_bots_section(
+                    s,
+                    g,
+                    &part.bots,
+                    &part.bot_counts,
+                    stage_c,
+                    force_expand_bots,
+                    t,
+                ));
+            }
+        }
+    }
+
+    box_col
+}
+
+fn build_group_bots_section(
+    s: &AppState,
+    g: GroupId,
+    bots: &[OrderedSession],
+    bot_counts: &GroupCounts,
+    stage_c: Color,
+    force_expand: bool,
+    t: ThemeColors,
+) -> El {
+    let expanded = force_expand || s.persisted.is_group_bots_expanded(g);
+    let mut sub_head = row()
+        .key(format!("drag-grp-bots|{}", g.id_str()))
+        .w_full()
+        .h(22.0)
+        .px(5.0)
+        .gap(4.5)
+        .radius(5.0)
+        .center_y()
+        .cursor(Cursor::Pointer)
+        .hover_fill(t.surface_hover.alpha(0.55))
+        .help(if expanded {
+            format!("Thu gọn {} bot trong {}", bots.len(), g.label())
+        } else {
+            format!("Mở rộng {} bot trong {}", bots.len(), g.label())
+        })
+        .on_press_tx(move |s: &mut AppState, _tx: &mut Tx| {
+            s.toggle_group_bots_expanded(g);
+            s.return_focus();
+        })
+        .child(icons::svg(
+            if expanded {
+                &icons::CHEVRON_DOWN
+            } else {
+                &icons::CHEVRON_RIGHT
+            },
+            10.0,
+            t.text_muted,
+        ))
+        .child(icons::svg(&icons::BOT, 11.0, t.accent.alpha(0.85)))
+        .child(
+            text("BOTS")
+                .font(TextStyle::new(9.5, 700.0).tracking(0.6))
+                .color(t.text_secondary),
+        )
+        .child(
+            text(bots.len().to_string())
+                .font(TextStyle::new(10.0, 600.0).features("'tnum' 1"))
+                .color(t.text_muted),
+        )
+        .child(spacer());
+
+    sub_head = append_group_count_badges(sub_head, s, bot_counts, t);
+
+    let mut box_col = col()
+        .key(format!("grp-bots-box-{}", g.id_str()))
+        .w_full()
+        .mt(2.0)
+        .padding(4.0)
+        .gap(2.5)
+        .radius(7.0)
+        .fill(t.bg.alpha(0.55))
+        .border(1.0, t.border_subtle)
+        .child(sub_head);
+
+    if expanded {
+        for sess in bots {
+            box_col = box_col.child(build_session_block(s, sess, stage_c, t));
         }
     }
 
@@ -822,6 +1096,7 @@ fn build_session_block(
             let sk = skey.clone();
             let cur_grp = sess.group;
             let locked = sess.info.locked;
+            let is_bot = sess.is_bot;
             let host_opt = host_name_opt.clone();
             let sname = sess_name.clone();
             let scwd = saved_cwd.clone();
@@ -834,6 +1109,14 @@ fn build_session_block(
                 }
                 menu = menu
                     .item(PopupItem::new("rename", "Rename"))
+                    .item(PopupItem::new(
+                        "toggle_bot",
+                        if is_bot {
+                            "Bỏ phân loại Bot"
+                        } else {
+                            "Đánh dấu là Bot"
+                        },
+                    ))
                     .separator();
                 for g in GroupId::ALL {
                     menu = menu.item(
@@ -882,6 +1165,8 @@ fn build_session_block(
                                 old_skey: Some(sk_act.clone()),
                                 old_name: Some(n_act.clone()),
                             });
+                        } else if act == "toggle_bot" {
+                            s.set_session_bot_override(&sk_act, !is_bot);
                         } else if act == "up" {
                             s.step_session(&sk_act, -1);
                         } else if act == "down" {
@@ -937,7 +1222,13 @@ fn build_session_block(
                     .font(TextStyle::new(9.5, 600.0))
                     .color(if is_remote { t.host_remote_fg } else { t.host_local_fg }),
                 ),
-        )
+        );
+
+    if sess.is_bot {
+        l1 = l1.child(icons::svg(&icons::BOT, 10.5, t.accent.alpha(0.85)));
+    }
+
+    l1 = l1
         .child(
             text(sess.info.name.clone())
                 .font(if is_empty { TextStyle::new(11.5, 500.0) } else { TextStyle::new(12.0, 600.0) })
@@ -987,18 +1278,19 @@ fn build_session_block(
         );
     }
 
-    let mut block = col().key(format!("sess-block-{skey}")).w_full().gap(2.0).child(l1);
+    let mut block = col().key(format!("sess-block-{skey}")).w_full().gap(4.0).child(l1);
     if !sess_folded && !sess.info.tabs.is_empty() {
         let tab_count = sess.info.tabs.len();
-        let mut tabs_col = col().w_full().grow(1.0).min_w(0.0).gap(1.5);
+        let tabs_pl = if s.effective_width_px() < 260 { 20.0 } else { 28.0 };
+        let mut tabs_col = col().w_full().grow(1.0).min_w(0.0).gap(2.0);
         for tab in &sess.info.tabs {
             tabs_col = tabs_col.child(build_tab_block(s, hid, sid, is_cur, tab_count, tab, stage_c, t));
         }
         block = block.child(
             row()
                 .w_full()
-                .pl(10.0)
-                .gap(5.0)
+                .pl(tabs_pl)
+                .gap(7.0)
                 .child(el().w(1.0).h_full().fill(t.tree_line))
                 .child(tabs_col),
         );
@@ -1023,6 +1315,7 @@ fn build_tab_block(
     let tab_folded = s.persisted.fold_tabs.get(&tid.to_string()).copied().unwrap_or(false);
     let tab_pos = tab.pos;
     let tab_cwd = tab.cwd.clone();
+    let is_cmd_only = tab.is_cmd_only();
 
     let is_picked = matches!(
         &s.active_drag,
@@ -1041,22 +1334,49 @@ fn build_tab_block(
         Some(true) => [0.0, 0.0, 2.0, 0.0],
         None => [0.0, 0.0, 0.0, 0.0],
     };
+    let tab_fill = if is_cur {
+        stage_c.alpha(0.14)
+    } else if is_cmd_only {
+        t.cmd_tab_bg
+    } else {
+        t.agent_tab_bg
+    };
+    let tab_border = if is_cur {
+        stage_c.alpha(0.35)
+    } else if is_cmd_only {
+        t.cmd_tab_border
+    } else {
+        t.agent_tab_border
+    };
+    let (agent_border_sides, agent_border_color) = match drop_line {
+        Some(false) => ([2.0, 0.0, 0.0, 0.0], t.accent),
+        Some(true) => ([0.0, 0.0, 2.0, 0.0], t.accent),
+        None => ([1.0, 1.0, 1.0, 1.0], tab_border),
+    };
 
-    let mut l2 = row()
-        .key(format!("drag-tab|{sid}|{tab_pos}|{tid}"))
-        .w_full()
-        .h(24.0)
-        .px(5.0)
-        .gap(4.5)
-        .radius(5.0)
-        .center_y()
-        .hover_group()
-        .cursor(Cursor::Pointer)
-        .opacity(if is_picked { 0.50 } else { 1.0 })
-        .fill(if is_cur { stage_c.alpha(0.14) } else { Color::TRANSPARENT })
-        .border_sides(border_widths, t.accent)
-        .hover_fill(if is_cur { stage_c.alpha(0.20) } else { t.surface_hover })
-        .on_press_tx(move |s: &mut AppState, _tx: &mut Tx| {
+    let mut l2 = if is_cmd_only {
+        row()
+            .key(format!("cmd-tab-pill-{tid}"))
+            .w_frac(0.5)
+            .min_w(0.0)
+            .border(1.0, tab_border)
+    } else {
+        row()
+            .key(format!("drag-tab|{sid}|{tab_pos}|{tid}"))
+            .w_full()
+            .border_sides(agent_border_sides, agent_border_color)
+    }
+    .h(24.0)
+    .px(5.0)
+    .gap(4.5)
+    .radius(5.0)
+    .center_y()
+    .hover_group()
+    .cursor(Cursor::Pointer)
+    .opacity(if is_picked { 0.50 } else { 1.0 })
+    .fill(tab_fill)
+    .hover_fill(if is_cur { stage_c.alpha(0.20) } else { t.surface_hover })
+    .on_press_tx(move |s: &mut AppState, _tx: &mut Tx| {
             s.send(AppToBridge::FocusTab {
                 host_id: hid,
                 session_id: sid,
@@ -1150,7 +1470,13 @@ fn build_tab_block(
         .child(
             text(tab.title.clone())
                 .font(TextStyle::new(11.5, if is_cur { 600.0 } else { 400.0 }))
-                .color(if is_cur { t.text } else { t.text_secondary })
+                .color(if is_cur {
+                    t.text
+                } else if is_cmd_only {
+                    t.text_muted
+                } else {
+                    t.text_secondary
+                })
                 .truncate()
                 .min_w(0.0)
                 .grow(1.0),
@@ -1231,20 +1557,36 @@ fn build_tab_block(
         );
     }
 
-    let mut block = col().key(format!("tab-block-{tid}")).w_full().gap(1.5).child(l2);
+    let tab_row = if is_cmd_only {
+        row()
+            .key(format!("drag-tab|{sid}|{tab_pos}|{tid}"))
+            .w_full()
+            .border_sides(border_widths, t.accent)
+            .child(spacer())
+            .child(l2)
+    } else {
+        l2
+    };
+
+    let mut block = col().key(format!("tab-block-{tid}")).w_full().gap(1.5).child(tab_row);
     if has_sub && !tab_folded {
         let mut panes_col = col().w_full().grow(1.0).min_w(0.0).gap(1.0);
         for pane in &tab.panes {
             panes_col = panes_col.child(build_pane_row(s, hid, sid, tid, is_cur, pane, stage_c, t));
         }
-        block = block.child(
+        let panes_row = row()
+            .pl(9.0)
+            .gap(5.0)
+            .child(el().w(1.0).h_full().fill(t.tree_line))
+            .child(panes_col);
+        block = block.child(if is_cmd_only {
             row()
                 .w_full()
-                .pl(9.0)
-                .gap(5.0)
-                .child(el().w(1.0).h_full().fill(t.tree_line))
-                .child(panes_col),
-        );
+                .child(spacer())
+                .child(panes_row.w_frac(0.5).min_w(0.0))
+        } else {
+            panes_row.w_full()
+        });
     }
     block
 }
@@ -1349,7 +1691,24 @@ fn build_move_drawer(s: &AppState, t: ThemeColors) -> El {
         .gap(3.0)
         .scroll(ScrollSpec { stick_bottom: false });
 
-    for sess in s.all_sessions() {
+    let mode = s.persisted.bot_session_mode;
+    let mut ordered_rows: Vec<(crate::protocol::SessionInfo, bool)> = s
+        .all_sessions()
+        .into_iter()
+        .filter_map(|sess| {
+            let is_bot = s.is_bot_session(&sess);
+            if mode == BotSessionMode::Hidden && is_bot {
+                None
+            } else {
+                Some((sess, is_bot))
+            }
+        })
+        .collect();
+    if mode == BotSessionMode::Grouped {
+        ordered_rows.sort_by_key(|(_, is_bot)| *is_bot);
+    }
+
+    for (sess, is_bot) in ordered_rows {
         let sk = sess.skey();
         let is_empty = sess.tabs.is_empty();
         let cur_g = s.persisted.groups.get(&sk).copied().unwrap_or(GroupId::Todo);
@@ -1362,19 +1721,22 @@ fn build_move_drawer(s: &AppState, t: ThemeColors) -> El {
             .center_y()
             .radius(5.0)
             .fill(if is_empty { t.empty_sess_bg } else { t.surface })
-            .border(1.0, if is_empty { t.empty_sess_border } else { Color::TRANSPARENT })
-            .child(
-                text(format!(
-                    "{} · {}",
-                    if sess.host_name.is_empty() { "local" } else { sess.host_name.as_str() },
-                    sess.name
-                ))
-                .font(TextStyle::new(11.0, 500.0))
-                .color(if is_empty { t.empty_sess_text } else { t.text })
-                .truncate()
-                .min_w(0.0)
-                .grow(1.0),
-            );
+            .border(1.0, if is_empty { t.empty_sess_border } else { Color::TRANSPARENT });
+        if is_bot {
+            row_el = row_el.child(icons::svg(&icons::BOT, 10.5, t.accent.alpha(0.85)));
+        }
+        row_el = row_el.child(
+            text(format!(
+                "{} · {}",
+                if sess.host_name.is_empty() { "local" } else { sess.host_name.as_str() },
+                sess.name
+            ))
+            .font(TextStyle::new(11.0, 500.0))
+            .color(if is_empty { t.empty_sess_text } else { t.text })
+            .truncate()
+            .min_w(0.0)
+            .grow(1.0),
+        );
         for g in GroupId::ALL {
             let active = g == cur_g;
             let sc = t.stage_color(g);
@@ -1439,19 +1801,13 @@ fn build_move_drawer(s: &AppState, t: ThemeColors) -> El {
 }
 
 fn build_filter_drawer(s: &AppState, drawer: FilterDrawer, t: ThemeColors) -> El {
-    let mut r = row()
-        .w_full()
-        .flex_wrap()
-        .gap(4.0)
-        .padding(7.0)
-        .fill(t.header_bg)
-        .border_sides([1.0, 0.0, 0.0, 0.0], t.border_subtle);
     match drawer {
         FilterDrawer::Stages => {
+            let mut stages_row = row().w_full().flex_wrap().gap(4.0);
             for g in GroupId::ALL {
                 let on = s.persisted.is_stage_visible(g);
                 let sc = t.stage_color(g);
-                r = r.child(
+                stages_row = stages_row.child(
                     row()
                         .key(format!("flt-stg-{}", g.id_str()))
                         .px(6.0)
@@ -1478,7 +1834,7 @@ fn build_filter_drawer(s: &AppState, drawer: FilterDrawer, t: ThemeColors) -> El
                 );
             }
             let he = s.persisted.hide_empty;
-            r = r.child(
+            stages_row = stages_row.child(
                 filter_toggle_chip("flt-hide-empty", "Ẩn trống", None, he, t)
                     .help("Ẩn các cột Kanban không có session")
                     .on_press_tx(|s: &mut AppState, _tx: &mut Tx| {
@@ -1487,8 +1843,66 @@ fn build_filter_drawer(s: &AppState, drawer: FilterDrawer, t: ThemeColors) -> El
                         s.return_focus();
                     }),
             );
+
+            let mut bot_row = row()
+                .w_full()
+                .flex_wrap()
+                .gap(4.0)
+                .center_y()
+                .child(icons::svg(&icons::BOT, 11.0, t.accent))
+                .child(
+                    text("Bot:")
+                        .font(TextStyle::new(10.0, 600.0))
+                        .color(t.text_secondary),
+                );
+            let mode_items = [
+                (
+                    "flt-bot-grouped",
+                    BotSessionMode::Grouped,
+                    "Gom riêng các bot vào mục thu gọn ở cuối mỗi cột",
+                ),
+                (
+                    "flt-bot-mixed",
+                    BotSessionMode::Mixed,
+                    "Hiển thị chung bot và session như mặc định cũ",
+                ),
+                (
+                    "flt-bot-hidden",
+                    BotSessionMode::Hidden,
+                    "Ẩn hoàn toàn session của bot khỏi các cột Kanban",
+                ),
+            ];
+            for (key, mode, tip) in mode_items {
+                let on = s.persisted.bot_session_mode == mode;
+                bot_row = bot_row.child(
+                    filter_toggle_chip(key, mode.label(), None, on, t)
+                        .key(key)
+                        .help(tip)
+                        .on_press_tx(move |s: &mut AppState, _tx: &mut Tx| {
+                            s.set_bot_session_mode(mode);
+                            s.return_focus();
+                        }),
+                );
+            }
+
+            col()
+                .w_full()
+                .gap(5.0)
+                .padding(7.0)
+                .fill(t.header_bg)
+                .border_sides([1.0, 0.0, 0.0, 0.0], t.border_subtle)
+                .child(stages_row)
+                .child(el().w_full().h(1.0).fill(t.border_subtle))
+                .child(bot_row)
         }
         FilterDrawer::Badges => {
+            let mut r = row()
+                .w_full()
+                .flex_wrap()
+                .gap(4.0)
+                .padding(7.0)
+                .fill(t.header_bg)
+                .border_sides([1.0, 0.0, 0.0, 0.0], t.border_subtle);
             let bv = &s.persisted.badge_vis;
             let items: [(&'static str, &'static str, Option<Color>, &'static str, bool); 5] = [
                 ("total", "Tổng", Some(t.info), "Hiện/ẩn tổng số Agent (xanh dương)", bv.total),
@@ -1515,9 +1929,9 @@ fn build_filter_drawer(s: &AppState, drawer: FilterDrawer, t: ThemeColors) -> El
                         }),
                 );
             }
+            r
         }
     }
-    r
 }
 
 fn filter_toggle_chip(
@@ -1556,6 +1970,72 @@ fn filter_toggle_chip(
 }
 
 fn build_dock(s: &AppState, t: ThemeColors) -> El {
+    if s.persisted.effective_sidebar_tab() == SidebarTab::Bots {
+        return row()
+            .key("sb-dock-bots")
+            .w_full()
+            .h(34.0)
+            .px(7.0)
+            .gap(4.0)
+            .center_y()
+            .fill(t.header_bg)
+            .border_sides([1.0, 0.0, 0.0, 0.0], t.border_subtle)
+            .child(
+                dock_action_btn(
+                    "dock-new-bot",
+                    "Tạo Bot mới",
+                    &icons::PLUS,
+                    "Tạo Bot",
+                    s.bot_create_open,
+                    true,
+                    t,
+                )
+                .on_press_tx(|s: &mut AppState, tx: &mut Tx| {
+                    s.bot_create_open = !s.bot_create_open;
+                    if s.bot_create_open {
+                        if let Some(f) = &s.focus_tern {
+                            f(true);
+                        }
+                        tx.focus("bot-create-name", false);
+                    } else {
+                        tx.blur();
+                        s.return_focus();
+                    }
+                }),
+            )
+            .child(
+                dock_action_btn(
+                    "dock-bots-ny",
+                    "Mở hộp thư Needs You",
+                    &icons::INBOX,
+                    &format!("Chờ ({})", s.bots.needs_you_total),
+                    false,
+                    false,
+                    t,
+                )
+                .on_press_tx(|s: &mut AppState, tx: &mut Tx| {
+                    s.overview_tab = crate::state::OverviewTab::NeedsYou;
+                    overview::open_or_focus(s, tx);
+                }),
+            )
+            .child(spacer())
+            .child(
+                dock_action_btn(
+                    "dock-bots-ov",
+                    "Mở Bots trong Tổng quan",
+                    &icons::LAYOUT_GRID,
+                    "Chi tiết",
+                    false,
+                    false,
+                    t,
+                )
+                .on_press_tx(|s: &mut AppState, tx: &mut Tx| {
+                    s.overview_tab = crate::state::OverviewTab::Bots;
+                    overview::open_or_focus(s, tx);
+                }),
+            );
+    }
+
     row()
         .key("sb-dock")
         .w_full()
@@ -1651,18 +2131,22 @@ fn build_resize_handle(s: &AppState, t: ThemeColors) -> El {
         .child(indicator)
         .on_drag(|s: &mut AppState, drag: &mut Drag, _tx: &mut Tx| {
             let scale = if s.insets.scale > 0.25 { s.insets.scale } else { 1.0 };
-            let screen_x = drag
-                .screen_point()
-                .map(|(x, _)| x)
-                .unwrap_or_else(|| drag.window_point()[0].round() as i32);
+            let screen_x = crate::win32_dock::cursor_screen_x()
+                .or_else(|| drag.screen_point().map(|(x, _)| x));
             match drag.phase {
                 Phase::Down => {
-                    s.resize_anchor = Some((screen_x, s.effective_width_px()));
-                    s.resizing_width = Some(s.effective_width_px());
+                    if let Some(sx) = screen_x {
+                        let cur_w = s.effective_width_px();
+                        s.resize_anchor = Some((sx, cur_w));
+                        s.resizing_width = Some(cur_w);
+                        if let Some(f) = &s.set_resizing {
+                            f(true);
+                        }
+                    }
                 }
                 Phase::Move => {
-                    if let Some((start_x, start_w)) = s.resize_anchor {
-                        let delta_logical = (screen_x - start_x) as f32 / scale;
+                    if let (Some(sx), Some((start_x, start_w))) = (screen_x, s.resize_anchor) {
+                        let delta_logical = (sx - start_x) as f32 / scale;
                         let raw = match s.persisted.side {
                             Side::Left => start_w as f32 + delta_logical,
                             Side::Right => start_w as f32 - delta_logical,
@@ -1686,6 +2170,9 @@ fn build_resize_handle(s: &AppState, t: ThemeColors) -> El {
                     }
                     s.resize_anchor = None;
                     s.resizing_width = None;
+                    if let Some(f) = &s.set_resizing {
+                        f(false);
+                    }
                     s.sync_dock_css_and_window();
                     s.return_focus();
                 }
@@ -1795,7 +2282,9 @@ fn resolve_session_drop(src_skey: &str, hits: &[Picked]) -> Option<DropTarget> {
                 target_pos,
             });
         }
-        if let Some(grp_s) = k.strip_prefix("drag-grp|")
+        if let Some(grp_s) = k
+            .strip_prefix("drag-grp|")
+            .or_else(|| k.strip_prefix("drag-grp-bots|"))
             && let Some(group) = GroupId::from_str_id(grp_s)
         {
             return Some(DropTarget::GroupHeader(group));

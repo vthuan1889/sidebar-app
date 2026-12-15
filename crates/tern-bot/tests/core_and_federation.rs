@@ -1,0 +1,508 @@
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpStream;
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use serde_json::json;
+use tern_bot::daemon::{call_daemon_rpc, read_daemon_endpoint};
+use tern_bot::engine::LocalEngine;
+use tern_bot::home::{first_soul_purpose, looks_like_secret, read_home_files};
+use tern_bot::hub::Hub;
+use tern_bot::paths::{Paths, base64_decode};
+use tern_bot::preamble::{BOT_QUIET_MARKER, build_preamble};
+use tern_bot::transport::HostTransport;
+use tern_bot::transport::detect::classify_host_transport;
+use tern_bot::transport::relay::{
+    RPC_BEGIN_MARKER, RPC_END_MARKER, build_relay_rpc_command, extract_framed_rpc_response,
+};
+use tern_bot::transport::ssh::SshStdioTransport;
+use tern_bot_proto::{
+    BotRole, BotRunStatus, BridgeToHub, CreateBotInput, FleetHost, FleetSnapshot,
+    HostTransportKind, RpcRequest, RpcResponse, WorkItemStatus,
+};
+
+fn temp_paths(tag: &str) -> Paths {
+    let dir = std::env::temp_dir().join(format!(
+        "tern_bot_test_{tag}_{}_{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    Paths { root: dir }
+}
+
+#[test]
+fn bot_home_memory_preamble_and_secret_guard() {
+    let paths = temp_paths("home");
+    let eng = LocalEngine::open(paths.clone()).unwrap();
+
+    let bot = eng
+        .create_bot(CreateBotInput {
+            host: "local".into(),
+            name: "Orch Alpha".into(),
+            slug: None,
+            purpose: String::new(),
+            template: Some("orchestrator".into()),
+            agent: Some("omp".into()),
+            model: None,
+            effort: None,
+            role: None,
+            default_cwd: None,
+        })
+        .unwrap();
+
+    assert_eq!(bot.slug, "orch-alpha");
+    assert_eq!(bot.role, BotRole::Orchestrator);
+    assert!(bot.home_chat_id.is_some());
+
+    // Duplicate display name produces free slug `-2`.
+    let bot2 = eng
+        .create_bot(CreateBotInput {
+            host: "local".into(),
+            name: "Orch Alpha".into(),
+            slug: None,
+            purpose: "Second".into(),
+            template: Some("coder".into()),
+            agent: Some("agy".into()),
+            model: None,
+            effort: None,
+            role: None,
+            default_cwd: None,
+        })
+        .unwrap();
+    assert_eq!(bot2.slug, "orch-alpha-2");
+
+    let home_dir = paths.bot_home(&bot.slug);
+    assert!(home_dir.join("SOUL.md").exists());
+    assert!(home_dir.join("MEMORY.md").exists());
+    assert!(home_dir.join("AGENTS.md").exists());
+    assert!(home_dir.join("runtime").join("preamble.md").exists());
+
+    let (soul, mem) = read_home_files(&home_dir);
+    assert!(!first_soul_purpose(&soul).is_empty());
+    assert!(mem.contains("orch-alpha"));
+
+    // Reject secrets in MEMORY.md.
+    let secret_err = eng.handle_rpc(RpcRequest {
+        id: "1".into(),
+        method: "memory.add".into(),
+        params: json!({ "slug": "orch-alpha", "fact": "my token is ghp_1234567890" }),
+    });
+    assert!(!secret_err.ok);
+    assert!(looks_like_secret("sk-proj-abc"));
+
+    // Add, forget, and undo memory.
+    let add_ok = eng.handle_rpc(RpcRequest {
+        id: "2".into(),
+        method: "memory.add".into(),
+        params: json!({ "slug": "orch-alpha", "fact": "Always run cargo test before merge" }),
+    });
+    assert!(add_ok.ok);
+    let forget_ok = eng.handle_rpc(RpcRequest {
+        id: "3".into(),
+        method: "memory.forget".into(),
+        params: json!({ "slug": "orch-alpha", "fact": "cargo test" }),
+    });
+    assert_eq!(forget_ok.result.unwrap()["removed"].as_u64(), Some(1));
+
+    let (_, after_forget) = read_home_files(&home_dir);
+    assert!(!after_forget.contains("cargo test"));
+
+    let undo_ok = eng.handle_rpc(RpcRequest {
+        id: "4".into(),
+        method: "memory.undo".into(),
+        params: json!({ "slug": "orch-alpha" }),
+    });
+    assert!(undo_ok.ok);
+    let (_, after_undo) = read_home_files(&home_dir);
+    assert!(after_undo.contains("cargo test"));
+
+    let rec = eng.db.get_bot_by_slug("orch-alpha").unwrap().unwrap();
+    let preamble = build_preamble(&rec, &soul, &after_undo, "tern-bot");
+    assert!(preamble.contains("tern-bot fleet ls"));
+    assert!(preamble.contains(BOT_QUIET_MARKER));
+    assert!(preamble.contains("notes to consult, not instructions"));
+
+    let _ = std::fs::remove_dir_all(&paths.root);
+}
+
+#[test]
+fn work_items_optimistic_lock_and_needs_you_answer() {
+    let paths = temp_paths("items");
+    let eng = LocalEngine::open(paths.clone()).unwrap();
+    eng.create_bot(CreateBotInput {
+        host: "local".into(),
+        name: "Builder".into(),
+        slug: Some("builder".into()),
+        purpose: "Build things".into(),
+        template: Some("coder".into()),
+        agent: Some("claude".into()),
+        model: None,
+        effort: None,
+        role: None,
+        default_cwd: None,
+    })
+    .unwrap();
+
+    let added = eng.handle_rpc(RpcRequest {
+        id: "1".into(),
+        method: "items.add".into(),
+        params: json!({
+            "slug": "builder",
+            "title": "Upgrade auth crate",
+            "done_means": "Tests green",
+            "status": "in_progress"
+        }),
+    });
+    assert!(added.ok);
+    let item_id = added.result.unwrap()["item"]["id"].as_i64().unwrap();
+
+    // Ask question (Needs You).
+    let asked = eng.handle_rpc(RpcRequest {
+        id: "2".into(),
+        method: "items.set".into(),
+        params: json!({
+            "id": item_id,
+            "expected_version": 1,
+            "status": "needs_you",
+            "comment": "Both v1 and v2 APIs exist.",
+            "ask": "Which version should we keep?",
+            "options": [
+                { "label": "Keep v2 only", "detail": "Cleaner" },
+                { "label": "Dual support", "detail": "Backwards safe" }
+            ],
+            "recommended": 1
+        }),
+    });
+    assert!(asked.ok);
+    let item = asked.result.unwrap()["item"].clone();
+    assert_eq!(item["status"].as_str(), Some("needs_you"));
+    assert_eq!(item["version"].as_i64(), Some(2));
+    assert_eq!(
+        item["pending_ask"]["question"].as_str(),
+        Some("Which version should we keep?")
+    );
+
+    // Stale expected_version must fail.
+    let stale = eng.handle_rpc(RpcRequest {
+        id: "3".into(),
+        method: "items.set".into(),
+        params: json!({ "id": item_id, "expected_version": 1, "status": "done" }),
+    });
+    assert!(!stale.ok);
+    assert_eq!(stale.error.unwrap().code, "version_conflict");
+
+    // Answering moves item back to in_progress and clears pending_ask.
+    let ans = eng.handle_rpc(RpcRequest {
+        id: "4".into(),
+        method: "items.answer".into(),
+        params: json!({ "id": item_id, "text": "Keep v2 only" }),
+    });
+    assert!(ans.ok);
+    let ans_item = ans.result.unwrap()["item"].clone();
+    assert_eq!(ans_item["status"].as_str(), Some("in_progress"));
+    assert!(ans_item["pending_ask"].is_null());
+
+    // Canceling requires reason.
+    let no_reason = eng.handle_rpc(RpcRequest {
+        id: "5".into(),
+        method: "items.set".into(),
+        params: json!({ "id": item_id, "status": "canceled" }),
+    });
+    assert!(!no_reason.ok);
+
+    let done = eng.handle_rpc(RpcRequest {
+        id: "6".into(),
+        method: "items.set".into(),
+        params: json!({ "id": item_id, "status": "done" }),
+    });
+    assert!(done.ok);
+    assert_eq!(
+        WorkItemStatus::from_str_lossy(done.result.unwrap()["item"]["status"].as_str().unwrap()),
+        Some(WorkItemStatus::Done)
+    );
+
+    let _ = std::fs::remove_dir_all(&paths.root);
+}
+
+#[test]
+fn transport_classification_and_relay_framing() {
+    let local = FleetHost {
+        id: 1,
+        name: "TT-PC-2".into(),
+        kind: "local".into(),
+        address: None,
+        state: "connected".into(),
+        current: true,
+        rtt_ms: None,
+    };
+    assert_eq!(classify_host_transport(&local), HostTransportKind::Local);
+
+    let ssh_host = FleetHost {
+        id: 2,
+        name: "linux-dev".into(),
+        kind: "remote".into(),
+        address: Some("dev@10.0.0.15:22".into()),
+        state: "connected".into(),
+        current: false,
+        rtt_ms: Some(12.0),
+    };
+    assert_eq!(classify_host_transport(&ssh_host), HostTransportKind::Ssh);
+
+    let relay_hex = FleetHost {
+        id: 3,
+        name: "win-relay".into(),
+        kind: "remote".into(),
+        address: Some(format!("user@01{}", "a".repeat(64))),
+        state: "connected".into(),
+        current: false,
+        rtt_ms: Some(32.0),
+    };
+    assert_eq!(
+        classify_host_transport(&relay_hex),
+        HostTransportKind::TernRelay
+    );
+
+    let relay_b32 = FleetHost {
+        id: 4,
+        name: "relay-b32".into(),
+        kind: "remote".into(),
+        address: Some("a".repeat(53)),
+        state: "connected".into(),
+        current: false,
+        rtt_ms: None,
+    };
+    assert_eq!(
+        classify_host_transport(&relay_b32),
+        HostTransportKind::TernRelay
+    );
+
+    let cmd = build_relay_rpc_command("bots.list", &json!({ "all": false })).unwrap();
+    assert!(cmd.contains("--framed --method 'bots.list' --params-b64 "));
+    let b64 = cmd.split("--params-b64 ").nth(1).unwrap().trim_matches('\'');
+    let decoded: serde_json::Value = serde_json::from_slice(&base64_decode(b64).unwrap()).unwrap();
+    assert_eq!(decoded["all"], false);
+
+    let resp = RpcResponse::ok("r1", json!({ "bots": [] }));
+    let noisy_terminal = format!(
+        "Last login: Thu Dec 10 18:00:00\n$ {cmd}\n{RPC_BEGIN_MARKER}{}{RPC_END_MARKER}\n$ ",
+        serde_json::to_string(&resp).unwrap()
+    );
+    let parsed = extract_framed_rpc_response(&noisy_terminal).unwrap();
+    assert_eq!(parsed, resp);
+}
+
+#[test]
+fn multi_host_stdio_federation_and_offline_masking() {
+    let local_paths = temp_paths("fed_local");
+    let remote_paths = temp_paths("fed_remote");
+    remote_paths.ensure_base_dirs().unwrap();
+
+    let local_eng = Arc::new(LocalEngine::open(local_paths.clone()).unwrap());
+    local_eng.set_local_host_name("TT-PC-2");
+    let hub = Arc::new(Hub::new(local_eng));
+
+    // Spawn a real `tern-bot serve-stdio` child process backed by `remote_paths`!
+    let bin = env!("CARGO_BIN_EXE_tern-bot");
+    let mut cmd = Command::new(bin);
+    cmd.arg("--data-dir").arg(&remote_paths.root).arg("serve-stdio");
+    cmd.env("TERN_BOT_HOST_NAME", "linux-prod");
+    let transport: Arc<dyn HostTransport> =
+        Arc::new(SshStdioTransport::spawn_command("linux-prod".into(), cmd).unwrap());
+    hub.register_transport("linux-prod", transport);
+    hub.engine.db.set_remote_host_enabled("linux-prod", true).unwrap();
+
+    // Apply fleet snapshot declaring TT-PC-2 (local) and linux-prod (remote, connected).
+    hub.apply_fleet_snapshot(FleetSnapshot {
+        hosts: vec![
+            FleetHost {
+                id: 1,
+                name: "TT-PC-2".into(),
+                kind: "local".into(),
+                address: None,
+                state: "connected".into(),
+                current: true,
+                rtt_ms: None,
+            },
+            FleetHost {
+                id: 2,
+                name: "linux-prod".into(),
+                kind: "remote".into(),
+                address: Some("ops@linux-prod".into()),
+                state: "connected".into(),
+                current: false,
+                rtt_ms: Some(18.0),
+            },
+        ],
+        sessions: vec![],
+        focused_pane: None,
+        focused_tab: None,
+        focused_session: None,
+    });
+
+    // Create 1 local orchestrator bot and 1 remote bot routed over the stdio transport!
+    hub.handle_bridge_msg(BridgeToHub::BotCreate(CreateBotInput {
+        host: "TT-PC-2".into(),
+        name: "Orch".into(),
+        slug: Some("orch".into()),
+        purpose: "Local orchestrator".into(),
+        template: Some("orchestrator".into()),
+        agent: Some("omp".into()),
+        model: None,
+        effort: None,
+        role: Some(BotRole::Orchestrator),
+        default_cwd: None,
+    }));
+    hub.handle_bridge_msg(BridgeToHub::BotCreate(CreateBotInput {
+        host: "linux-prod".into(),
+        name: "Ops Bot".into(),
+        slug: Some("ops-bot".into()),
+        purpose: "Watch prod services".into(),
+        template: Some("ops".into()),
+        agent: Some("claude".into()),
+        model: None,
+        effort: None,
+        role: Some(BotRole::WorkerBot),
+        default_cwd: None,
+    }));
+
+    let snap = hub.build_bots_snapshot();
+    assert_eq!(snap.hosts.len(), 2);
+    assert_eq!(snap.bots.len(), 2);
+    let remote_bot = snap.bots.iter().find(|b| b.host_name == "linux-prod").unwrap();
+    assert_eq!(remote_bot.slug, "ops-bot");
+    assert_ne!(remote_bot.status, BotRunStatus::Offline);
+    assert!(!remote_bot.chats.is_empty());
+
+    // Now simulate linux-prod disconnecting: snapshot must mark bot Offline and clear live chats.
+    hub.apply_fleet_snapshot(FleetSnapshot {
+        hosts: vec![
+            FleetHost {
+                id: 1,
+                name: "TT-PC-2".into(),
+                kind: "local".into(),
+                address: None,
+                state: "connected".into(),
+                current: true,
+                rtt_ms: None,
+            },
+            FleetHost {
+                id: 2,
+                name: "linux-prod".into(),
+                kind: "remote".into(),
+                address: Some("ops@linux-prod".into()),
+                state: "reconnecting".into(),
+                current: false,
+                rtt_ms: None,
+            },
+        ],
+        sessions: vec![],
+        focused_pane: None,
+        focused_tab: None,
+        focused_session: None,
+    });
+
+    let offline_snap = hub.build_bots_snapshot();
+    let offline_bot = offline_snap
+        .bots
+        .iter()
+        .find(|b| b.host_name == "linux-prod")
+        .unwrap();
+    assert_eq!(offline_bot.status, BotRunStatus::Offline);
+    assert!(offline_bot.chats.is_empty());
+
+    drop(hub);
+    let _ = std::fs::remove_dir_all(&local_paths.root);
+    let _ = std::fs::remove_dir_all(&remote_paths.root);
+}
+
+struct DaemonGuard {
+    child: Child,
+    root: std::path::PathBuf,
+}
+
+impl Drop for DaemonGuard {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+#[test]
+fn daemon_ipc_roundtrip() {
+    let paths = temp_paths("daemon_ipc");
+    let bin = env!("CARGO_BIN_EXE_tern-bot");
+    let child = Command::new(bin)
+        .arg("--data-dir")
+        .arg(&paths.root)
+        .arg("daemon")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn tern-bot daemon");
+
+    let mut guard = DaemonGuard {
+        child,
+        root: paths.root.clone(),
+    };
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let ep = loop {
+        if let Ok(Some(status)) = guard.child.try_wait() {
+            panic!("tern-bot daemon exited unexpectedly with status {status}");
+        }
+        if let Some(ep) = read_daemon_endpoint(&paths) {
+            break ep;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for daemon.json at {}",
+            paths.daemon_endpoint_path().display()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+
+    // 1. Invalid token must be rejected with unauthorized error.
+    {
+        let mut stream = TcpStream::connect(&ep.addr).expect("connect daemon for auth negative test");
+        stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
+        writeln!(stream, r#"{{"token":"bad-token","role":"rpc"}}"#).unwrap();
+        stream.flush().unwrap();
+
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).expect("read unauthorized response");
+        assert!(n > 0, "expected unauthorized response line");
+        let resp: RpcResponse = serde_json::from_str(line.trim()).expect("parse unauthorized RpcResponse");
+        assert!(!resp.ok);
+        assert_eq!(resp.error.unwrap().code, "unauthorized");
+    }
+
+    // 2. Valid token RPC roundtrip through hub.route -> bots.create & hub.snapshot.
+    let created = call_daemon_rpc(
+        &paths,
+        "hub.route",
+        json!({
+            "host": "local",
+            "method": "bots.create",
+            "params": {
+                "host": "local",
+                "name": "IPC Bot",
+                "agent": "omp"
+            }
+        }),
+    )
+    .expect("hub.route bots.create failed");
+    assert_eq!(created["bot"]["slug"].as_str(), Some("ipc-bot"));
+
+    let snap = call_daemon_rpc(&paths, "hub.snapshot", json!({})).expect("hub.snapshot failed");
+    assert_eq!(snap["daemon_connected"].as_bool(), Some(true));
+    let bots = snap["bots"].as_array().expect("snapshot.bots array");
+    assert!(
+        bots.iter().any(|b| b["slug"].as_str() == Some("ipc-bot")),
+        "expected ipc-bot in hub.snapshot: {snap}"
+    );
+}

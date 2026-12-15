@@ -1,0 +1,774 @@
+use rusqlite::{OptionalExtension, params};
+use tern_bot_proto::{
+    BotChatSummary, BotRole, BotRunStatus, BotSummary, BotWorkerSummary, HostBotStatus,
+    HostTransportKind, RemoteInstallState,
+};
+
+use crate::paths::now_unix_ms;
+
+use super::Db;
+
+#[derive(Clone, Debug)]
+pub struct BotRecord {
+    pub id: String,
+    pub slug: String,
+    pub name: String,
+    pub host_name: String,
+    pub agent: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub role: BotRole,
+    pub purpose: String,
+    pub paused: bool,
+    pub default_cwd: Option<String>,
+    pub avatar_color: String,
+    pub home_chat_id: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Clone, Debug)]
+pub struct MemoryHistoryEntry {
+    pub id: String,
+    pub bot_id: String,
+    pub kind: String,
+    pub before_text: String,
+    pub after_text: String,
+    pub summary: String,
+    pub created_at: i64,
+}
+
+#[derive(Clone, Debug)]
+pub struct RemoteHostRecord {
+    pub name: String,
+    pub address: Option<String>,
+    pub tern_host_id: Option<u64>,
+    pub transport: HostTransportKind,
+    pub state: String,
+    pub max_concurrent_workers: u32,
+    pub enabled: bool,
+    pub auto_update: bool,
+    pub install_state: RemoteInstallState,
+    pub install_step: Option<String>,
+    pub remote_os: Option<String>,
+    pub remote_arch: Option<String>,
+    pub remote_bin_path: Option<String>,
+    pub installed_build_id: Option<String>,
+    pub last_error: Option<String>,
+    pub last_failed_build_id: Option<String>,
+    pub updated_at: i64,
+}
+
+pub fn pick_avatar_color(slug: &str) -> &'static str {
+    const PALETTE: &[&str] = &[
+        "#58a6ff", "#4cc9e8", "#a371f7", "#7dd387", "#f6b93b", "#ff7b72", "#d2a8ff",
+    ];
+    let sum: usize = slug.bytes().map(|b| b as usize).sum();
+    PALETTE[sum % PALETTE.len()]
+}
+
+impl Db {
+    pub fn insert_bot(&self, rec: &BotRecord) -> Result<(), String> {
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO bots (
+                id, slug, name, host_name, agent, model, effort, role, purpose,
+                paused, default_cwd, avatar_color, home_chat_id, created_at, updated_at
+            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
+            params![
+                rec.id,
+                rec.slug,
+                rec.name,
+                rec.host_name,
+                rec.agent,
+                rec.model,
+                rec.effort,
+                rec.role.as_str(),
+                rec.purpose,
+                if rec.paused { 1 } else { 0 },
+                rec.default_cwd,
+                rec.avatar_color,
+                rec.home_chat_id,
+                rec.created_at,
+                rec.updated_at,
+            ],
+        )
+        .map_err(|e| format!("insert bot failed: {e}"))?;
+        Ok(())
+    }
+
+    pub fn get_bot_by_slug(&self, slug: &str) -> Result<Option<BotRecord>, String> {
+        let conn = self.conn();
+        conn.query_row(
+            "SELECT id, slug, name, host_name, agent, model, effort, role, purpose,
+                    paused, default_cwd, avatar_color, home_chat_id, created_at, updated_at
+             FROM bots WHERE slug = ?1",
+            [slug],
+            row_to_bot_record,
+        )
+        .optional()
+        .map_err(|e| format!("query bot failed: {e}"))
+    }
+
+    pub fn list_bot_records(&self) -> Result<Vec<BotRecord>, String> {
+        let conn = self.conn();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, slug, name, host_name, agent, model, effort, role, purpose,
+                        paused, default_cwd, avatar_color, home_chat_id, created_at, updated_at
+                 FROM bots
+                 ORDER BY CASE WHEN role = 'orchestrator' THEN 0 ELSE 1 END, created_at ASC",
+            )
+            .map_err(|e| format!("prepare bots failed: {e}"))?;
+        let rows = stmt
+            .query_map([], row_to_bot_record)
+            .map_err(|e| format!("query bots failed: {e}"))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| format!("read bot row failed: {e}"))?);
+        }
+        Ok(out)
+    }
+
+    pub fn update_bot_fields(
+        &self,
+        slug: &str,
+        agent: Option<&str>,
+        model: Option<Option<&str>>,
+        effort: Option<Option<&str>>,
+        purpose: Option<&str>,
+        role: Option<BotRole>,
+    ) -> Result<BotRecord, String> {
+        let mut cur = self
+            .get_bot_by_slug(slug)?
+            .ok_or_else(|| format!("bot_not_found: '{slug}'"))?;
+        if let Some(a) = agent {
+            cur.agent = a.to_string();
+        }
+        if let Some(m) = model {
+            cur.model = m.map(ToString::to_string);
+        }
+        if let Some(e) = effort {
+            cur.effort = e.map(ToString::to_string);
+        }
+        if let Some(p) = purpose {
+            cur.purpose = p.to_string();
+        }
+        if let Some(r) = role {
+            cur.role = r;
+        }
+        cur.updated_at = now_unix_ms();
+        let conn = self.conn();
+        conn.execute(
+            "UPDATE bots SET agent=?1, model=?2, effort=?3, purpose=?4, role=?5, updated_at=?6 WHERE slug=?7",
+            params![
+                cur.agent,
+                cur.model,
+                cur.effort,
+                cur.purpose,
+                cur.role.as_str(),
+                cur.updated_at,
+                slug
+            ],
+        )
+        .map_err(|e| format!("update bot failed: {e}"))?;
+        Ok(cur)
+    }
+
+    pub fn set_bot_paused(&self, slug: &str, paused: bool) -> Result<BotRecord, String> {
+        let mut cur = self
+            .get_bot_by_slug(slug)?
+            .ok_or_else(|| format!("bot_not_found: '{slug}'"))?;
+        cur.paused = paused;
+        cur.updated_at = now_unix_ms();
+        let conn = self.conn();
+        conn.execute(
+            "UPDATE bots SET paused=?1, updated_at=?2 WHERE slug=?3",
+            params![if paused { 1 } else { 0 }, cur.updated_at, slug],
+        )
+        .map_err(|e| format!("pause bot failed: {e}"))?;
+        Ok(cur)
+    }
+
+    pub fn delete_bot(&self, slug: &str) -> Result<Option<BotRecord>, String> {
+        let existing = self.get_bot_by_slug(slug)?;
+        if existing.is_some() {
+            let conn = self.conn();
+            conn.execute("DELETE FROM bots WHERE slug = ?1", [slug])
+                .map_err(|e| format!("delete bot failed: {e}"))?;
+        }
+        Ok(existing)
+    }
+
+    pub fn ensure_home_chat(&self, bot: &BotRecord) -> Result<BotChatSummary, String> {
+        if let Some(chat_id) = &bot.home_chat_id
+            && let Some(c) = self.get_chat(chat_id)?
+        {
+            return Ok(c);
+        }
+        let chats = self.list_chats(&bot.id, false)?;
+        if let Some(home) = chats.into_iter().find(|c| c.kind == "home") {
+            let conn = self.conn();
+            conn.execute(
+                "UPDATE bots SET home_chat_id=?1 WHERE id=?2",
+                params![home.id, bot.id],
+            )
+            .map_err(|e| format!("link home chat failed: {e}"))?;
+            return Ok(home);
+        }
+        let created = self.create_chat(
+            &bot.id,
+            "home",
+            &format!("{} Chat", bot.name),
+            &bot.agent,
+            Some(format!("bot:{}", bot.slug)),
+        )?;
+        let conn = self.conn();
+        conn.execute(
+            "UPDATE bots SET home_chat_id=?1 WHERE id=?2",
+            params![created.id, bot.id],
+        )
+        .map_err(|e| format!("save home chat id failed: {e}"))?;
+        Ok(created)
+    }
+
+    pub fn create_chat(
+        &self,
+        bot_id: &str,
+        kind: &str,
+        title: &str,
+        agent: &str,
+        tern_session_name: Option<String>,
+    ) -> Result<BotChatSummary, String> {
+        let now = now_unix_ms();
+        let id = format!("chat_{}", uuid::Uuid::new_v4().simple());
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO bot_chats (
+                id, bot_id, kind, title, tern_session_name, agent, status, updated_at
+            ) VALUES (?1,?2,?3,?4,?5,?6,'open',?7)",
+            params![id, bot_id, kind, title, tern_session_name, agent, now],
+        )
+        .map_err(|e| format!("create chat failed: {e}"))?;
+        Ok(BotChatSummary {
+            id,
+            bot_id: bot_id.to_string(),
+            kind: kind.to_string(),
+            title: title.to_string(),
+            tern_session_name,
+            tern_pane_id: None,
+            agent: agent.to_string(),
+            status: "open".to_string(),
+            last_ask: None,
+            last_answer: None,
+            updated_at: now,
+        })
+    }
+
+    pub fn get_chat(&self, chat_id: &str) -> Result<Option<BotChatSummary>, String> {
+        let conn = self.conn();
+        conn.query_row(
+            "SELECT id, bot_id, kind, title, tern_session_name, tern_pane_id, agent, status, last_ask, last_answer, updated_at
+             FROM bot_chats WHERE id = ?1",
+            [chat_id],
+            row_to_chat_summary,
+        )
+        .optional()
+        .map_err(|e| format!("query chat failed: {e}"))
+    }
+
+    pub fn list_chats(&self, bot_id: &str, include_closed: bool) -> Result<Vec<BotChatSummary>, String> {
+        let conn = self.conn();
+        let sql = if include_closed {
+            "SELECT id, bot_id, kind, title, tern_session_name, tern_pane_id, agent, status, last_ask, last_answer, updated_at
+             FROM bot_chats WHERE bot_id = ?1 ORDER BY CASE WHEN kind='home' THEN 0 ELSE 1 END, updated_at DESC"
+        } else {
+            "SELECT id, bot_id, kind, title, tern_session_name, tern_pane_id, agent, status, last_ask, last_answer, updated_at
+             FROM bot_chats WHERE bot_id = ?1 AND status != 'closed' ORDER BY CASE WHEN kind='home' THEN 0 ELSE 1 END, updated_at DESC"
+        };
+        let mut stmt = conn.prepare(sql).map_err(|e| format!("prepare chats failed: {e}"))?;
+        let rows = stmt
+            .query_map([bot_id], row_to_chat_summary)
+            .map_err(|e| format!("query chats failed: {e}"))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| format!("read chat row failed: {e}"))?);
+        }
+        Ok(out)
+    }
+
+    pub fn update_chat_pane(
+        &self,
+        chat_id: &str,
+        tern_session_name: Option<&str>,
+        tern_pane_id: Option<u64>,
+        status: Option<&str>,
+    ) -> Result<(), String> {
+        let conn = self.conn();
+        let now = now_unix_ms();
+        conn.execute(
+            "UPDATE bot_chats
+             SET tern_session_name = COALESCE(?1, tern_session_name),
+                 tern_pane_id = COALESCE(?2, tern_pane_id),
+                 status = COALESCE(?3, status),
+                 updated_at = ?4
+             WHERE id = ?5",
+            params![
+                tern_session_name,
+                tern_pane_id.map(|v| v as i64),
+                status,
+                now,
+                chat_id
+            ],
+        )
+        .map_err(|e| format!("update chat pane failed: {e}"))?;
+        Ok(())
+    }
+
+    pub fn update_chat_status_by_pane(&self, pane_id: u64, status: &str) -> Result<(), String> {
+        let conn = self.conn();
+        conn.execute(
+            "UPDATE bot_chats SET status = ?1, updated_at = ?2 WHERE tern_pane_id = ?3",
+            params![status, now_unix_ms(), pane_id as i64],
+        )
+        .map_err(|e| format!("update chat status failed: {e}"))?;
+        Ok(())
+    }
+
+    pub fn clear_closed_pane_id(&self, pane_id: u64) -> Result<(), String> {
+        let conn = self.conn();
+        conn.execute(
+            "UPDATE bot_chats SET tern_pane_id = NULL WHERE tern_pane_id = ?1",
+            [pane_id as i64],
+        )
+        .map_err(|e| format!("clear closed pane failed: {e}"))?;
+        Ok(())
+    }
+
+    pub fn record_memory_change(
+        &self,
+        bot_id: &str,
+        kind: &str,
+        before_text: &str,
+        after_text: &str,
+        summary: &str,
+    ) -> Result<String, String> {
+        let id = format!("mh_{}", uuid::Uuid::new_v4().simple());
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO memory_history (id, bot_id, kind, before_text, after_text, summary, created_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7)",
+            params![id, bot_id, kind, before_text, after_text, summary, now_unix_ms()],
+        )
+        .map_err(|e| format!("record memory history failed: {e}"))?;
+        Ok(id)
+    }
+
+    pub fn list_memory_history(&self, bot_id: &str, limit: usize) -> Result<Vec<MemoryHistoryEntry>, String> {
+        let conn = self.conn();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, bot_id, kind, before_text, after_text, summary, created_at
+                 FROM memory_history WHERE bot_id = ?1 ORDER BY created_at DESC LIMIT ?2",
+            )
+            .map_err(|e| format!("prepare memory history failed: {e}"))?;
+        let rows = stmt
+            .query_map(params![bot_id, limit as i64], |r| {
+                Ok(MemoryHistoryEntry {
+                    id: r.get(0)?,
+                    bot_id: r.get(1)?,
+                    kind: r.get(2)?,
+                    before_text: r.get(3)?,
+                    after_text: r.get(4)?,
+                    summary: r.get(5)?,
+                    created_at: r.get(6)?,
+                })
+            })
+            .map_err(|e| format!("query memory history failed: {e}"))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| format!("read memory history row: {e}"))?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_bot_workers(&self, bot_id: &str) -> Result<Vec<BotWorkerSummary>, String> {
+        let conn = self.conn();
+        let mut stmt = conn
+            .prepare(
+                "SELECT d.id, d.task_id, t.title, d.target_host, d.agent, d.status,
+                        d.tern_session_name, d.tern_pane_id, d.git_branch, d.progress_note, d.started_at
+                 FROM dispatches d
+                 JOIN tasks t ON t.id = d.task_id
+                 JOIN runs r ON r.id = d.run_id
+                 WHERE r.bot_id = ?1
+                 ORDER BY d.started_at DESC
+                 LIMIT 30",
+            )
+            .map_err(|e| format!("prepare workers failed: {e}"))?;
+        let rows = stmt
+            .query_map([bot_id], |r| {
+                let pid: Option<i64> = r.get(7)?;
+                Ok(BotWorkerSummary {
+                    dispatch_id: r.get(0)?,
+                    task_id: r.get(1)?,
+                    title: r.get(2)?,
+                    host_name: r.get(3)?,
+                    agent: r.get(4)?,
+                    status: r.get(5)?,
+                    tern_session_name: r.get(6)?,
+                    tern_pane_id: pid.and_then(|v| u64::try_from(v).ok()),
+                    worktree_branch: r.get(8)?,
+                    progress_note: r.get(9)?,
+                    started_at: r.get(10)?,
+                })
+            })
+            .map_err(|e| format!("query workers failed: {e}"))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| format!("read worker row failed: {e}"))?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_bots_summary(&self) -> Result<Vec<BotSummary>, String> {
+        let records = self.list_bot_records()?;
+        let mut out = Vec::with_capacity(records.len());
+        for rec in records {
+            let chats = self.list_chats(&rec.id, false)?;
+            let workers = self.list_bot_workers(&rec.id)?;
+            let (needs_you_count, open_items_count) = self.count_bot_items(&rec.id)?;
+            let any_chat_working = chats.iter().any(|c| c.status == "working");
+            let any_worker_working = workers
+                .iter()
+                .any(|w| w.status == "spawning" || w.status == "running");
+            let status = if rec.paused {
+                BotRunStatus::Paused
+            } else if needs_you_count > 0 {
+                BotRunStatus::NeedsYou
+            } else if any_chat_working || any_worker_working {
+                BotRunStatus::Working
+            } else {
+                BotRunStatus::Idle
+            };
+            out.push(BotSummary {
+                id: rec.id,
+                slug: rec.slug,
+                name: rec.name,
+                host_name: rec.host_name,
+                agent: rec.agent,
+                model: rec.model,
+                effort: rec.effort,
+                role: rec.role,
+                purpose: rec.purpose,
+                paused: rec.paused,
+                status,
+                avatar_color: rec.avatar_color,
+                home_chat_id: rec.home_chat_id,
+                chats,
+                workers,
+                needs_you_count,
+                open_items_count,
+                updated_at: rec.updated_at,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_remote_host(
+        &self,
+        name: &str,
+        address: Option<&str>,
+        tern_host_id: Option<u64>,
+        transport: HostTransportKind,
+        state: &str,
+    ) -> Result<(), String> {
+        let now = now_unix_ms();
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO remote_hosts (name, address, tern_host_id, transport, state, last_seen_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)
+             ON CONFLICT(name) DO UPDATE SET
+                address = COALESCE(?2, remote_hosts.address),
+                tern_host_id = COALESCE(?3, remote_hosts.tern_host_id),
+                transport = ?4,
+                state = ?5,
+                last_seen_at = ?6,
+                updated_at = ?6",
+            params![
+                name,
+                address,
+                tern_host_id.map(|v| v as i64),
+                transport_to_str(transport),
+                state,
+                now
+            ],
+        )
+        .map_err(|e| format!("upsert remote_host failed: {e}"))?;
+        Ok(())
+    }
+
+    pub fn get_remote_host(&self, name: &str) -> Result<Option<RemoteHostRecord>, String> {
+        let conn = self.conn();
+        conn.query_row(
+            "SELECT name, address, tern_host_id, transport, state, max_concurrent_workers,
+                    enabled, auto_update, install_state, install_step, remote_os, remote_arch,
+                    remote_bin_path, installed_build_id, last_error, last_failed_build_id, updated_at
+             FROM remote_hosts WHERE LOWER(name) = LOWER(?1)",
+            [name],
+            row_to_remote_host_record,
+        )
+        .optional()
+        .map_err(|e| format!("get remote_host failed: {e}"))
+    }
+
+    pub fn list_remote_host_records(&self) -> Result<Vec<RemoteHostRecord>, String> {
+        let conn = self.conn();
+        let mut stmt = conn
+            .prepare(
+                "SELECT name, address, tern_host_id, transport, state, max_concurrent_workers,
+                        enabled, auto_update, install_state, install_step, remote_os, remote_arch,
+                        remote_bin_path, installed_build_id, last_error, last_failed_build_id, updated_at
+                 FROM remote_hosts ORDER BY name ASC",
+            )
+            .map_err(|e| format!("prepare remote_host_records failed: {e}"))?;
+        let rows = stmt
+            .query_map([], row_to_remote_host_record)
+            .map_err(|e| format!("query remote_host_records failed: {e}"))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| format!("read remote_host_record row failed: {e}"))?);
+        }
+        Ok(out)
+    }
+
+    pub fn set_remote_host_enabled(&self, name: &str, enabled: bool) -> Result<(), String> {
+        let now = now_unix_ms();
+        let conn = self.conn();
+        let existing: Option<String> = conn
+            .query_row(
+                "SELECT name FROM remote_hosts WHERE LOWER(name) = LOWER(?1)",
+                [name],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("check remote_host failed: {e}"))?;
+        if let Some(canonical) = existing {
+            if enabled {
+                conn.execute(
+                    "UPDATE remote_hosts
+                     SET enabled = 1,
+                         last_error = NULL,
+                         last_failed_build_id = NULL,
+                         updated_at = ?2
+                     WHERE name = ?1",
+                    params![canonical, now],
+                )
+                .map_err(|e| format!("enable remote_host failed: {e}"))?;
+            } else {
+                conn.execute(
+                    "UPDATE remote_hosts
+                     SET enabled = 0,
+                         install_state = 'disabled',
+                         install_step = NULL,
+                         last_error = NULL,
+                         last_failed_build_id = NULL,
+                         updated_at = ?2
+                     WHERE name = ?1",
+                    params![canonical, now],
+                )
+                .map_err(|e| format!("disable remote_host failed: {e}"))?;
+            }
+        } else {
+            let st = if enabled { "installing" } else { "disabled" };
+            conn.execute(
+                "INSERT INTO remote_hosts (name, enabled, auto_update, install_state, updated_at)
+                 VALUES (?1, ?2, 1, ?3, ?4)",
+                params![name, if enabled { 1 } else { 0 }, st, now],
+            )
+            .map_err(|e| format!("insert remote_host enabled failed: {e}"))?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_remote_host_install(
+        &self,
+        name: &str,
+        state: RemoteInstallState,
+        step: Option<&str>,
+        remote_os: Option<&str>,
+        remote_arch: Option<&str>,
+        remote_bin_path: Option<&str>,
+        installed_build_id: Option<&str>,
+        last_error: Option<&str>,
+        last_failed_build_id: Option<Option<&str>>,
+    ) -> Result<(), String> {
+        let now = now_unix_ms();
+        let conn = self.conn();
+        let canonical: String = conn
+            .query_row(
+                "SELECT name FROM remote_hosts WHERE LOWER(name) = LOWER(?1)",
+                [name],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("lookup remote_host failed: {e}"))?
+            .unwrap_or_else(|| name.to_string());
+        let (set_failed, failed_val) = match last_failed_build_id {
+            Some(v) => (1i64, v),
+            None => (0i64, None),
+        };
+        conn.execute(
+            "UPDATE remote_hosts
+             SET install_state = ?2,
+                 install_step = ?3,
+                 remote_os = COALESCE(?4, remote_os),
+                 remote_arch = COALESCE(?5, remote_arch),
+                 remote_bin_path = COALESCE(?6, remote_bin_path),
+                 installed_build_id = COALESCE(?7, installed_build_id),
+                 last_error = ?8,
+                 last_failed_build_id = CASE WHEN ?9 = 1 THEN ?10 ELSE last_failed_build_id END,
+                 updated_at = ?11
+             WHERE name = ?1",
+            params![
+                canonical,
+                state.as_str(),
+                step,
+                remote_os,
+                remote_arch,
+                remote_bin_path,
+                installed_build_id,
+                last_error,
+                set_failed,
+                failed_val,
+                now
+            ],
+        )
+        .map_err(|e| format!("update remote_host_install failed: {e}"))?;
+        Ok(())
+    }
+
+    pub fn clear_remote_host_failed_build(&self, name: &str) -> Result<(), String> {
+        let conn = self.conn();
+        conn.execute(
+            "UPDATE remote_hosts SET last_failed_build_id = NULL, updated_at = ?2 WHERE LOWER(name) = LOWER(?1)",
+            params![name, now_unix_ms()],
+        )
+        .map_err(|e| format!("clear failed build failed: {e}"))?;
+        Ok(())
+    }
+
+    pub fn list_remote_hosts(&self) -> Result<Vec<HostBotStatus>, String> {
+        Ok(self
+            .list_remote_host_records()?
+            .into_iter()
+            .map(|r| HostBotStatus {
+                host_name: r.name,
+                host_kind: "remote".into(),
+                address: r.address,
+                transport: r.transport,
+                online: r.enabled && r.state == "connected",
+                rtt_ms: None,
+                daemon_version: r.installed_build_id.clone(),
+                max_concurrent_workers: r.max_concurrent_workers,
+                active_workers: 0,
+                last_error: r.last_error,
+                enabled: r.enabled,
+                auto_update: r.auto_update,
+                install_state: r.install_state,
+                install_step: r.install_step,
+                remote_os: r.remote_os,
+                remote_arch: r.remote_arch,
+                remote_bin_path: r.remote_bin_path,
+                installed_build_id: r.installed_build_id,
+                update_available: false,
+            })
+            .collect())
+    }
+}
+
+fn row_to_remote_host_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<RemoteHostRecord> {
+    let transport_s: String = r.get(3)?;
+    let max_w: i64 = r.get(5)?;
+    let enabled_i: i64 = r.get(6)?;
+    let auto_i: i64 = r.get(7)?;
+    let inst_s: String = r.get(8)?;
+    let tid: Option<i64> = r.get(2)?;
+    Ok(RemoteHostRecord {
+        name: r.get(0)?,
+        address: r.get(1)?,
+        tern_host_id: tid.and_then(|v| u64::try_from(v).ok()),
+        transport: str_to_transport(&transport_s),
+        state: r.get(4)?,
+        max_concurrent_workers: max_w.max(1) as u32,
+        enabled: enabled_i != 0,
+        auto_update: auto_i != 0,
+        install_state: RemoteInstallState::from_str_lossy(&inst_s),
+        install_step: r.get(9)?,
+        remote_os: r.get(10)?,
+        remote_arch: r.get(11)?,
+        remote_bin_path: r.get(12)?,
+        installed_build_id: r.get(13)?,
+        last_error: r.get(14)?,
+        last_failed_build_id: r.get(15)?,
+        updated_at: r.get(16)?,
+    })
+}
+
+fn transport_to_str(t: HostTransportKind) -> &'static str {
+    match t {
+        HostTransportKind::Local => "local",
+        HostTransportKind::Ssh => "ssh",
+        HostTransportKind::TernRelay => "tern_relay",
+        HostTransportKind::Unknown => "unknown",
+    }
+}
+
+fn str_to_transport(s: &str) -> HostTransportKind {
+    match s {
+        "local" => HostTransportKind::Local,
+        "ssh" => HostTransportKind::Ssh,
+        "tern_relay" => HostTransportKind::TernRelay,
+        _ => HostTransportKind::Unknown,
+    }
+}
+
+fn row_to_bot_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<BotRecord> {
+    let role_s: String = r.get(7)?;
+    let paused_i: i64 = r.get(9)?;
+    Ok(BotRecord {
+        id: r.get(0)?,
+        slug: r.get(1)?,
+        name: r.get(2)?,
+        host_name: r.get(3)?,
+        agent: r.get(4)?,
+        model: r.get(5)?,
+        effort: r.get(6)?,
+        role: BotRole::from_str_lossy(&role_s),
+        purpose: r.get(8)?,
+        paused: paused_i != 0,
+        default_cwd: r.get(10)?,
+        avatar_color: r.get(11)?,
+        home_chat_id: r.get(12)?,
+        created_at: r.get(13)?,
+        updated_at: r.get(14)?,
+    })
+}
+
+fn row_to_chat_summary(r: &rusqlite::Row<'_>) -> rusqlite::Result<BotChatSummary> {
+    let pane_i: Option<i64> = r.get(5)?;
+    Ok(BotChatSummary {
+        id: r.get(0)?,
+        bot_id: r.get(1)?,
+        kind: r.get(2)?,
+        title: r.get(3)?,
+        tern_session_name: r.get(4)?,
+        tern_pane_id: pane_i.and_then(|v| u64::try_from(v).ok()),
+        agent: r.get(6)?,
+        status: r.get(7)?,
+        last_ask: r.get(8)?,
+        last_answer: r.get(9)?,
+        updated_at: r.get(10)?,
+    })
+}

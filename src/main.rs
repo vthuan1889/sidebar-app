@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod bots_ui;
 mod icons;
 mod overview;
 mod protocol;
@@ -21,7 +22,10 @@ use rune::{
 };
 
 use protocol::{AppToBridge, BridgeToApp, GroupId};
-use state::{AppState, DEFAULT_WIDTH_PX, PersistedState, apply_demo_groups, make_demo_snapshot};
+use state::{
+    AppState, AutoGroupsSubTab, BotDetailTab, DEFAULT_WIDTH_PX, OverviewTab, PersistedState,
+    SidebarTab, apply_demo_groups, make_demo_bots_snapshot, make_demo_snapshot,
+};
 use win32_dock::{DockController, init_dpi_awareness, spawn_parent_watchdog};
 
 static DEMO_OVERVIEW: AtomicBool = AtomicBool::new(false);
@@ -32,6 +36,12 @@ struct CliArgs {
     parent_pid: Option<u32>,
     demo: bool,
     overview_view: bool,
+    bots_demo: bool,
+    overview_tab_demo: Option<OverviewTab>,
+    bot_detail_tab_demo: Option<BotDetailTab>,
+    auto_edit_demo: bool,
+    auto_cron_demo: bool,
+    auto_subtab_demo: Option<AutoGroupsSubTab>,
     is_headless: bool,
     rune_args: Vec<String>,
 }
@@ -44,6 +54,12 @@ fn parse_cli() -> CliArgs {
         parent_pid: None,
         demo: false,
         overview_view: false,
+        bots_demo: false,
+        overview_tab_demo: None,
+        bot_detail_tab_demo: None,
+        auto_edit_demo: false,
+        auto_cron_demo: false,
+        auto_subtab_demo: None,
         is_headless: false,
         rune_args: Vec::new(),
     };
@@ -62,9 +78,61 @@ fn parse_cli() -> CliArgs {
         } else if a == "--demo" {
             out.demo = true;
             i += 1;
+        } else if a == "--bots-demo" {
+            out.demo = true;
+            out.bots_demo = true;
+            i += 1;
         } else if a == "--overview-demo" {
             out.demo = true;
             out.overview_view = true;
+            i += 1;
+        } else if a == "--overview-bots-demo" {
+            out.demo = true;
+            out.overview_view = true;
+            out.overview_tab_demo = Some(OverviewTab::Bots);
+            i += 1;
+        } else if a == "--overview-bot-auto-demo" {
+            out.demo = true;
+            out.overview_view = true;
+            out.overview_tab_demo = Some(OverviewTab::Bots);
+            out.bot_detail_tab_demo = Some(BotDetailTab::Automations);
+            i += 1;
+        } else if a == "--overview-bot-auto-edit-demo" {
+            out.demo = true;
+            out.overview_view = true;
+            out.overview_tab_demo = Some(OverviewTab::Bots);
+            out.bot_detail_tab_demo = Some(BotDetailTab::Automations);
+            out.auto_edit_demo = true;
+            i += 1;
+        } else if a == "--overview-bot-auto-cron-demo" {
+            out.demo = true;
+            out.overview_view = true;
+            out.overview_tab_demo = Some(OverviewTab::Bots);
+            out.bot_detail_tab_demo = Some(BotDetailTab::Automations);
+            out.auto_cron_demo = true;
+            i += 1;
+        } else if a == "--overview-needs-you-demo" {
+            out.demo = true;
+            out.overview_view = true;
+            out.overview_tab_demo = Some(OverviewTab::NeedsYou);
+            i += 1;
+        } else if a == "--overview-auto-groups-demo" {
+            out.demo = true;
+            out.overview_view = true;
+            out.overview_tab_demo = Some(OverviewTab::AutomationsGroups);
+            out.auto_subtab_demo = Some(AutoGroupsSubTab::Automations);
+            i += 1;
+        } else if a == "--overview-groups-demo" {
+            out.demo = true;
+            out.overview_view = true;
+            out.overview_tab_demo = Some(OverviewTab::AutomationsGroups);
+            out.auto_subtab_demo = Some(AutoGroupsSubTab::Groups);
+            i += 1;
+        } else if a == "--overview-connectors-demo" {
+            out.demo = true;
+            out.overview_view = true;
+            out.overview_tab_demo = Some(OverviewTab::AutomationsGroups);
+            out.auto_subtab_demo = Some(AutoGroupsSubTab::Connectors);
             i += 1;
         } else {
             if a == "--snap" || a == "--tree" || a == "--dump" {
@@ -94,6 +162,12 @@ fn main() {
     let init_data_dir = cli.data_dir.clone();
     let init_wkey = cli.window_key.clone();
     let init_demo = cli.demo;
+    let init_bots_demo = cli.bots_demo;
+    let init_overview_tab = cli.overview_tab_demo;
+    let init_bot_detail_tab = cli.bot_detail_tab_demo;
+    let init_auto_edit_demo = cli.auto_edit_demo;
+    let init_auto_cron_demo = cli.auto_cron_demo;
+    let init_auto_subtab = cli.auto_subtab_demo;
     let init_headless = cli.is_headless;
     let init_ppid = cli.parent_pid;
 
@@ -105,6 +179,7 @@ fn main() {
         (DEFAULT_WIDTH_PX as f32, 900.0)
     };
     if !cli.demo && !cli.is_headless {
+        dock.set_window_key(&cli.window_key);
         if let Some(dir) = &cli.data_dir {
             dock.set_diag_dir(dir);
         }
@@ -156,8 +231,9 @@ fn main() {
         .cpu_first(CpuFirst::Only)
         .keep_running()
         .on_focus(|s: &mut AppState, focused: bool, _tx: &mut Tx| {
-            if !focused && s.search_open {
+            if !focused && (s.search_open || s.bot_create_open) {
                 s.search_open = false;
+                s.bot_create_open = false;
                 if let Some(f) = &s.focus_tern {
                     f(false);
                 }
@@ -194,6 +270,7 @@ fn main() {
             );
     }
 
+    let ipc_tx_insets = ipc_tx.clone();
     let handle: AppHandle<AppState> = app.handle();
     if !cli.demo && !cli.is_headless {
         let h_vis = handle.clone();
@@ -208,6 +285,11 @@ fn main() {
         let h_wake = handle.clone();
         dock.set_ui_wake_callback(Arc::new(move || {
             h_wake.wake();
+        }));
+        let h_insets = handle.clone();
+        dock.set_insets_callback(Arc::new(move |ins| {
+            let _ = ipc_tx_insets.send(BridgeToApp::StageInsets(ins));
+            h_insets.wake();
         }));
     }
 
@@ -228,6 +310,8 @@ fn main() {
     let dock_for_origin = dock.clone();
     let dock_for_ui = dock.clone();
     let dock_for_snap = dock.clone();
+    let dock_for_resizing = dock.clone();
+    let dock_for_ctrl = dock.clone();
     let dock_for_init = dock.clone();
     let rx_cell = ipc_rx_holder.clone();
     let _ = init_ppid;
@@ -252,8 +336,7 @@ fn main() {
             }));
             let d_ref = dock_for_state.clone();
             st.dock_refresh = Some(Box::new(move |visible, side, mode, width_px, insets| {
-                d_ref.update_insets(insets);
-                d_ref.update_from_state(visible, side, mode, width_px);
+                d_ref.update_dock_state(visible, side, mode, width_px, insets);
             }));
             let d_foc = dock_for_focus.clone();
             st.focus_tern = Some(Box::new(move |search_mode: bool| {
@@ -272,6 +355,11 @@ fn main() {
             st.on_snapshot_diag = Some(Box::new(move |count: usize| {
                 d_sn.note_snapshot_sessions(count);
             }));
+            let d_res = dock_for_resizing.clone();
+            st.set_resizing = Some(Box::new(move |active: bool| {
+                d_res.set_resizing_active(active);
+            }));
+            st.dock_ctrl = Some(dock_for_ctrl.clone());
         }
 
         if let Some(dir) = &init_data_dir {
@@ -281,6 +369,35 @@ fn main() {
         if init_demo {
             st.apply_snapshot(make_demo_snapshot());
             apply_demo_groups(&mut st);
+            st.apply_bots_snapshot(make_demo_bots_snapshot());
+            if init_bots_demo {
+                st.persisted.show_bots_in_sidebar = true;
+                st.persisted.sidebar_tab = SidebarTab::Bots;
+            }
+            if let Some(ov_tab) = init_overview_tab {
+                st.overview_tab = ov_tab;
+            }
+            if let Some(dt_tab) = init_bot_detail_tab {
+                st.bot_detail_tab = dt_tab;
+            }
+            if init_auto_cron_demo
+                && let Some(sel) = st.selected_bot.clone()
+                && let Some(cron_auto) = st
+                    .automations_for_bot(&sel)
+                    .into_iter()
+                    .find(|a| matches!(a.trigger_kind.as_str(), "cron" | "memory_upkeep"))
+                    .cloned()
+            {
+                st.open_edit_automation(&cron_auto);
+            } else if init_auto_edit_demo
+                && let Some(sel) = st.selected_bot.clone()
+                && let Some(first_auto) = st.automations_for_bot(&sel).first().copied().cloned()
+            {
+                st.open_edit_automation(&first_auto);
+            }
+            if let Some(subtab) = init_auto_subtab {
+                st.auto_groups_subtab = subtab;
+            }
         } else if !init_headless {
             if let Ok(c) = dock_for_init.cfg.lock() {
                 st.insets = c.insets.clone();
@@ -360,25 +477,48 @@ fn poll_state(s: &mut AppState, t: f64, tx: &mut Tx) -> bool {
                     parent_pid: _,
                     data_dir,
                     theme_dark,
-                    active_pane: _,
+                    active_pane,
                     insets,
+                    window_title,
                 } => {
                     s.window_key = window_key;
                     s.snapshot.theme_dark = theme_dark;
                     if !data_dir.is_empty() && s.state_path.is_none() {
                         s.init_storage(&PathBuf::from(data_dir));
                     }
+                    let had_insets = insets.is_some();
                     if let Some(ins) = insets {
                         s.insets = ins;
+                    }
+                    if let Some(dock) = &s.dock_ctrl {
+                        dock.set_window_hints(
+                            Some(&s.window_key),
+                            active_pane,
+                            window_title.as_deref(),
+                        );
+                        if !had_insets && !dock.has_measured_insets() {
+                            dock.trigger_insets_refresh_async(true);
+                        }
                     }
                     s.send(AppToBridge::Ready);
                     s.sync_dock_css_and_window();
                     s.emit_chrome_summary();
                 }
                 BridgeToApp::Snapshot(snap) => {
+                    let cur_title = snap
+                        .sessions
+                        .iter()
+                        .find(|x| x.current)
+                        .map(|x| x.name.clone());
                     s.apply_snapshot(snap);
+                    let needs_bind = if let Some(dock) = &s.dock_ctrl {
+                        dock.set_window_hints(None, None, cur_title.as_deref());
+                        dock.needs_tern_bind()
+                    } else {
+                        false
+                    };
                     if s.persisted.visible {
-                        s.sync_dock_css_and_window();
+                        s.sync_dock_if_needed(needs_bind);
                     }
                 }
                 BridgeToApp::ToggleVisibility { visible } => {
@@ -411,8 +551,10 @@ fn poll_state(s: &mut AppState, t: f64, tx: &mut Tx) -> bool {
                     s.sync_dock_css_and_window();
                 }
                 BridgeToApp::StageInsets(ins) => {
-                    s.insets = ins;
-                    s.sync_dock_css_and_window();
+                    if !win32_dock::insets_approx_eq(&s.insets, &ins) {
+                        s.insets = ins;
+                        s.sync_dock_css_and_window();
+                    }
                 }
                 BridgeToApp::AssignSessionStage { skey, stage } => {
                     s.clear_closing(&skey);
@@ -427,6 +569,24 @@ fn poll_state(s: &mut AppState, t: f64, tx: &mut Tx) -> bool {
                     new_name,
                 } => {
                     s.rename_saved_session(&old_skey, &new_skey, &new_name);
+                }
+                BridgeToApp::BotsSnapshot { snapshot } => {
+                    s.apply_bots_snapshot(snapshot);
+                }
+                BridgeToApp::BotHomeFiles {
+                    bot_ref,
+                    soul,
+                    memory,
+                } => {
+                    s.bot_home_files
+                        .insert(bot_ref.clone(), (soul.clone(), memory.clone()));
+                    if s.selected_bot.as_deref() == Some(bot_ref.as_str())
+                        || s.home_edit_bot_ref.as_deref() == Some(bot_ref.as_str())
+                    {
+                        s.home_edit_bot_ref = Some(bot_ref);
+                        s.soul_edit = rune::TextEdit::new(&soul);
+                        s.memory_edit = rune::TextEdit::new(&memory);
+                    }
                 }
                 BridgeToApp::Shutdown => {
                     s.quit_requested = true;

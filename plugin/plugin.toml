@@ -1,7 +1,26 @@
 schema = 1
 id = "sidebar-app"
-name = "Sidebar Kanban (Rune)"
+name = "Sidebar Kanban & Bots (Rune)"
 version = "0.1.0"
-description = "Standalone native Rune Kanban sidebar docked to Tern with zero panes in sessions."
+description = "Standalone native Rune Kanban & multi-host Bots sidebar docked to Tern."
 icon = "kanban"
+host = "host.luau"
 window = "window.luau"
+
+[[lenses]]
+id = "bot-cli"
+match = [
+  "tern-bot status", "tern-bot status *",
+  "tern-bot list", "tern-bot list *",
+  "tern-bot fleet ls", "tern-bot fleet ls *",
+  "tern-bot item list", "tern-bot item list *",
+  "tern-bot run *",
+  "tern-bot task *",
+  "tern-bot worker *",
+  "tern-bot mail *",
+  "tern-bot auto *",
+  "tern-bot group *",
+  "tern-bot connector *",
+  "tern-bot host", "tern-bot host *",
+  "tern-bot build-id",
+]

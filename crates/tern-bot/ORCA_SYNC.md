@@ -1,0 +1,66 @@
+# TTbot ← Orca upstream sync
+
+TTbot (`crates/tern-bot`, `crates/tern-bot-proto`) is a Rust port of the bot core of [Orca](https://github.com/stablyai/orca).
+This file pins the last upstream commit that was triaged and records what each sync ported or skipped.
+
+Synced upstream: `df906b679ab`
+
+## Checking for new upstream changes
+
+```bash
+scripts/orca-sync.sh <path-to-orca-clone>        # or set ORCA_REPO; add --no-fetch to skip `git fetch`
+```
+
+The script fetches `origin/main` (it never touches the clone's work tree) and lists every commit after the
+pinned one, grouped by TTbot area. After porting, set `Synced upstream:` above to the tip it printed and add a
+log entry below.
+
+## Areas
+
+| Area | Upstream paths | TTbot code |
+| --- | --- | --- |
+| items | `src/{main,shared,cli}/bots/bot-item*`, `src/shared/work-items` | `db/items.rs`, `item` CLI, preamble item rules |
+| orchestration | `src/{main/runtime,cli,shared}/orchestration` | `db/orch.rs`, `db/mail.rs`, worker start in `engine.rs`/`hub.rs` |
+| automations | `src/{main,shared,cli}/automations`, look-around / tidy-up in `src/main/bots` | `scheduler.rs`, `db/automations.rs`, `cron.rs` |
+| memory-preamble-skills | `bot-preamble*`, `*memory*`, `*skill*`, `bot-home*` | `preamble.rs`, `home.rs`, `adapters.rs` |
+| groups | `bot-group*` | `groups.rs`, `db/groups.rs` |
+| other-bot | rest of `src/{main,shared,cli}/bots` | listed for awareness only |
+
+Out of scope unless TTbot gains the feature: Electron/renderer UI, mobile, Orca Cloud and team sharing,
+Slack/Linear/Google/Composio/MCP tool relay, harness specifics (Antigravity, Codex, Claude sessions),
+native-chat journal, i18n, and TypeScript-only performance work.
+
+## Log
+
+### 2026-12-11 — `b922311a8fa` → `df906b679ab`
+
+313 upstream bot-core commits triaged. Ported:
+
+| Upstream | TTbot behavior |
+| --- | --- |
+| 944ba60ff3b | Closing an item is refused while a live worker or an active linked wait automation is attached (`item_has_open_work`, lists blockers); `--force --reason` overrides. Guards apply only to the close itself. |
+| 117597b0609, 92e0f5467ef | `item reassign <id> --to <bot>\|owner [--note] [--expected-version]`: same-host bots only, never a worker, refuses a paused target, no-op when unchanged, mails the new bot. |
+| 045743dd097 | One check-back per Waiting episode after 3 days with nothing linked to wake the bot (comment + mail + pane nudge), scanned every 15 minutes. |
+| 04d25ac972f | Preamble: link waits to items (`auto add --item <id>`); new `auto add --item`. |
+| (preamble) | `item comment <id> --text` added; the preamble already pointed bots at it. |
+| ce3102d211b | `item list` keeps each item on one line. |
+| 6b8178798f8 | Preamble: bounded memory search over `memory/*.md`, no checkouts/installs in the Bot Home, scratch outside it. |
+| 48be1101b3d | Preamble and worker prompt: single-quote flag values; worker prompt examples fixed (`--msg-type`). |
+| 74f635d8d79 | A turn pushed into a running bot chat first names SOUL.md / MEMORY.md / `memory/` changes the chat has not read. |
+| 40465b7ae87 | `memory forget` matches lines by words, ignoring case and spacing. |
+| 84723fda684, 50b613c48db | A bot's `effort` reaches the agent launch (`--thinking`, `--effort`, `model_reasoning_effort`). |
+| c0653801879 | Worker prompt: report completion even while waiting on CI or a review. |
+| df4a56124b1 | Remote worker retries (`--reuse-dispatch`) keep the retried dispatch's workspace, as local ones do. |
+| 46022142b1c | `worker send --for <mail-id>` ties a follow-up to the question it answers. |
+| 92501f2b7ec et al. | `worker start` rejects an explicitly empty `--host` / `--worktree`. |
+| 4d34045d6b4, 3dad2eaa28b | Failed or skipped `once` runs retry after 2/5/15/30 min and stop after 5 failures; no overlapping runs; runs left `running` by a dead daemon are failed at startup. |
+| e6002c57f87 | A scheduled Look-around within 1 hour of the previous look is skipped; manual run-now always runs. |
+| (retention) | Run history keeps the newest 100 finished runs per automation. |
+| dcf08744ca6 | Group mentions ignore `@` inside code, quotes and file paths. |
+| (group roster) | Groups need a bot on the hosting host, each bot once, distinct member names. |
+| bac1c994cf7 | Only an `@name` in a member's final reply hands work on. |
+
+Skipped on purpose: PR-state close guard (needs live GitHub PR state), stale/snooze clocks (no snooze in
+TTbot), decision gates and `worker_done` reconciliation (not in TTbot), quiet-marker normalization (TTbot never
+reads bot final replies), per-skill link pruning (TTbot links the whole `skills/` folder), and connector work
+(Discord, Telegram, Lark) by owner decision.

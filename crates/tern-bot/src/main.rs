@@ -1,0 +1,2601 @@
+use std::path::PathBuf;
+
+use clap::{Parser, Subcommand};
+use serde_json::{Value, json};
+use tern_bot_proto::{
+    AskOption, BotRef, BotRole, CreateBotInput, RpcRequest, WorkItemStatus,
+};
+
+use tern_bot::bridge::run_bridge_stdio;
+use tern_bot::daemon::{call_daemon_rpc, read_daemon_endpoint, run_daemon};
+use tern_bot::engine::LocalEngine;
+use tern_bot::paths::{Paths, base64_decode};
+use tern_bot::serve_stdio::run_serve_stdio;
+use tern_bot::transport::relay::{RPC_BEGIN_MARKER, RPC_END_MARKER};
+
+#[derive(Parser)]
+#[command(
+    name = "tern-bot",
+    version = tern_bot::version::BUILD_ID,
+    about = "TTbot core engine, multi-host federation, and CLI"
+)]
+struct Cli {
+    #[arg(long, global = true, help = "Override bot data directory (default ~/.tern-bots)")]
+    data_dir: Option<PathBuf>,
+
+    #[arg(long, global = true, help = "Output machine-readable JSON")]
+    json: bool,
+
+    #[command(subcommand)]
+    cmd: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Initialize bot data directory and SQLite database
+    Init,
+    /// Run background daemon for local hub, scheduler, and remote host sync
+    Daemon {
+        #[arg(long)]
+        listen: Option<String>,
+    },
+    /// Run JSON-RPC server over stdin/stdout (used by SSH transport on remote hosts)
+    ServeStdio,
+    /// Run NDJSON bridge between Tern window.luau and local tern-bot daemon
+    BridgeStdio,
+    /// Execute one JSON-RPC call locally and print response (used by Tern Relay fallback)
+    Rpc {
+        #[arg(long)]
+        method: String,
+        #[arg(long)]
+        params_b64: Option<String>,
+        #[arg(long)]
+        framed: bool,
+    },
+    /// Show daemon status and bot counts
+    Status,
+    /// Create a new bot on local or remote host
+    Create {
+        #[arg(long)]
+        name: String,
+        #[arg(long, default_value = "local")]
+        host: String,
+        #[arg(long)]
+        slug: Option<String>,
+        #[arg(long, default_value = "")]
+        purpose: String,
+        #[arg(long)]
+        template: Option<String>,
+        #[arg(long)]
+        agent: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        effort: Option<String>,
+        #[arg(long)]
+        role: Option<String>,
+        #[arg(long)]
+        cwd: Option<String>,
+    },
+    /// List bots across local and connected remote hosts
+    List {
+        #[arg(long)]
+        host: Option<String>,
+    },
+    /// Show detailed bot info
+    Show {
+        bot: String,
+    },
+    /// Update bot settings
+    Set {
+        bot: String,
+        #[arg(long)]
+        agent: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        effort: Option<String>,
+        #[arg(long)]
+        purpose: Option<String>,
+        #[arg(long)]
+        role: Option<String>,
+    },
+    /// Pause a bot
+    Pause { bot: String },
+    /// Resume a paused bot
+    Resume { bot: String },
+    /// Delete a bot
+    Delete {
+        bot: String,
+        #[arg(long)]
+        delete_folder: bool,
+    },
+    /// Manage bot chats
+    Chat {
+        #[command(subcommand)]
+        sub: ChatCommands,
+    },
+    /// Manage bot MEMORY.md
+    Memory {
+        #[command(subcommand)]
+        sub: MemoryCommands,
+    },
+    /// Manage bot skills/
+    Skill {
+        #[command(subcommand)]
+        sub: SkillCommands,
+    },
+    /// Inspect Tern hosts, sessions, tabs, and panes
+    Fleet {
+        #[command(subcommand)]
+        sub: FleetCommands,
+    },
+    /// Manage Work Items & Needs You decisions
+    Item {
+        #[command(subcommand)]
+        sub: ItemCommands,
+    },
+    /// Manage Orchestrator runs (Phase 2)
+    Run {
+        #[command(subcommand)]
+        sub: RunCommands,
+    },
+    /// Manage Task DAG nodes inside a run (Phase 2)
+    Task {
+        #[command(subcommand)]
+        sub: TaskCommands,
+    },
+    /// Manage worker dispatches across local and remote hosts (Phase 2)
+    Worker {
+        #[command(subcommand)]
+        sub: WorkerCommands,
+    },
+    /// Send/check/ask/reply/done via FIFO leased mailbox (Phase 2 & 5)
+    Mail {
+        #[command(subcommand)]
+        sub: MailCommands,
+    },
+    /// Manage schedules, Look-Around & Memory Upkeep (Phase 4)
+    Auto {
+        #[command(subcommand)]
+        sub: AutoCommands,
+    },
+    /// Manage cross-host Bot Groups (Phase 5)
+    Group {
+        #[command(subcommand)]
+        sub: GroupCommands,
+    },
+    /// Manage outbound-only External Connectors (Phase 6)
+    Connector {
+        #[command(subcommand)]
+        sub: ConnectorCommands,
+    },
+    /// Manage external sender Allowlist (Phase 6)
+    Member {
+        #[command(subcommand)]
+        sub: MemberCommands,
+    },
+    /// Manage remote host installation and auto-updates
+    Host {
+        #[command(subcommand)]
+        sub: HostCommands,
+    },
+    /// Print deterministic source BUILD_ID
+    BuildId,
+}
+
+#[derive(Subcommand)]
+enum ChatCommands {
+    List {
+        bot: String,
+        #[arg(long)]
+        all: bool,
+    },
+    Open {
+        bot: String,
+        #[arg(long)]
+        chat: Option<String>,
+        #[arg(long)]
+        new: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum MemoryCommands {
+    List { bot: String },
+    Add {
+        bot: String,
+        #[arg(long)]
+        fact: String,
+    },
+    Forget {
+        bot: String,
+        #[arg(long)]
+        fact: String,
+    },
+    History { bot: String },
+    Undo { bot: String },
+}
+
+#[derive(Subcommand)]
+enum SkillCommands {
+    List { bot: String },
+    Sync { bot: String },
+}
+
+#[derive(Subcommand)]
+enum FleetCommands {
+    Ls {
+        #[arg(long)]
+        host: Option<String>,
+    },
+    Read {
+        pane_id: u64,
+        #[arg(long)]
+        lines: Option<u32>,
+        #[arg(long)]
+        transcript: bool,
+    },
+    Send {
+        pane_id: u64,
+        #[arg(long)]
+        text: String,
+        #[arg(long)]
+        ask: bool,
+    },
+    Focus {
+        #[arg(long)]
+        pane: Option<u64>,
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long)]
+        host: Option<String>,
+    },
+    Interrupt {
+        pane_id: u64,
+    },
+}
+
+#[derive(Subcommand)]
+enum RunCommands {
+    Create {
+        #[arg(long, default_value = "local/orch")]
+        bot: String,
+        #[arg(long)]
+        objective: String,
+        #[arg(long, default_value = ".")]
+        cwd: String,
+    },
+    List {
+        #[arg(long)]
+        bot: Option<String>,
+        #[arg(long)]
+        status: Option<String>,
+    },
+    Show {
+        id: String,
+        #[arg(long, default_value = "local")]
+        host: String,
+    },
+    Complete {
+        id: String,
+        #[arg(long, default_value = "completed")]
+        status: String,
+        #[arg(long)]
+        force: bool,
+        #[arg(long, default_value = "local")]
+        host: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum TaskCommands {
+    Create {
+        #[arg(long)]
+        run: Option<String>,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        spec: String,
+        #[arg(long)]
+        deps: Option<String>,
+        #[arg(long)]
+        host: Option<String>,
+        #[arg(long)]
+        repo: Option<String>,
+        #[arg(long)]
+        agent: Option<String>,
+        #[arg(long, default_value = "keep")]
+        worktree: String,
+        #[arg(long)]
+        auto_dispatch: bool,
+        #[arg(long)]
+        item: Option<i64>,
+    },
+    List {
+        #[arg(long)]
+        run: String,
+        #[arg(long)]
+        ready: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum WorkerCommands {
+    Start {
+        #[arg(long)]
+        run: Option<String>,
+        #[arg(long)]
+        task: Option<String>,
+        #[arg(long)]
+        spec: Option<String>,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long, value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        host: Option<String>,
+        #[arg(long)]
+        agent: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        repo: Option<String>,
+        #[arg(long, value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        worktree: Option<String>,
+        #[arg(long, default_value = "tern_pane")]
+        mode: String,
+        #[arg(long)]
+        reuse_dispatch: Option<String>,
+        #[arg(long)]
+        terminal: Option<u64>,
+        #[arg(long)]
+        creator_dispatch: Option<String>,
+        #[arg(long)]
+        no_wait_ui: bool,
+        #[arg(long)]
+        focus: bool,
+    },
+    List {
+        #[arg(long)]
+        run: Option<String>,
+        #[arg(long)]
+        active: bool,
+    },
+    Read {
+        dispatch_id: String,
+        #[arg(long)]
+        lines: Option<u32>,
+        #[arg(long)]
+        transcript: bool,
+    },
+    Send {
+        dispatch_id: String,
+        #[arg(long)]
+        body: String,
+        #[arg(long)]
+        nudge: bool,
+        #[arg(long, default_value = "follow_up")]
+        msg_type: String,
+        /// Mail id of the worker question this follow-up answers.
+        #[arg(long = "for")]
+        for_mail: Option<String>,
+    },
+    Stop { dispatch_id: String },
+    Release {
+        dispatch_id: String,
+        #[arg(long)]
+        force: bool,
+        #[arg(long)]
+        delete_branch: bool,
+    },
+    Retain { dispatch_id: String },
+    Abandon { dispatch_id: String },
+}
+
+#[derive(Subcommand)]
+enum MailCommands {
+    Send {
+        #[arg(long)]
+        to: String,
+        #[arg(long, default_value = "owner")]
+        from: String,
+        #[arg(long, default_value = "note")]
+        msg_type: String,
+        #[arg(long, default_value = "")]
+        subject: String,
+        #[arg(long)]
+        body: String,
+        #[arg(long)]
+        nudge: bool,
+    },
+    Ask {
+        #[arg(long)]
+        dispatch_id: Option<String>,
+        #[arg(long)]
+        from: Option<String>,
+        #[arg(long)]
+        to: Option<String>,
+        #[arg(long)]
+        question: String,
+        #[arg(long)]
+        options: Option<String>,
+        #[arg(long, default_value_t = 600000)]
+        timeout_ms: u64,
+        #[arg(long)]
+        resume: Option<String>,
+        #[arg(long)]
+        escalate_item: bool,
+    },
+    Check {
+        #[arg(long)]
+        to: String,
+        #[arg(long)]
+        types: Option<String>,
+        #[arg(long)]
+        ack: Option<String>,
+        #[arg(long)]
+        wait: bool,
+        #[arg(long, default_value_t = 15000)]
+        timeout_ms: u64,
+    },
+    Reply {
+        id: String,
+        #[arg(long)]
+        body: String,
+        #[arg(long, default_value = "coordinator")]
+        from: String,
+    },
+    Done {
+        #[arg(long)]
+        dispatch_id: Option<String>,
+        #[arg(long, default_value = "succeeded")]
+        outcome: String,
+        #[arg(long, default_value = "Worker done")]
+        subject: String,
+        #[arg(long)]
+        body: String,
+        #[arg(long)]
+        files: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum AutoCommands {
+    Add {
+        #[arg(long)]
+        bot: String,
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        cron: Option<String>,
+        #[arg(long)]
+        every: Option<String>,
+        #[arg(long = "in")]
+        in_dur: Option<String>,
+        #[arg(long)]
+        event: Option<String>,
+        #[arg(long)]
+        look_around: bool,
+        #[arg(long)]
+        memory_upkeep: bool,
+        #[arg(long, default_value = "")]
+        prompt: String,
+        #[arg(long, default_value = "home")]
+        chat: String,
+        #[arg(long)]
+        expires_in: Option<String>,
+        /// Work Item this automation wakes the bot for (keeps the item open until it ends).
+        #[arg(long)]
+        item: Option<i64>,
+    },
+    #[command(visible_alias = "update")]
+    Edit {
+        id: String,
+        #[arg(long)]
+        bot: Option<String>,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        cron: Option<String>,
+        #[arg(long)]
+        every: Option<String>,
+        #[arg(long = "in")]
+        in_dur: Option<String>,
+        #[arg(long)]
+        event: Option<String>,
+        #[arg(long)]
+        look_around: bool,
+        #[arg(long)]
+        memory_upkeep: bool,
+        #[arg(long)]
+        prompt: Option<String>,
+        #[arg(long)]
+        chat: Option<String>,
+        #[arg(long)]
+        expires_in: Option<String>,
+        #[arg(long)]
+        clear_expires: bool,
+        #[arg(long)]
+        item: Option<i64>,
+    },
+    List {
+        #[arg(long)]
+        bot: Option<String>,
+    },
+    Enable { id: String },
+    Disable { id: String },
+    Delete { id: String },
+    RunNow { id: String },
+    History {
+        id: String,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+}
+
+#[derive(Subcommand)]
+enum GroupCommands {
+    Create {
+        #[arg(long)]
+        name: String,
+        #[arg(long = "member")]
+        members: Vec<String>,
+    },
+    List,
+    Show { group: String },
+    AddMember {
+        group: String,
+        bot: String,
+    },
+    RemoveMember {
+        group: String,
+        bot: String,
+    },
+    Messages {
+        group: String,
+        #[arg(long, default_value_t = 40)]
+        limit: usize,
+    },
+    Post {
+        group: String,
+        #[arg(long, default_value = "owner")]
+        from: String,
+        #[arg(long)]
+        text: String,
+        #[arg(long, default_value_t = 0)]
+        handoff_depth: u32,
+    },
+}
+
+#[derive(Subcommand)]
+enum ConnectorCommands {
+    Add {
+        #[arg(long)]
+        bot: String,
+        #[arg(long)]
+        kind: String,
+        #[arg(long)]
+        config_json: Option<String>,
+        #[arg(long)]
+        bot_token: Option<String>,
+        #[arg(long)]
+        app_token: Option<String>,
+        #[arg(long)]
+        token: Option<String>,
+        #[arg(long)]
+        secret: Option<String>,
+        #[arg(long)]
+        repo: Option<String>,
+        #[arg(long)]
+        listen: Option<String>,
+    },
+    List {
+        #[arg(long)]
+        bot: Option<String>,
+    },
+    Enable { id: String },
+    Disable { id: String },
+    Delete { id: String },
+    Test { id: String },
+}
+
+#[derive(Subcommand)]
+enum MemberCommands {
+    List {
+        #[arg(long)]
+        bot: Option<String>,
+    },
+    Allow { id: String },
+    Deny { id: String },
+}
+
+#[derive(Subcommand)]
+enum HostCommands {
+    Ls,
+    Enable { host: String },
+    Disable { host: String },
+    Update {
+        host: Option<String>,
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        force: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum ItemCommands {
+    Add {
+        #[arg(long)]
+        bot: String,
+        #[arg(long)]
+        title: String,
+        #[arg(long)]
+        description: Option<String>,
+        #[arg(long)]
+        done_means: Option<String>,
+        #[arg(long)]
+        status: Option<String>,
+    },
+    List {
+        #[arg(long)]
+        bot: Option<String>,
+        #[arg(long)]
+        all: bool,
+    },
+    Show {
+        id: i64,
+        #[arg(long, default_value = "local")]
+        host: String,
+    },
+    Set {
+        id: i64,
+        #[arg(long, default_value = "local")]
+        host: String,
+        #[arg(long)]
+        expected_version: Option<i64>,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        description: Option<String>,
+        #[arg(long)]
+        done_means: Option<String>,
+        #[arg(long)]
+        status: Option<String>,
+        #[arg(long)]
+        note: Option<String>,
+        #[arg(long)]
+        comment: Option<String>,
+        #[arg(long)]
+        ask: Option<String>,
+        #[arg(long = "option")]
+        options: Vec<String>,
+        #[arg(long)]
+        recommended: Option<usize>,
+        #[arg(long)]
+        multi: bool,
+        #[arg(long)]
+        force: bool,
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    Answer {
+        id: i64,
+        #[arg(long, default_value = "local")]
+        host: String,
+        #[arg(long)]
+        comment_id: Option<String>,
+        #[arg(long)]
+        text: String,
+    },
+    Done {
+        id: i64,
+        #[arg(long, default_value = "local")]
+        host: String,
+        #[arg(long)]
+        force: bool,
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    Cancel {
+        id: i64,
+        #[arg(long, default_value = "local")]
+        host: String,
+        #[arg(long)]
+        reason: String,
+        #[arg(long)]
+        force: bool,
+    },
+    Comment {
+        id: i64,
+        #[arg(long, default_value = "local")]
+        host: String,
+        #[arg(long)]
+        text: String,
+    },
+    Reassign {
+        id: i64,
+        #[arg(long, default_value = "local")]
+        host: String,
+        /// `owner`, or a bot on the item's host (`<slug>` or `<host>/<slug>`).
+        #[arg(long)]
+        to: String,
+        #[arg(long)]
+        note: Option<String>,
+        #[arg(long)]
+        expected_version: Option<i64>,
+    },
+}
+
+fn main() {
+    let cli = Cli::parse();
+    let json_mode = cli.json;
+    let res = run(cli);
+    if let Err(err) = res {
+        let exit_code = if err.starts_with("ask_timeout:") {
+            124
+        } else if err.starts_with("consumer_fenced:") {
+            2
+        } else {
+            1
+        };
+        if json_mode {
+            let (code, msg) = err.split_once(':').unwrap_or(("error", &err));
+            println!(
+                "{}",
+                json!({ "ok": false, "error": code.trim(), "message": msg.trim() })
+            );
+        } else {
+            eprintln!("tern-bot: {err}");
+        }
+        std::process::exit(exit_code);
+    }
+}
+
+fn call_host_or_local(
+    paths: &Paths,
+    host: &str,
+    method: &str,
+    params: Value,
+) -> Result<Value, String> {
+    if read_daemon_endpoint(paths).is_some()
+        && let Ok(v) = call_daemon_rpc(
+            paths,
+            "hub.route",
+            json!({
+                "host": host,
+                "method": method,
+                "params": params,
+            }),
+        )
+    {
+        return Ok(v);
+    }
+    if host.trim().is_empty() || host.eq_ignore_ascii_case("local") {
+        let eng = LocalEngine::open(paths.clone())?;
+        let resp = eng.handle_rpc(RpcRequest {
+            id: "cli".into(),
+            method: method.into(),
+            params,
+        });
+        if resp.ok {
+            return Ok(resp.result.unwrap_or(Value::Null));
+        }
+        let err = resp.error.unwrap();
+        return Err(format!("{}: {}", err.code, err.message));
+    }
+    // Check if host matches local host name directly.
+    let eng = LocalEngine::open(paths.clone())?;
+    if host.eq_ignore_ascii_case(&eng.local_host_name()) {
+        let resp = eng.handle_rpc(RpcRequest {
+            id: "cli".into(),
+            method: method.into(),
+            params,
+        });
+        if resp.ok {
+            return Ok(resp.result.unwrap_or(Value::Null));
+        }
+        let err = resp.error.unwrap();
+        return Err(format!("{}: {}", err.code, err.message));
+    }
+    Err(format!(
+        "daemon_required: remote host '{host}' requires running tern-bot daemon"
+    ))
+}
+
+fn run(cli: Cli) -> Result<(), String> {
+    let paths = Paths::resolve(cli.data_dir.as_deref())
+        .map_err(|e| format!("resolve data dir failed: {e}"))?;
+
+    match cli.cmd {
+        Commands::Init => {
+            let eng = LocalEngine::open(paths.clone())?;
+            let out = json!({
+                "ok": true,
+                "data_dir": paths.root.to_string_lossy(),
+                "db_path": paths.db_path().to_string_lossy(),
+                "host_name": eng.local_host_name(),
+            });
+            print_val(&out, cli.json, || {
+                format!("Initialized tern-bot at {}", paths.root.display())
+            });
+            Ok(())
+        }
+        Commands::Daemon { listen } => run_daemon(paths, listen.as_deref()),
+        Commands::ServeStdio => {
+            let eng = LocalEngine::open(paths)?;
+            run_serve_stdio(&eng)
+        }
+        Commands::BridgeStdio => run_bridge_stdio(&paths),
+        Commands::Rpc {
+            method,
+            params_b64,
+            framed,
+        } => {
+            let params = match params_b64 {
+                Some(b64) => {
+                    let bytes = base64_decode(&b64)?;
+                    serde_json::from_slice::<Value>(&bytes)
+                        .map_err(|e| format!("decode params json: {e}"))?
+                }
+                None => Value::Object(Default::default()),
+            };
+            let eng = LocalEngine::open(paths)?;
+            let resp = eng.handle_rpc(RpcRequest {
+                id: "relay".into(),
+                method,
+                params,
+            });
+            let encoded = serde_json::to_string(&resp)
+                .map_err(|e| format!("encode rpc response: {e}"))?;
+            if framed {
+                println!("{RPC_BEGIN_MARKER}{encoded}{RPC_END_MARKER}");
+            } else {
+                println!("{encoded}");
+            }
+            Ok(())
+        }
+        Commands::Status => {
+            let daemon_up = call_daemon_rpc(&paths, "hub.snapshot", json!({})).ok();
+            if let Some(snap) = daemon_up {
+                let bots_count = snap
+                    .get("bots")
+                    .and_then(Value::as_array)
+                    .map(|a| a.len())
+                    .unwrap_or(0);
+                let ny = snap
+                    .get("needs_you_total")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let hosts = snap
+                    .get("hosts")
+                    .and_then(Value::as_array)
+                    .map(|a| a.len())
+                    .unwrap_or(1);
+                let out = json!({
+                    "ok": true,
+                    "daemon_running": true,
+                    "build_id": tern_bot::version::BUILD_ID,
+                    "local_build_id": snap.get("local_build_id").cloned().unwrap_or(json!(tern_bot::version::BUILD_ID)),
+                    "hosts": hosts,
+                    "bots": bots_count,
+                    "needs_you": ny,
+                });
+                print_val(&out, cli.json, || {
+                    format!(
+                        "tern-bot daemon ({}): running · {hosts} host(s) · {bots_count} bot(s) · {ny} needs you",
+                        tern_bot::version::BUILD_ID
+                    )
+                });
+            } else {
+                let eng = LocalEngine::open(paths)?;
+                let bots = eng.list_bots()?;
+                let items = eng.db.list_items(None, false)?;
+                let ny = items
+                    .iter()
+                    .filter(|i| i.status == WorkItemStatus::NeedsYou)
+                    .count();
+                let out = json!({
+                    "ok": true,
+                    "daemon_running": false,
+                    "build_id": tern_bot::version::BUILD_ID,
+                    "host": eng.local_host_name(),
+                    "bots": bots.len(),
+                    "needs_you": ny,
+                });
+                print_val(&out, cli.json, || {
+                    format!(
+                        "tern-bot local ({}) · {} · {} bot(s) · {} needs you",
+                        tern_bot::version::BUILD_ID,
+                        eng.local_host_name(),
+                        bots.len(),
+                        ny
+                    )
+                });
+            }
+            Ok(())
+        }
+        Commands::Create {
+            name,
+            host,
+            slug,
+            purpose,
+            template,
+            agent,
+            model,
+            effort,
+            role,
+            cwd,
+        } => {
+            let input = CreateBotInput {
+                host: host.clone(),
+                name,
+                slug,
+                purpose,
+                template,
+                agent,
+                model,
+                effort,
+                role: role.as_deref().map(BotRole::from_str_lossy),
+                default_cwd: cwd,
+            };
+            let res = call_host_or_local(
+                &paths,
+                &host,
+                "bots.create",
+                serde_json::to_value(input).unwrap_or_default(),
+            )?;
+            let out = json!({ "ok": true, "bot": res.get("bot").cloned().unwrap_or(res) });
+            print_val(&out, cli.json, || {
+                let b = &out["bot"];
+                format!(
+                    "Created bot {}/{} ({}, agent: {})",
+                    b["host_name"].as_str().unwrap_or(&host),
+                    b["slug"].as_str().unwrap_or(""),
+                    b["role"].as_str().unwrap_or("worker_bot"),
+                    b["agent"].as_str().unwrap_or("omp"),
+                )
+            });
+            Ok(())
+        }
+        Commands::List { host } => {
+            if let Some(h) = host {
+                let res = call_host_or_local(&paths, &h, "bots.list", json!({}))?;
+                let out = json!({ "ok": true, "bots": res.get("bots").cloned().unwrap_or(json!([])) });
+                print_val(&out, cli.json, || format_bot_list(&out["bots"]));
+                return Ok(());
+            }
+            if let Ok(snap) = call_daemon_rpc(&paths, "hub.snapshot", json!({})) {
+                let out = json!({
+                    "ok": true,
+                    "hosts": snap["hosts"],
+                    "bots": snap["bots"],
+                });
+                print_val(&out, cli.json, || format_bot_list(&out["bots"]));
+            } else {
+                let eng = LocalEngine::open(paths)?;
+                let bots = eng.list_bots()?;
+                let out = json!({ "ok": true, "bots": bots });
+                print_val(&out, cli.json, || format_bot_list(&out["bots"]));
+            }
+            Ok(())
+        }
+        Commands::Show { bot } => {
+            let br = BotRef::parse(&bot)?;
+            let res =
+                call_host_or_local(&paths, &br.host, "bots.show", json!({ "slug": br.slug }))?;
+            let out = json!({ "ok": true, "bot": res["bot"] });
+            print_val(&out, cli.json, || {
+                serde_json::to_string_pretty(&out["bot"]).unwrap_or_default()
+            });
+            Ok(())
+        }
+        Commands::Set {
+            bot,
+            agent,
+            model,
+            effort,
+            purpose,
+            role,
+        } => {
+            let br = BotRef::parse(&bot)?;
+            let mut params = serde_json::Map::new();
+            params.insert("slug".into(), json!(br.slug));
+            if let Some(a) = agent {
+                params.insert("agent".into(), json!(a));
+            }
+            if let Some(m) = model {
+                params.insert("model".into(), json!(m));
+            }
+            if let Some(e) = effort {
+                params.insert("effort".into(), json!(e));
+            }
+            if let Some(p) = purpose {
+                params.insert("purpose".into(), json!(p));
+            }
+            if let Some(r) = role {
+                params.insert("role".into(), json!(r));
+            }
+            let res =
+                call_host_or_local(&paths, &br.host, "bots.update", Value::Object(params))?;
+            let out = json!({ "ok": true, "bot": res["bot"] });
+            print_val(&out, cli.json, || format!("Updated bot {br}"));
+            Ok(())
+        }
+        Commands::Pause { bot } => {
+            let br = BotRef::parse(&bot)?;
+            let res = call_host_or_local(
+                &paths,
+                &br.host,
+                "bots.set_paused",
+                json!({ "slug": br.slug, "paused": true }),
+            )?;
+            let out = json!({ "ok": true, "bot": res["bot"] });
+            print_val(&out, cli.json, || format!("Paused {br}"));
+            Ok(())
+        }
+        Commands::Resume { bot } => {
+            let br = BotRef::parse(&bot)?;
+            let res = call_host_or_local(
+                &paths,
+                &br.host,
+                "bots.set_paused",
+                json!({ "slug": br.slug, "paused": false }),
+            )?;
+            let out = json!({ "ok": true, "bot": res["bot"] });
+            print_val(&out, cli.json, || format!("Resumed {br}"));
+            Ok(())
+        }
+        Commands::Delete { bot, delete_folder } => {
+            let br = BotRef::parse(&bot)?;
+            let res = call_host_or_local(
+                &paths,
+                &br.host,
+                "bots.delete",
+                json!({ "slug": br.slug, "delete_folder": delete_folder }),
+            )?;
+            let out = json!({ "ok": true, "deleted": res["deleted"] });
+            print_val(&out, cli.json, || format!("Deleted {br}"));
+            Ok(())
+        }
+        Commands::Chat { sub } => match sub {
+            ChatCommands::List { bot, all } => {
+                let br = BotRef::parse(&bot)?;
+                let res = call_host_or_local(
+                    &paths,
+                    &br.host,
+                    "bots.list_chats",
+                    json!({ "slug": br.slug, "all": all }),
+                )?;
+                let out = json!({ "ok": true, "chats": res["chats"] });
+                print_val(&out, cli.json, || {
+                    serde_json::to_string_pretty(&out["chats"]).unwrap_or_default()
+                });
+                Ok(())
+            }
+            ChatCommands::Open { bot, chat, new } => {
+                let br = BotRef::parse(&bot)?;
+                let res = call_host_or_local(
+                    &paths,
+                    &br.host,
+                    "bots.prepare_open_chat",
+                    json!({ "slug": br.slug, "chat_id": chat, "new_chat": new, "focus": true }),
+                )?;
+                let out = json!({ "ok": true, "prepared": res });
+                print_val(&out, cli.json, || {
+                    format!("Prepared chat for {br}: {}", res["chat"]["id"].as_str().unwrap_or(""))
+                });
+                Ok(())
+            }
+        },
+        Commands::Memory { sub } => match sub {
+            MemoryCommands::List { bot } => {
+                let br = BotRef::parse(&bot)?;
+                let res = call_host_or_local(
+                    &paths,
+                    &br.host,
+                    "memory.list",
+                    json!({ "slug": br.slug }),
+                )?;
+                let out = json!({ "ok": true, "memory": res["memory"] });
+                print_val(&out, cli.json, || {
+                    res["memory"].as_str().unwrap_or("").to_string()
+                });
+                Ok(())
+            }
+            MemoryCommands::Add { bot, fact } => {
+                let br = BotRef::parse(&bot)?;
+                let res = call_host_or_local(
+                    &paths,
+                    &br.host,
+                    "memory.add",
+                    json!({ "slug": br.slug, "fact": fact }),
+                )?;
+                let out = json!({ "ok": true, "added": res["added"] });
+                print_val(&out, cli.json, || {
+                    format!("Added: {}", res["added"].as_str().unwrap_or(""))
+                });
+                Ok(())
+            }
+            MemoryCommands::Forget { bot, fact } => {
+                let br = BotRef::parse(&bot)?;
+                let res = call_host_or_local(
+                    &paths,
+                    &br.host,
+                    "memory.forget",
+                    json!({ "slug": br.slug, "fact": fact }),
+                )?;
+                let out = json!({ "ok": true, "removed": res["removed"] });
+                print_val(&out, cli.json, || {
+                    format!("Removed {} line(s)", res["removed"].as_u64().unwrap_or(0))
+                });
+                Ok(())
+            }
+            MemoryCommands::History { bot } => {
+                let br = BotRef::parse(&bot)?;
+                let res = call_host_or_local(
+                    &paths,
+                    &br.host,
+                    "memory.history",
+                    json!({ "slug": br.slug }),
+                )?;
+                let out = json!({ "ok": true, "history": res["history"] });
+                print_val(&out, cli.json, || {
+                    serde_json::to_string_pretty(&out["history"]).unwrap_or_default()
+                });
+                Ok(())
+            }
+            MemoryCommands::Undo { bot } => {
+                let br = BotRef::parse(&bot)?;
+                let res = call_host_or_local(
+                    &paths,
+                    &br.host,
+                    "memory.undo",
+                    json!({ "slug": br.slug }),
+                )?;
+                let out = json!({ "ok": true, "restored": res["restored"] });
+                print_val(&out, cli.json, || {
+                    res["restored"]
+                        .as_str()
+                        .map(|s| format!("Restored: {s}"))
+                        .unwrap_or_else(|| "Nothing to undo".into())
+                });
+                Ok(())
+            }
+        },
+        Commands::Skill { sub } => match sub {
+            SkillCommands::List { bot } => {
+                let br = BotRef::parse(&bot)?;
+                let res = call_host_or_local(
+                    &paths,
+                    &br.host,
+                    "skills.list",
+                    json!({ "slug": br.slug }),
+                )?;
+                let out = json!({ "ok": true, "skills": res["skills"] });
+                print_val(&out, cli.json, || {
+                    serde_json::to_string_pretty(&out["skills"]).unwrap_or_default()
+                });
+                Ok(())
+            }
+            SkillCommands::Sync { bot } => {
+                let br = BotRef::parse(&bot)?;
+                let res = call_host_or_local(
+                    &paths,
+                    &br.host,
+                    "skills.sync",
+                    json!({ "slug": br.slug }),
+                )?;
+                let out = json!({ "ok": true, "warnings": res["warnings"] });
+                print_val(&out, cli.json, || format!("Synced skills for {br}"));
+                Ok(())
+            }
+        },
+        Commands::Fleet { sub } => match sub {
+            FleetCommands::Ls { host } => {
+                let mut fleet = call_daemon_rpc(&paths, "hub.fleet", json!({}))?;
+                if let Some(filter_host) = host
+                    && let Some(sessions) = fleet.get("sessions").and_then(Value::as_array)
+                {
+                    let filtered: Vec<Value> = sessions
+                        .iter()
+                        .filter(|s| {
+                            s.get("host_name")
+                                .and_then(Value::as_str)
+                                .map(|n| n.eq_ignore_ascii_case(&filter_host))
+                                .unwrap_or(false)
+                        })
+                        .cloned()
+                        .collect();
+                    fleet["sessions"] = Value::Array(filtered);
+                }
+                let out = json!({ "ok": true, "fleet": fleet });
+                print_val(&out, cli.json, || {
+                    serde_json::to_string_pretty(&out["fleet"]).unwrap_or_default()
+                });
+                Ok(())
+            }
+            FleetCommands::Read {
+                pane_id,
+                lines,
+                transcript,
+            } => {
+                let res = call_daemon_rpc(
+                    &paths,
+                    "hub.fleet_read",
+                    json!({ "pane_id": pane_id, "lines": lines, "transcript": transcript }),
+                )?;
+                let out = json!({ "ok": true, "pane_id": pane_id, "output": res["output"] });
+                print_val(&out, cli.json, || {
+                    out["output"].as_str().unwrap_or("").to_string()
+                });
+                Ok(())
+            }
+            FleetCommands::Send { pane_id, text, ask } => {
+                call_daemon_rpc(
+                    &paths,
+                    "hub.fleet_send",
+                    json!({ "pane_id": pane_id, "text": text, "use_agent_ask": ask }),
+                )?;
+                let out = json!({ "ok": true, "pane_id": pane_id });
+                print_val(&out, cli.json, || format!("Sent text to pane {pane_id}"));
+                Ok(())
+            }
+            FleetCommands::Focus {
+                pane,
+                session,
+                host,
+            } => {
+                call_daemon_rpc(
+                    &paths,
+                    "hub.fleet_focus",
+                    json!({ "pane_id": pane, "session_name": session, "host": host }),
+                )?;
+                let out = json!({ "ok": true });
+                print_val(&out, cli.json, || "Focused target pane/session".into());
+                Ok(())
+            }
+            FleetCommands::Interrupt { pane_id } => {
+                call_daemon_rpc(
+                    &paths,
+                    "hub.fleet_interrupt",
+                    json!({ "pane_id": pane_id }),
+                )?;
+                let out = json!({ "ok": true, "pane_id": pane_id });
+                print_val(&out, cli.json, || format!("Interrupted pane {pane_id}"));
+                Ok(())
+            }
+        },
+        Commands::Item { sub } => match sub {
+            ItemCommands::Add {
+                bot,
+                title,
+                description,
+                done_means,
+                status,
+            } => {
+                let br = BotRef::parse(&bot)?;
+                let res = call_host_or_local(
+                    &paths,
+                    &br.host,
+                    "items.add",
+                    json!({
+                        "slug": br.slug,
+                        "title": title,
+                        "description": description,
+                        "done_means": done_means,
+                        "status": status,
+                    }),
+                )?;
+                let out = json!({ "ok": true, "item": res["item"] });
+                print_val(&out, cli.json, || {
+                    format!(
+                        "Item #{}: {}",
+                        out["item"]["id"].as_i64().unwrap_or(0),
+                        out["item"]["title"].as_str().unwrap_or("")
+                    )
+                });
+                Ok(())
+            }
+            ItemCommands::List { bot, all } => {
+                if let Some(b) = bot {
+                    let br = BotRef::parse(&b)?;
+                    let res = call_host_or_local(
+                        &paths,
+                        &br.host,
+                        "items.list",
+                        json!({ "slug": br.slug, "all": all }),
+                    )?;
+                    let out = json!({ "ok": true, "items": res["items"] });
+                    print_val(&out, cli.json, || format_item_list(&out["items"]));
+                } else if !all && let Ok(snap) = call_daemon_rpc(&paths, "hub.snapshot", json!({})) {
+                    let out = json!({ "ok": true, "items": snap["items"] });
+                    print_val(&out, cli.json, || format_item_list(&out["items"]));
+                } else {
+                    let res =
+                        call_host_or_local(&paths, "local", "items.list", json!({ "all": all }))?;
+                    let out = json!({ "ok": true, "items": res["items"] });
+                    print_val(&out, cli.json, || format_item_list(&out["items"]));
+                }
+                Ok(())
+            }
+            ItemCommands::Show { id, host } => {
+                let res = call_host_or_local(&paths, &host, "items.show", json!({ "id": id }))?;
+                let out = json!({
+                    "ok": true,
+                    "item": res["item"],
+                    "comments": res["comments"],
+                });
+                print_val(&out, cli.json, || {
+                    serde_json::to_string_pretty(&out).unwrap_or_default()
+                });
+                Ok(())
+            }
+            ItemCommands::Set {
+                id,
+                host,
+                expected_version,
+                title,
+                description,
+                done_means,
+                status,
+                note,
+                comment,
+                ask,
+                options,
+                recommended,
+                multi,
+                force,
+                reason,
+            } => {
+                let parsed_opts: Vec<AskOption> = options
+                    .into_iter()
+                    .map(|raw| {
+                        if let Some((lbl, det)) = raw.split_once('|') {
+                            AskOption {
+                                label: lbl.trim().to_string(),
+                                detail: Some(det.trim().to_string()),
+                            }
+                        } else {
+                            AskOption {
+                                label: raw.trim().to_string(),
+                                detail: None,
+                            }
+                        }
+                    })
+                    .collect();
+                let res = call_host_or_local(
+                    &paths,
+                    &host,
+                    "items.set",
+                    json!({
+                        "id": id,
+                        "expected_version": expected_version,
+                        "title": title,
+                        "description": description,
+                        "done_means": done_means,
+                        "status": status,
+                        "note": note,
+                        "comment": comment,
+                        "ask": ask,
+                        "options": parsed_opts,
+                        "recommended": recommended,
+                        "multi": multi,
+                        "force": force,
+                        "reason": reason,
+                    }),
+                )?;
+                let out = json!({ "ok": true, "item": res["item"] });
+                print_val(&out, cli.json, || {
+                    format!(
+                        "Item #{} -> {} (v{})",
+                        id,
+                        out["item"]["status"].as_str().unwrap_or(""),
+                        out["item"]["version"].as_i64().unwrap_or(1)
+                    )
+                });
+                Ok(())
+            }
+            ItemCommands::Answer {
+                id,
+                host,
+                comment_id,
+                text,
+            } => {
+                let res = call_host_or_local(
+                    &paths,
+                    &host,
+                    "items.answer",
+                    json!({ "id": id, "comment_id": comment_id, "text": text, "actor": "owner" }),
+                )?;
+                let out = json!({ "ok": true, "item": res["item"] });
+                print_val(&out, cli.json, || format!("Answered item #{id}"));
+                Ok(())
+            }
+            ItemCommands::Done {
+                id,
+                host,
+                force,
+                reason,
+            } => {
+                let res = call_host_or_local(
+                    &paths,
+                    &host,
+                    "items.set",
+                    json!({ "id": id, "status": "done", "force": force, "reason": reason }),
+                )?;
+                let out = json!({ "ok": true, "item": res["item"] });
+                print_val(&out, cli.json, || format!("Closed item #{id} (done)"));
+                Ok(())
+            }
+            ItemCommands::Cancel {
+                id,
+                host,
+                reason,
+                force,
+            } => {
+                let res = call_host_or_local(
+                    &paths,
+                    &host,
+                    "items.set",
+                    json!({ "id": id, "status": "canceled", "reason": reason, "force": force }),
+                )?;
+                let out = json!({ "ok": true, "item": res["item"] });
+                print_val(&out, cli.json, || format!("Canceled item #{id}"));
+                Ok(())
+            }
+            ItemCommands::Comment { id, host, text } => {
+                let res = call_host_or_local(&paths, &host, "items.comment", json!({ "id": id, "text": text }))?;
+                let out = json!({ "ok": true, "item": res["item"] });
+                print_val(&out, cli.json, || format!("Commented on item #{id}"));
+                Ok(())
+            }
+            ItemCommands::Reassign {
+                id,
+                host,
+                to,
+                note,
+                expected_version,
+            } => {
+                let res = call_host_or_local(
+                    &paths,
+                    &host,
+                    "items.reassign",
+                    json!({ "id": id, "to": to, "note": note, "expected_version": expected_version }),
+                )?;
+                let out = json!({ "ok": true, "item": res["item"], "unchanged": res["unchanged"] });
+                print_val(&out, cli.json, || {
+                    if out["unchanged"].as_bool().unwrap_or(false) {
+                        format!("Item #{id} is already assigned to {to}")
+                    } else {
+                        format!("Reassigned item #{id} to {to}")
+                    }
+                });
+                Ok(())
+            }
+        },
+        Commands::Run { sub } => match sub {
+            RunCommands::Create {
+                bot,
+                objective,
+                cwd,
+            } => {
+                let br = BotRef::parse(&bot)?;
+                let res = call_host_or_local(
+                    &paths,
+                    &br.host,
+                    "runs.create",
+                    json!({ "slug": br.slug, "objective": objective, "cwd": cwd }),
+                )?;
+                let out = json!({ "ok": true, "run": res["run"] });
+                print_val(&out, cli.json, || {
+                    format!(
+                        "Created run {}: {}",
+                        out["run"]["id"].as_str().unwrap_or(""),
+                        out["run"]["objective"].as_str().unwrap_or("")
+                    )
+                });
+                Ok(())
+            }
+            RunCommands::List { bot, status } => {
+                let (host, slug) = if let Some(b) = bot {
+                    let br = BotRef::parse(&b)?;
+                    (br.host, Some(br.slug))
+                } else {
+                    ("local".into(), None)
+                };
+                let res = call_host_or_local(
+                    &paths,
+                    &host,
+                    "runs.list",
+                    json!({ "slug": slug, "status": status }),
+                )?;
+                let out = json!({ "ok": true, "runs": res["runs"] });
+                print_val(&out, cli.json, || {
+                    serde_json::to_string_pretty(&out["runs"]).unwrap_or_default()
+                });
+                Ok(())
+            }
+            RunCommands::Show { id, host } => {
+                let res = call_host_or_local(&paths, &host, "runs.show", json!({ "id": id }))?;
+                let out = json!({ "ok": true, "run": res["run"] });
+                print_val(&out, cli.json, || {
+                    serde_json::to_string_pretty(&out["run"]).unwrap_or_default()
+                });
+                Ok(())
+            }
+            RunCommands::Complete {
+                id,
+                status,
+                force,
+                host,
+            } => {
+                let res = call_host_or_local(
+                    &paths,
+                    &host,
+                    "runs.complete",
+                    json!({ "id": id, "status": status, "force": force }),
+                )?;
+                let out = json!({ "ok": true, "run": res["run"] });
+                print_val(&out, cli.json, || {
+                    format!("Run {id} -> {}", out["run"]["status"].as_str().unwrap_or(""))
+                });
+                Ok(())
+            }
+        },
+        Commands::Task { sub } => match sub {
+            TaskCommands::Create {
+                run,
+                title,
+                spec,
+                deps,
+                host,
+                repo,
+                agent,
+                worktree,
+                auto_dispatch,
+                item,
+            } => {
+                let run_id = run
+                    .or_else(|| std::env::var("TERN_BOT_RUN_ID").ok())
+                    .ok_or_else(|| "invalid_params: missing --run <run_id>".to_string())?;
+                let dep_vec: Vec<String> = deps
+                    .map(|d| {
+                        d.split(',')
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let creator_dispatch_id = std::env::var("TERN_BOT_DISPATCH_ID").ok();
+                let res = call_host_or_local(
+                    &paths,
+                    "local",
+                    "tasks.create",
+                    json!({
+                        "run_id": run_id,
+                        "title": title.unwrap_or_default(),
+                        "spec": spec,
+                        "deps": dep_vec,
+                        "target_host": host,
+                        "repo_path": repo,
+                        "agent": agent,
+                        "worktree_mode": worktree,
+                        "auto_dispatch": auto_dispatch,
+                        "item_id": item,
+                        "creator_dispatch_id": creator_dispatch_id,
+                    }),
+                )?;
+                let out = json!({ "ok": true, "task": res["task"] });
+                print_val(&out, cli.json, || {
+                    format!(
+                        "Task {} [{}]: {}",
+                        out["task"]["id"].as_str().unwrap_or(""),
+                        out["task"]["status"].as_str().unwrap_or(""),
+                        out["task"]["title"].as_str().unwrap_or("")
+                    )
+                });
+                Ok(())
+            }
+            TaskCommands::List { run, ready } => {
+                let res = call_host_or_local(
+                    &paths,
+                    "local",
+                    "tasks.list",
+                    json!({ "run_id": run, "ready_only": ready }),
+                )?;
+                let out = json!({ "ok": true, "tasks": res["tasks"] });
+                print_val(&out, cli.json, || {
+                    serde_json::to_string_pretty(&out["tasks"]).unwrap_or_default()
+                });
+                Ok(())
+            }
+        },
+        Commands::Worker { sub } => match sub {
+            WorkerCommands::Start {
+                run,
+                task,
+                spec,
+                title,
+                host,
+                agent,
+                model,
+                repo,
+                worktree,
+                mode,
+                reuse_dispatch,
+                terminal,
+                creator_dispatch,
+                no_wait_ui,
+                focus,
+            } => {
+                let run_id = run
+                    .or_else(|| std::env::var("TERN_BOT_RUN_ID").ok())
+                    .ok_or_else(|| "invalid_params: missing --run <run_id>".to_string())?;
+                let c_disp = creator_dispatch.or_else(|| std::env::var("TERN_BOT_DISPATCH_ID").ok());
+                let params = json!({
+                    "run_id": run_id,
+                    "task_id": task,
+                    "spec": spec,
+                    "title": title,
+                    "host": host,
+                    "agent": agent,
+                    "model": model,
+                    "repo_path": repo,
+                    "worktree": worktree,
+                    "mode": mode,
+                    "reuse_dispatch": reuse_dispatch,
+                    "terminal": terminal,
+                    "creator_dispatch_id": c_disp,
+                    "no_wait_ui": no_wait_ui,
+                    "focus": focus,
+                });
+                let res = if read_daemon_endpoint(&paths).is_some() {
+                    call_daemon_rpc(&paths, "hub.worker_start", params)?
+                } else {
+                    let eng = LocalEngine::open(paths.clone())?;
+                    let prep = eng.prepare_worker_start_local(&params)?;
+                    json!({ "dispatch": prep.dispatch })
+                };
+                let out = json!({ "ok": true, "dispatch": res["dispatch"] });
+                print_val(&out, cli.json, || {
+                    format!(
+                        "Started worker {} on {} [{}]",
+                        out["dispatch"]["id"].as_str().unwrap_or(""),
+                        out["dispatch"]["target_host"].as_str().unwrap_or(""),
+                        out["dispatch"]["status"].as_str().unwrap_or(""),
+                    )
+                });
+                Ok(())
+            }
+            WorkerCommands::List { run, active } => {
+                let res = call_host_or_local(
+                    &paths,
+                    "local",
+                    "workers.list",
+                    json!({ "run_id": run, "active_only": active }),
+                )?;
+                let out = json!({ "ok": true, "workers": res["workers"] });
+                print_val(&out, cli.json, || {
+                    serde_json::to_string_pretty(&out["workers"]).unwrap_or_default()
+                });
+                Ok(())
+            }
+            WorkerCommands::Read {
+                dispatch_id,
+                lines,
+                transcript,
+            } => {
+                let res = call_daemon_rpc(
+                    &paths,
+                    "hub.worker_read",
+                    json!({ "dispatch_id": dispatch_id, "lines": lines, "transcript": transcript }),
+                )?;
+                let out = json!({ "ok": true, "dispatch": res["dispatch"], "output": res["output"] });
+                print_val(&out, cli.json, || {
+                    out["output"].as_str().unwrap_or("(no pane output)").to_string()
+                });
+                Ok(())
+            }
+            WorkerCommands::Send {
+                dispatch_id,
+                body,
+                nudge,
+                msg_type,
+                for_mail,
+            } => {
+                let params = json!({
+                    "from": "coordinator",
+                    "to": format!("dispatch:{dispatch_id}"),
+                    "msg_type": msg_type,
+                    "body": body,
+                    "nudge": nudge,
+                    "reply_to_id": for_mail,
+                });
+                let res = if read_daemon_endpoint(&paths).is_some() {
+                    call_daemon_rpc(&paths, "hub.mail_send", params)?
+                } else {
+                    call_host_or_local(&paths, "local", "mail.send", params)?
+                };
+                let out = json!({ "ok": true, "mail": res["mail"] });
+                print_val(&out, cli.json, || format!("Sent message to dispatch:{dispatch_id}"));
+                Ok(())
+            }
+            WorkerCommands::Stop { dispatch_id } => {
+                let res = call_daemon_rpc(
+                    &paths,
+                    "hub.worker_stop",
+                    json!({ "dispatch_id": dispatch_id }),
+                )?;
+                let out = json!({ "ok": true, "dispatch": res["dispatch"] });
+                print_val(&out, cli.json, || format!("Interrupted worker {dispatch_id}"));
+                Ok(())
+            }
+            WorkerCommands::Release {
+                dispatch_id,
+                force,
+                delete_branch,
+            } => {
+                let res = if read_daemon_endpoint(&paths).is_some() {
+                    call_daemon_rpc(
+                        &paths,
+                        "hub.worker_release",
+                        json!({
+                            "dispatch_id": dispatch_id,
+                            "status": "released",
+                            "force": force,
+                            "delete_branch": delete_branch,
+                        }),
+                    )?
+                } else {
+                    call_host_or_local(
+                        &paths,
+                        "local",
+                        "workers.mark_released",
+                        json!({ "dispatch_id": dispatch_id, "status": "released" }),
+                    )?
+                };
+                let out = json!({
+                    "ok": true,
+                    "released": res.get("released").and_then(Value::as_bool).unwrap_or(true),
+                    "worktree_preserved_dirty": res.get("worktree_preserved_dirty").and_then(Value::as_bool).unwrap_or(false),
+                    "dispatch": res["dispatch"],
+                });
+                print_val(&out, cli.json, || {
+                    if out["worktree_preserved_dirty"] == json!(true) {
+                        format!("Worker {dispatch_id}: worktree dirty preserved (use --force)")
+                    } else {
+                        format!("Released worker {dispatch_id}")
+                    }
+                });
+                Ok(())
+            }
+            WorkerCommands::Retain { dispatch_id } => {
+                let res = call_host_or_local(
+                    &paths,
+                    "local",
+                    "workers.mark_released",
+                    json!({ "dispatch_id": dispatch_id, "status": "retained" }),
+                )?;
+                let out = json!({ "ok": true, "dispatch": res["dispatch"] });
+                print_val(&out, cli.json, || format!("Retained pane for {dispatch_id}"));
+                Ok(())
+            }
+            WorkerCommands::Abandon { dispatch_id } => {
+                let res = if read_daemon_endpoint(&paths).is_some() {
+                    call_daemon_rpc(
+                        &paths,
+                        "hub.worker_release",
+                        json!({
+                            "dispatch_id": dispatch_id,
+                            "status": "abandoned",
+                            "force": true,
+                            "delete_branch": false,
+                        }),
+                    )?
+                } else {
+                    call_host_or_local(
+                        &paths,
+                        "local",
+                        "workers.mark_released",
+                        json!({ "dispatch_id": dispatch_id, "status": "abandoned" }),
+                    )?
+                };
+                let out = json!({ "ok": true, "dispatch": res["dispatch"] });
+                print_val(&out, cli.json, || format!("Abandoned worker {dispatch_id}"));
+                Ok(())
+            }
+        },
+        Commands::Mail { sub } => match sub {
+            MailCommands::Send {
+                to,
+                from,
+                msg_type,
+                subject,
+                body,
+                nudge,
+            } => {
+                let params = json!({
+                    "from": from,
+                    "to": to,
+                    "msg_type": msg_type,
+                    "subject": subject,
+                    "body": body,
+                    "nudge": nudge,
+                });
+                let res = if read_daemon_endpoint(&paths).is_some() {
+                    call_daemon_rpc(&paths, "hub.mail_send", params)?
+                } else {
+                    call_host_or_local(&paths, "local", "mail.send", params)?
+                };
+                let out = json!({ "ok": true, "mail": res["mail"] });
+                print_val(&out, cli.json, || {
+                    format!("Mail {} -> {to}", out["mail"]["id"].as_str().unwrap_or(""))
+                });
+                Ok(())
+            }
+            MailCommands::Ask {
+                dispatch_id,
+                from,
+                to,
+                question,
+                options,
+                timeout_ms,
+                resume,
+                escalate_item,
+            } => {
+                let did = dispatch_id.or_else(|| std::env::var("TERN_BOT_DISPATCH_ID").ok());
+                let from_addr = from
+                    .or_else(|| did.as_ref().map(|d| format!("dispatch:{d}")))
+                    .unwrap_or_else(|| "worker".into());
+                let to_addr = to.unwrap_or_else(|| "bot:local/orch".into());
+                let msg_id = if let Some(rid) = resume {
+                    rid
+                } else {
+                    let opt_vec: Vec<String> = options
+                        .map(|o| {
+                            o.split(',')
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let sent = call_host_or_local(
+                        &paths,
+                        "local",
+                        "mail.send",
+                        json!({
+                            "from": from_addr,
+                            "to": to_addr,
+                            "dispatch_id": did,
+                            "msg_type": "question",
+                            "subject": "Question",
+                            "body": question,
+                            "options": opt_vec,
+                            "escalate_item": escalate_item,
+                        }),
+                    )?;
+                    sent["mail"]["id"]
+                        .as_str()
+                        .ok_or_else(|| "missing question message id".to_string())?
+                        .to_string()
+                };
+
+                let deadline =
+                    std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+                loop {
+                    let found = call_host_or_local(
+                        &paths,
+                        "local",
+                        "mail.find_reply",
+                        json!({ "id": msg_id }),
+                    )?;
+                    if !found["reply"].is_null() {
+                        let reply_body = found["reply"]["body"].as_str().unwrap_or("").to_string();
+                        let out = json!({
+                            "ok": true,
+                            "message_id": msg_id,
+                            "reply": reply_body,
+                        });
+                        print_val(&out, cli.json, || reply_body.clone());
+                        return Ok(());
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        return Err(format!(
+                            "ask_timeout: timed out waiting for reply to '{msg_id}'"
+                        ));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(120));
+                }
+            }
+            MailCommands::Check {
+                to,
+                types,
+                ack,
+                wait,
+                timeout_ms,
+            } => {
+                let type_vec: Vec<String> = types
+                    .map(|t| {
+                        t.split(',')
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let deadline =
+                    std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+                loop {
+                    let res = call_host_or_local(
+                        &paths,
+                        "local",
+                        "mail.check",
+                        json!({ "to": to, "types": type_vec, "ack": ack }),
+                    )?;
+                    let empty = res["messages"]
+                        .as_array()
+                        .map(|a| a.is_empty())
+                        .unwrap_or(true);
+                    if !wait || !empty || std::time::Instant::now() >= deadline {
+                        let out = json!({ "ok": true, "messages": res["messages"] });
+                        print_val(&out, cli.json, || {
+                            serde_json::to_string_pretty(&out["messages"]).unwrap_or_default()
+                        });
+                        return Ok(());
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(150));
+                }
+            }
+            MailCommands::Reply { id, body, from } => {
+                let res = call_host_or_local(
+                    &paths,
+                    "local",
+                    "mail.reply",
+                    json!({ "id": id, "body": body, "from": from }),
+                )?;
+                let out = json!({ "ok": true, "mail": res["mail"] });
+                print_val(&out, cli.json, || format!("Replied to {id}"));
+                Ok(())
+            }
+            MailCommands::Done {
+                dispatch_id,
+                outcome,
+                subject,
+                body,
+                files,
+            } => {
+                let did = dispatch_id
+                    .or_else(|| std::env::var("TERN_BOT_DISPATCH_ID").ok())
+                    .ok_or_else(|| "invalid_params: missing --dispatch-id".to_string())?;
+                let files_vec: Option<Vec<String>> = files.map(|f| {
+                    f.split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                });
+                let params = json!({
+                    "dispatch_id": did,
+                    "outcome": outcome,
+                    "subject": subject,
+                    "body": body,
+                    "files": files_vec,
+                });
+                let res = if read_daemon_endpoint(&paths).is_some() {
+                    call_daemon_rpc(&paths, "hub.worker_settle", params)?
+                } else {
+                    call_host_or_local(&paths, "local", "workers.settle", params)?
+                };
+                let out = json!({
+                    "ok": true,
+                    "dispatch": res["dispatch"],
+                    "task": res["task"],
+                    "newly_ready_tasks": res["newly_ready_tasks"],
+                    "mail": res["mail"],
+                });
+                print_val(&out, cli.json, || format!("Settled dispatch {did} ({outcome})"));
+                Ok(())
+            }
+        },
+        Commands::Auto { sub } => match sub {
+            AutoCommands::Add {
+                bot,
+                name,
+                cron,
+                every,
+                in_dur,
+                event,
+                look_around,
+                memory_upkeep,
+                prompt,
+                chat,
+                expires_in,
+                item,
+            } => {
+                let br = BotRef::parse(&bot)?;
+                let (trigger_kind, trigger_spec) = if memory_upkeep {
+                    ("memory_upkeep", json!({ "expr": cron.unwrap_or_else(|| "15 3 * * *".into()) }))
+                } else if look_around {
+                    ("look_around", json!({ "every": every.unwrap_or_else(|| "15m".into()) }))
+                } else if let Some(expr) = cron {
+                    ("cron", json!({ "expr": expr }))
+                } else if let Some(ev_dur) = every {
+                    ("interval", json!({ "every": ev_dur }))
+                } else if let Some(ind) = in_dur {
+                    ("once", json!({ "in": ind }))
+                } else if let Some(ev) = event {
+                    ("tern_event", json!({ "event": ev }))
+                } else {
+                    return Err("invalid_params: specify --cron, --every, --in, --event, --look-around, or --memory-upkeep".into());
+                };
+                let res = call_host_or_local(
+                    &paths,
+                    &br.host,
+                    "auto.create",
+                    json!({
+                        "slug": br.slug,
+                        "name": name,
+                        "trigger_kind": trigger_kind,
+                        "trigger_spec": trigger_spec,
+                        "prompt": prompt,
+                        "target_chat_mode": chat,
+                        "expires_in": expires_in,
+                        "linked_item_id": item,
+                    }),
+                )?;
+                let out = json!({ "ok": true, "automation": res["automation"] });
+                print_val(&out, cli.json, || {
+                    format!(
+                        "Created automation {} [{}]",
+                        out["automation"]["id"].as_str().unwrap_or(""),
+                        trigger_kind
+                    )
+                });
+                Ok(())
+            }
+            AutoCommands::Edit {
+                id,
+                bot,
+                name,
+                cron,
+                every,
+                in_dur,
+                event,
+                look_around,
+                memory_upkeep,
+                prompt,
+                chat,
+                expires_in,
+                clear_expires,
+                item,
+            } => {
+                let host = if let Some(b) = bot {
+                    BotRef::parse(&b)?.host
+                } else {
+                    "local".into()
+                };
+                let mut params = json!({ "id": id });
+                if let Some(n) = name {
+                    params["name"] = json!(n);
+                }
+                let trigger_pair: Option<(&str, Value)> = if memory_upkeep {
+                    Some((
+                        "memory_upkeep",
+                        json!({ "expr": cron.unwrap_or_else(|| "15 3 * * *".into()) }),
+                    ))
+                } else if look_around {
+                    Some((
+                        "look_around",
+                        json!({ "every": every.unwrap_or_else(|| "15m".into()) }),
+                    ))
+                } else if let Some(expr) = cron {
+                    Some(("cron", json!({ "expr": expr })))
+                } else if let Some(ev_dur) = every {
+                    Some(("interval", json!({ "every": ev_dur })))
+                } else if let Some(ind) = in_dur {
+                    Some(("once", json!({ "in": ind })))
+                } else if let Some(ev) = event {
+                    Some(("tern_event", json!({ "event": ev })))
+                } else {
+                    None
+                };
+                if let Some((tk, ts)) = trigger_pair {
+                    params["trigger_kind"] = json!(tk);
+                    params["trigger_spec"] = ts;
+                }
+                if let Some(p) = prompt {
+                    params["prompt"] = json!(p);
+                }
+                if let Some(c) = chat {
+                    params["target_chat_mode"] = json!(c);
+                }
+                if clear_expires {
+                    params["clear_expires"] = json!(true);
+                } else if let Some(exp) = expires_in {
+                    params["expires_in"] = json!(exp);
+                }
+                if let Some(it) = item {
+                    params["linked_item_id"] = json!(it);
+                }
+                let res = call_host_or_local(&paths, &host, "auto.update", params)?;
+                let out = json!({ "ok": true, "automation": res["automation"] });
+                print_val(&out, cli.json, || format!("Updated automation {id}"));
+                Ok(())
+            }
+            AutoCommands::List { bot } => {
+                let (host, slug) = if let Some(b) = bot {
+                    let br = BotRef::parse(&b)?;
+                    (br.host, Some(br.slug))
+                } else {
+                    ("local".into(), None)
+                };
+                let res = call_host_or_local(&paths, &host, "auto.list", json!({ "slug": slug }))?;
+                let out = json!({ "ok": true, "automations": res["automations"] });
+                print_val(&out, cli.json, || {
+                    serde_json::to_string_pretty(&out["automations"]).unwrap_or_default()
+                });
+                Ok(())
+            }
+            AutoCommands::Enable { id } => {
+                let res = call_host_or_local(
+                    &paths,
+                    "local",
+                    "auto.toggle",
+                    json!({ "id": id, "enabled": true }),
+                )?;
+                let out = json!({ "ok": true, "automation": res["automation"] });
+                print_val(&out, cli.json, || format!("Enabled automation {id}"));
+                Ok(())
+            }
+            AutoCommands::Disable { id } => {
+                let res = call_host_or_local(
+                    &paths,
+                    "local",
+                    "auto.toggle",
+                    json!({ "id": id, "enabled": false }),
+                )?;
+                let out = json!({ "ok": true, "automation": res["automation"] });
+                print_val(&out, cli.json, || format!("Disabled automation {id}"));
+                Ok(())
+            }
+            AutoCommands::Delete { id } => {
+                let res = call_host_or_local(&paths, "local", "auto.delete", json!({ "id": id }))?;
+                let out = json!({ "ok": true, "deleted": res["deleted"] });
+                print_val(&out, cli.json, || format!("Deleted automation {id}"));
+                Ok(())
+            }
+            AutoCommands::RunNow { id } => {
+                let res = if read_daemon_endpoint(&paths).is_some() {
+                    call_daemon_rpc(&paths, "hub.auto_run_now", json!({ "id": id }))?
+                } else {
+                    let eng = std::sync::Arc::new(LocalEngine::open(paths.clone())?);
+                    let hub = std::sync::Arc::new(tern_bot::hub::Hub::new(eng));
+                    let auto = hub
+                        .engine
+                        .db
+                        .get_automation(&id)?
+                        .ok_or_else(|| format!("automation_not_found: '{id}'"))?;
+                    let sum = tern_bot::scheduler::execute_automation_now(
+                        &hub,
+                        &hub.scheduler_state,
+                        &auto,
+                    )?;
+                    json!({ "ok": true, "summary": sum })
+                };
+                let out = json!({ "ok": true, "summary": res["summary"] });
+                print_val(&out, cli.json, || {
+                    format!("Ran automation {id}: {}", out["summary"].as_str().unwrap_or(""))
+                });
+                Ok(())
+            }
+            AutoCommands::History { id, limit } => {
+                let res = call_host_or_local(
+                    &paths,
+                    "local",
+                    "auto.history",
+                    json!({ "id": id, "limit": limit }),
+                )?;
+                let out = json!({ "ok": true, "runs": res["runs"] });
+                print_val(&out, cli.json, || {
+                    serde_json::to_string_pretty(&out["runs"]).unwrap_or_default()
+                });
+                Ok(())
+            }
+        },
+        Commands::Group { sub } => match sub {
+            GroupCommands::Create { name, members } => {
+                let res = call_host_or_local(
+                    &paths,
+                    "local",
+                    "groups.create",
+                    json!({ "name": name, "members": members }),
+                )?;
+                let out = json!({ "ok": true, "group": res["group"] });
+                print_val(&out, cli.json, || {
+                    format!("Created group {}", out["group"]["id"].as_str().unwrap_or(""))
+                });
+                Ok(())
+            }
+            GroupCommands::List => {
+                let res = call_host_or_local(&paths, "local", "groups.list", json!({}))?;
+                let out = json!({ "ok": true, "groups": res["groups"] });
+                print_val(&out, cli.json, || {
+                    serde_json::to_string_pretty(&out["groups"]).unwrap_or_default()
+                });
+                Ok(())
+            }
+            GroupCommands::Show { group } => {
+                let res = call_host_or_local(&paths, "local", "groups.show", json!({ "id": group }))?;
+                let out = json!({ "ok": true, "group": res["group"] });
+                print_val(&out, cli.json, || {
+                    serde_json::to_string_pretty(&out["group"]).unwrap_or_default()
+                });
+                Ok(())
+            }
+            GroupCommands::AddMember { group, bot } => {
+                let res = call_host_or_local(
+                    &paths,
+                    "local",
+                    "groups.add_member",
+                    json!({ "group_id": group, "bot": bot }),
+                )?;
+                let out = json!({ "ok": true, "group": res["group"] });
+                print_val(&out, cli.json, || format!("Added {bot} to group {group}"));
+                Ok(())
+            }
+            GroupCommands::RemoveMember { group, bot } => {
+                let res = call_host_or_local(
+                    &paths,
+                    "local",
+                    "groups.remove_member",
+                    json!({ "group_id": group, "bot": bot }),
+                )?;
+                let out = json!({ "ok": true, "removed": res["removed"] });
+                print_val(&out, cli.json, || format!("Removed {bot} from group {group}"));
+                Ok(())
+            }
+            GroupCommands::Messages { group, limit } => {
+                let res = call_host_or_local(
+                    &paths,
+                    "local",
+                    "groups.messages",
+                    json!({ "group_id": group, "limit": limit }),
+                )?;
+                let out = json!({ "ok": true, "messages": res["messages"] });
+                print_val(&out, cli.json, || {
+                    serde_json::to_string_pretty(&out["messages"]).unwrap_or_default()
+                });
+                Ok(())
+            }
+            GroupCommands::Post {
+                group,
+                from,
+                text,
+                handoff_depth,
+            } => {
+                let res = if read_daemon_endpoint(&paths).is_some() {
+                    call_daemon_rpc(
+                        &paths,
+                        "hub.group_post",
+                        json!({
+                            "group_id": group,
+                            "from": from,
+                            "text": text,
+                            "handoff_depth": handoff_depth,
+                        }),
+                    )?
+                } else {
+                    let eng = std::sync::Arc::new(LocalEngine::open(paths.clone())?);
+                    let hub = std::sync::Arc::new(tern_bot::hub::Hub::new(eng));
+                    let ak = if from == "owner" { "owner" } else { "bot" };
+                    let post_res = tern_bot::groups::post_group_message(
+                        &hub,
+                        &group,
+                        ak,
+                        &from,
+                        &text,
+                        handoff_depth,
+                    )?;
+                    serde_json::to_value(post_res).unwrap_or_default()
+                };
+                let out = json!({
+                    "ok": true,
+                    "message": res["message"],
+                    "delivered_to": res["delivered_to"],
+                    "handoff_capped": res["handoff_capped"],
+                });
+                print_val(&out, cli.json, || {
+                    format!(
+                        "Posted #{} to group {}",
+                        out["message"]["seq"].as_i64().unwrap_or(0),
+                        group
+                    )
+                });
+                Ok(())
+            }
+        },
+        Commands::Connector { sub } => match sub {
+            ConnectorCommands::Add {
+                bot,
+                kind,
+                config_json,
+                bot_token,
+                app_token,
+                token,
+                secret,
+                repo,
+                listen,
+            } => {
+                let br = BotRef::parse(&bot)?;
+                let mut cfg = if let Some(raw) = config_json {
+                    serde_json::from_str::<Value>(&raw)
+                        .map_err(|e| format!("invalid --config-json: {e}"))?
+                } else {
+                    json!({})
+                };
+                if let Some(obj) = cfg.as_object_mut() {
+                    if let Some(v) = bot_token {
+                        obj.insert("bot_token".into(), json!(v));
+                    }
+                    if let Some(v) = app_token {
+                        obj.insert("app_token".into(), json!(v));
+                    }
+                    if let Some(v) = token {
+                        obj.insert("token".into(), json!(v));
+                    }
+                    if let Some(v) = secret {
+                        obj.insert("secret".into(), json!(v));
+                    }
+                    if let Some(v) = repo {
+                        obj.insert("repo".into(), json!(v));
+                    }
+                    if let Some(v) = listen {
+                        obj.insert("listen".into(), json!(v));
+                    }
+                }
+                let res = call_host_or_local(
+                    &paths,
+                    &br.host,
+                    "connectors.create",
+                    json!({ "slug": br.slug, "kind": kind, "config": cfg }),
+                )?;
+                let out = json!({ "ok": true, "connector": res["connector"] });
+                print_val(&out, cli.json, || {
+                    format!(
+                        "Added {} connector {}",
+                        kind,
+                        out["connector"]["id"].as_str().unwrap_or("")
+                    )
+                });
+                Ok(())
+            }
+            ConnectorCommands::List { bot } => {
+                let (host, slug) = if let Some(b) = bot {
+                    let br = BotRef::parse(&b)?;
+                    (br.host, Some(br.slug))
+                } else {
+                    ("local".into(), None)
+                };
+                let res =
+                    call_host_or_local(&paths, &host, "connectors.list", json!({ "slug": slug }))?;
+                let out = json!({ "ok": true, "connectors": res["connectors"] });
+                print_val(&out, cli.json, || {
+                    serde_json::to_string_pretty(&out["connectors"]).unwrap_or_default()
+                });
+                Ok(())
+            }
+            ConnectorCommands::Enable { id } => {
+                let res = call_host_or_local(
+                    &paths,
+                    "local",
+                    "connectors.toggle",
+                    json!({ "id": id, "enabled": true }),
+                )?;
+                let out = json!({ "ok": true, "connector": res["connector"] });
+                print_val(&out, cli.json, || format!("Enabled connector {id}"));
+                Ok(())
+            }
+            ConnectorCommands::Disable { id } => {
+                let res = call_host_or_local(
+                    &paths,
+                    "local",
+                    "connectors.toggle",
+                    json!({ "id": id, "enabled": false }),
+                )?;
+                let out = json!({ "ok": true, "connector": res["connector"] });
+                print_val(&out, cli.json, || format!("Disabled connector {id}"));
+                Ok(())
+            }
+            ConnectorCommands::Delete { id } => {
+                let res =
+                    call_host_or_local(&paths, "local", "connectors.delete", json!({ "id": id }))?;
+                let out = json!({ "ok": true, "deleted": res["deleted"] });
+                print_val(&out, cli.json, || format!("Deleted connector {id}"));
+                Ok(())
+            }
+            ConnectorCommands::Test { id } => {
+                let res = if read_daemon_endpoint(&paths).is_some() {
+                    call_daemon_rpc(&paths, "hub.connector_test", json!({ "id": id }))?
+                } else {
+                    let eng = std::sync::Arc::new(LocalEngine::open(paths.clone())?);
+                    let hub = std::sync::Arc::new(tern_bot::hub::Hub::new(eng));
+                    let rec = hub
+                        .engine
+                        .db
+                        .get_connector(&id)?
+                        .ok_or_else(|| format!("connector_not_found: '{id}'"))?;
+                    tern_bot::connectors::test_connector_record(&hub, &rec)?
+                };
+                let out = json!({ "ok": true, "result": res });
+                print_val(&out, cli.json, || {
+                    serde_json::to_string_pretty(&out["result"]).unwrap_or_default()
+                });
+                Ok(())
+            }
+        },
+        Commands::Member { sub } => match sub {
+            MemberCommands::List { bot } => {
+                let (host, slug) = if let Some(b) = bot {
+                    let br = BotRef::parse(&b)?;
+                    (br.host, Some(br.slug))
+                } else {
+                    ("local".into(), None)
+                };
+                let res =
+                    call_host_or_local(&paths, &host, "members.list", json!({ "slug": slug }))?;
+                let out = json!({ "ok": true, "members": res["members"] });
+                print_val(&out, cli.json, || {
+                    serde_json::to_string_pretty(&out["members"]).unwrap_or_default()
+                });
+                Ok(())
+            }
+            MemberCommands::Allow { id } => {
+                let res = call_host_or_local(
+                    &paths,
+                    "local",
+                    "members.set_allowed",
+                    json!({ "id": id, "allowed": true }),
+                )?;
+                let out = json!({ "ok": true, "member": res["member"] });
+                print_val(&out, cli.json, || format!("Allowed member {id}"));
+                Ok(())
+            }
+            MemberCommands::Deny { id } => {
+                let res = call_host_or_local(
+                    &paths,
+                    "local",
+                    "members.set_allowed",
+                    json!({ "id": id, "allowed": false }),
+                )?;
+                let out = json!({ "ok": true, "member": res["member"] });
+                print_val(&out, cli.json, || format!("Denied member {id}"));
+                Ok(())
+            }
+        },
+        Commands::BuildId => {
+            let out = json!({
+                "ok": true,
+                "version": tern_bot::version::PKG_VERSION,
+                "build_id": tern_bot::version::BUILD_ID,
+                "os": tern_bot::version::TARGET_OS,
+                "arch": tern_bot::version::TARGET_ARCH,
+            });
+            print_val(&out, cli.json, || tern_bot::version::BUILD_ID.to_string());
+            Ok(())
+        }
+        Commands::Host { sub } => match sub {
+            HostCommands::Ls => {
+                let res = call_daemon_rpc(&paths, "hosts.list", json!({}))
+                    .or_else(|_| -> Result<Value, String> {
+                        let eng = LocalEngine::open(paths.clone())?;
+                        Ok(json!({
+                            "local_build_id": tern_bot::version::BUILD_ID,
+                            "hosts": eng.db.list_remote_hosts()?,
+                        }))
+                    })?;
+                let out = json!({
+                    "ok": true,
+                    "local_build_id": res["local_build_id"],
+                    "hosts": res["hosts"],
+                });
+                print_val(&out, cli.json, || {
+                    serde_json::to_string_pretty(&out["hosts"]).unwrap_or_default()
+                });
+                Ok(())
+            }
+            HostCommands::Enable { host } => {
+                let res = call_daemon_rpc(
+                    &paths,
+                    "hosts.set_enabled",
+                    json!({ "host": host, "enabled": true }),
+                )?;
+                let out = json!({ "ok": true, "host": res["host"], "enabled": true });
+                print_val(&out, cli.json, || format!("Enabled remote host '{host}' (auto-install started)"));
+                Ok(())
+            }
+            HostCommands::Disable { host } => {
+                let res = call_daemon_rpc(
+                    &paths,
+                    "hosts.set_enabled",
+                    json!({ "host": host, "enabled": false }),
+                )?;
+                let out = json!({ "ok": true, "host": res["host"], "enabled": false });
+                print_val(&out, cli.json, || format!("Disabled remote host '{host}'"));
+                Ok(())
+            }
+            HostCommands::Update { host, all, force } => {
+                if all || host.is_none() {
+                    let res = call_daemon_rpc(
+                        &paths,
+                        "hosts.update_all",
+                        json!({ "force": force }),
+                    )?;
+                    let out = json!({ "ok": true, "started": res["started"] });
+                    print_val(&out, cli.json, || {
+                        format!("Started update on hosts: {}", res["started"])
+                    });
+                } else if let Some(h) = host {
+                    let res = call_daemon_rpc(
+                        &paths,
+                        "hosts.update",
+                        json!({ "host": h, "force": force }),
+                    )?;
+                    let out = json!({ "ok": true, "host": res["host"], "started": res["started"] });
+                    print_val(&out, cli.json, || format!("Started update on remote host '{h}'"));
+                }
+                Ok(())
+            }
+        },
+    }
+}
+
+fn print_val<F: FnOnce() -> String>(val: &Value, json_mode: bool, text_fn: F) {
+    if json_mode {
+        println!("{}", serde_json::to_string(val).unwrap_or_default());
+    } else {
+        println!("{}", text_fn());
+    }
+}
+
+fn format_bot_list(bots: &Value) -> String {
+    let Some(arr) = bots.as_array() else {
+        return "No bots.".into();
+    };
+    if arr.is_empty() {
+        return "No bots created yet.".into();
+    }
+    let mut lines = Vec::new();
+    for b in arr {
+        lines.push(format!(
+            "{}/{}\t{}\t{}\t{}\t{}",
+            b["host_name"].as_str().unwrap_or("local"),
+            b["slug"].as_str().unwrap_or(""),
+            b["name"].as_str().unwrap_or(""),
+            b["agent"].as_str().unwrap_or("omp"),
+            b["status"].as_str().unwrap_or("idle"),
+            b["purpose"].as_str().unwrap_or(""),
+        ));
+    }
+    lines.join("\n")
+}
+
+fn format_item_list(items: &Value) -> String {
+    let Some(arr) = items.as_array() else {
+        return "No items.".into();
+    };
+    if arr.is_empty() {
+        return "No work items.".into();
+    }
+    let mut lines = Vec::new();
+    for it in arr {
+        // A multi-line title would break the one-row-per-item listing.
+        let title = it["title"].as_str().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ");
+        lines.push(format!(
+            "#{}\t[{}]\t{}\t{}\t(v{})",
+            it["id"].as_i64().unwrap_or(0),
+            it["status"].as_str().unwrap_or("planned"),
+            it["bot_ref"].as_str().unwrap_or(""),
+            title,
+            it["version"].as_i64().unwrap_or(1),
+        ));
+    }
+    lines.join("\n")
+}

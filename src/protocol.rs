@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use tern_bot_proto::{BotsSnapshot, CreateBotInput};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -166,6 +167,8 @@ pub struct HostInfo {
     #[serde(default)]
     pub kind: String,
     #[serde(default)]
+    pub address: Option<String>,
+    #[serde(default)]
     pub state: String,
     #[serde(default)]
     pub current: bool,
@@ -232,6 +235,21 @@ pub struct TabInfo {
     pub status: ItemStatus,
     #[serde(default)]
     pub panes: Vec<PaneInfo>,
+}
+
+impl TabInfo {
+    /// Returns true when the tab contains no AI agent and only terminal/CMD panes.
+    pub fn is_cmd_only(&self) -> bool {
+        if self.has_agent || self.panes.iter().any(|p| p.is_agent) {
+            return false;
+        }
+        if self.panes.is_empty() {
+            return self.icon.is_empty() || self.icon == "terminal";
+        }
+        self.panes
+            .iter()
+            .all(|p| p.kind.is_empty() || p.kind == "terminal")
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -320,6 +338,8 @@ pub enum BridgeToApp {
         active_pane: Option<u64>,
         #[serde(default)]
         insets: Option<StageInsets>,
+        #[serde(default)]
+        window_title: Option<String>,
     },
     Snapshot(TernSnapshot),
     ToggleVisibility {
@@ -341,6 +361,14 @@ pub enum BridgeToApp {
         old_skey: String,
         new_skey: String,
         new_name: String,
+    },
+    BotsSnapshot {
+        snapshot: BotsSnapshot,
+    },
+    BotHomeFiles {
+        bot_ref: String,
+        soul: String,
+        memory: String,
     },
     Shutdown,
 }
@@ -417,6 +445,143 @@ pub enum AppToBridge {
         pane_id: u64,
     },
     RequestRefresh,
+    BotCreate(CreateBotInput),
+    BotTogglePause {
+        bot_ref: String,
+        paused: bool,
+    },
+    BotOpenChat {
+        bot_ref: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        chat_id: Option<String>,
+        #[serde(default)]
+        new_chat: bool,
+    },
+    BotOpenWorker {
+        host: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        session_name: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pane_id: Option<u64>,
+    },
+    BotAnswerItem {
+        bot_ref: String,
+        item_id: i64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        comment_id: Option<String>,
+        answer_text: String,
+    },
+    BotDelete {
+        bot_ref: String,
+        #[serde(default)]
+        delete_folder: bool,
+    },
+    BotRequestHomeFiles {
+        bot_ref: String,
+    },
+    BotSaveHomeFile {
+        bot_ref: String,
+        file: String,
+        content: String,
+    },
+    BotAddItem {
+        bot_ref: String,
+        title: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        done_means: Option<String>,
+    },
+    BotUpdateItemStatus {
+        bot_ref: String,
+        item_id: i64,
+        status: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        #[serde(default)]
+        force: bool,
+    },
+    BotWorkerStop {
+        host: String,
+        dispatch_id: String,
+    },
+    BotWorkerRelease {
+        host: String,
+        dispatch_id: String,
+        #[serde(default)]
+        force: bool,
+        #[serde(default)]
+        delete_branch: bool,
+    },
+    BotAutoCreate {
+        bot_ref: String,
+        name: String,
+        trigger_kind: String,
+        #[serde(default)]
+        trigger_spec: serde_json::Value,
+        prompt: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_chat_mode: Option<String>,
+    },
+    BotAutoUpdate {
+        bot_ref: String,
+        automation_id: String,
+        name: String,
+        trigger_kind: String,
+        #[serde(default)]
+        trigger_spec: serde_json::Value,
+        prompt: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_chat_mode: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        enabled: Option<bool>,
+    },
+    BotAutoToggle {
+        bot_ref: String,
+        automation_id: String,
+        enabled: bool,
+    },
+    BotAutoRunNow {
+        bot_ref: String,
+        automation_id: String,
+    },
+    BotAutoDelete {
+        bot_ref: String,
+        automation_id: String,
+    },
+    BotGroupCreate {
+        name: String,
+        members: Vec<String>,
+    },
+    BotGroupPost {
+        group_id: String,
+        from: String,
+        text: String,
+    },
+    BotConnectorToggle {
+        bot_ref: String,
+        connector_id: String,
+        enabled: bool,
+    },
+    BotMemberSetAllowed {
+        bot_ref: String,
+        member_id: String,
+        allowed: bool,
+    },
+    BotHostSetEnabled {
+        host_name: String,
+        enabled: bool,
+    },
+    BotHostUpdate {
+        host_name: String,
+        #[serde(default)]
+        force: bool,
+    },
+    BotHostUpdateAll {
+        #[serde(default)]
+        force: bool,
+    },
+    BotRefresh,
     ChromeSummary {
         visible: bool,
         current_stage_label: String,
@@ -440,6 +605,7 @@ mod tests {
                 id: 1,
                 name: "TT-PC-2".into(),
                 kind: "local".into(),
+                address: None,
                 state: "connected".into(),
                 current: true,
                 rtt_ms: None,
@@ -546,5 +712,216 @@ mod tests {
         let sess: SessionInfo =
             serde_json::from_str(r#"{"id":1,"name":"S","host_id":1}"#).unwrap();
         assert!(!sess.dormant);
+    }
+
+    #[test]
+    fn roundtrip_bot_bridge_messages() {
+        let create = AppToBridge::BotCreate(CreateBotInput {
+            host: "localdev2".into(),
+            name: "Builder".into(),
+            slug: None,
+            purpose: "Build".into(),
+            template: Some("coder".into()),
+            agent: Some("claude".into()),
+            model: None,
+            effort: None,
+            role: None,
+            default_cwd: None,
+        });
+        let raw = serde_json::to_string(&create).unwrap();
+        assert!(raw.contains("\"type\":\"bot_create\""));
+        let hub_msg: tern_bot_proto::BridgeToHub = serde_json::from_str(&raw).unwrap();
+        assert!(matches!(hub_msg, tern_bot_proto::BridgeToHub::BotCreate(_)));
+
+        let snap_msg = BridgeToApp::BotsSnapshot {
+            snapshot: BotsSnapshot::default(),
+        };
+        let snap_raw = serde_json::to_string(&snap_msg).unwrap();
+        assert_eq!(
+            serde_json::from_str::<BridgeToApp>(&snap_raw).unwrap(),
+            snap_msg
+        );
+
+        let grp_post = AppToBridge::BotGroupPost {
+            group_id: "grp_1".into(),
+            from: "owner".into(),
+            text: "@builder check".into(),
+        };
+        let gp_raw = serde_json::to_string(&grp_post).unwrap();
+        let gp_hub: tern_bot_proto::BridgeToHub = serde_json::from_str(&gp_raw).unwrap();
+        assert!(matches!(gp_hub, tern_bot_proto::BridgeToHub::BotGroupPost { .. }));
+
+        let h_en = AppToBridge::BotHostSetEnabled {
+            host_name: "localdev2".into(),
+            enabled: true,
+        };
+        let h_raw = serde_json::to_string(&h_en).unwrap();
+        let h_hub: tern_bot_proto::BridgeToHub = serde_json::from_str(&h_raw).unwrap();
+        assert!(matches!(
+            h_hub,
+            tern_bot_proto::BridgeToHub::BotHostSetEnabled { enabled: true, .. }
+        ));
+
+        let h_upd = AppToBridge::BotHostUpdateAll { force: true };
+        let hu_raw = serde_json::to_string(&h_upd).unwrap();
+        let hu_hub: tern_bot_proto::BridgeToHub = serde_json::from_str(&hu_raw).unwrap();
+        assert!(matches!(
+            hu_hub,
+            tern_bot_proto::BridgeToHub::BotHostUpdateAll { force: true }
+        ));
+
+        let auto_upd = AppToBridge::BotAutoUpdate {
+            bot_ref: "TT-PC-2/orch".into(),
+            automation_id: "auto_123".into(),
+            name: "Nightly Audit".into(),
+            trigger_kind: "cron".into(),
+            trigger_spec: serde_json::json!({ "expr": "0 2 * * *" }),
+            prompt: "Run audit".into(),
+            target_chat_mode: Some("new".into()),
+            enabled: None,
+        };
+        let au_raw = serde_json::to_string(&auto_upd).unwrap();
+        assert!(au_raw.contains("\"type\":\"bot_auto_update\""));
+        let au_back: AppToBridge = serde_json::from_str(&au_raw).unwrap();
+        assert_eq!(auto_upd, au_back);
+        let au_hub: tern_bot_proto::BridgeToHub = serde_json::from_str(&au_raw).unwrap();
+        assert!(matches!(
+            au_hub,
+            tern_bot_proto::BridgeToHub::BotAutoUpdate {
+                automation_id,
+                target_chat_mode: Some(mode),
+                enabled: None,
+                ..
+            } if automation_id == "auto_123" && mode == "new"
+        ));
+    }
+
+    #[test]
+    fn tab_is_cmd_only_distinguishes_cmd_from_agent_and_non_terminal() {
+        let mk_pane = |id: u64, kind: &str, is_agent: bool| PaneInfo {
+            id,
+            kind: kind.into(),
+            is_agent,
+            ..Default::default()
+        };
+
+        // 1. Single terminal pane -> true
+        let single_cmd = TabInfo {
+            id: 1,
+            pos: 1,
+            icon: "terminal".into(),
+            has_agent: false,
+            panes: vec![mk_pane(10, "terminal", false)],
+            ..Default::default()
+        };
+        assert!(single_cmd.is_cmd_only());
+
+        // 2. Multiple terminal panes -> true
+        let multi_cmd = TabInfo {
+            id: 2,
+            pos: 2,
+            icon: "terminal".into(),
+            has_agent: false,
+            panes: vec![mk_pane(11, "terminal", false), mk_pane(12, "", false)],
+            ..Default::default()
+        };
+        assert!(multi_cmd.is_cmd_only());
+
+        // 3. Single AI agent pane -> false
+        let single_agent = TabInfo {
+            id: 3,
+            pos: 3,
+            icon: "app-omp".into(),
+            has_agent: true,
+            panes: vec![mk_pane(13, "agent", true)],
+            ..Default::default()
+        };
+        assert!(!single_agent.is_cmd_only());
+
+        // 4. Mixed AI agent + terminal panes -> false
+        let mixed = TabInfo {
+            id: 4,
+            pos: 4,
+            icon: "app-omp".into(),
+            has_agent: true,
+            panes: vec![mk_pane(14, "agent", true), mk_pane(15, "terminal", false)],
+            ..Default::default()
+        };
+        assert!(!mixed.is_cmd_only());
+
+        // 5. Defensive: has_agent=false with pane having is_agent=true -> false
+        let defensive_agent = TabInfo {
+            id: 5,
+            pos: 5,
+            icon: "terminal".into(),
+            has_agent: false,
+            panes: vec![mk_pane(16, "terminal", true)],
+            ..Default::default()
+        };
+        assert!(!defensive_agent.is_cmd_only());
+
+        // 6. Non-terminal non-agent pane -> false
+        let non_terminal = TabInfo {
+            id: 6,
+            pos: 6,
+            icon: "globe".into(),
+            has_agent: false,
+            panes: vec![mk_pane(17, "browser", false)],
+            ..Default::default()
+        };
+        assert!(!non_terminal.is_cmd_only());
+
+        // 7. Empty panes with icon="terminal", has_agent=false -> true
+        let empty_cmd = TabInfo {
+            id: 7,
+            pos: 7,
+            icon: "terminal".into(),
+            has_agent: false,
+            panes: vec![],
+            ..Default::default()
+        };
+        assert!(empty_cmd.is_cmd_only());
+
+        // 8. Empty panes with icon="file-code", has_agent=false -> false
+        let empty_non_cmd = TabInfo {
+            id: 8,
+            pos: 8,
+            icon: "file-code".into(),
+            has_agent: false,
+            panes: vec![],
+            ..Default::default()
+        };
+        assert!(!empty_non_cmd.is_cmd_only());
+    }
+
+    #[test]
+    fn roundtrip_init_with_and_without_window_title() {
+        let without_title: BridgeToApp = serde_json::from_str(
+            r#"{"type":"init","window_key":"","data_dir":"/tmp/d","theme_dark":true,"active_pane":42}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            without_title,
+            BridgeToApp::Init {
+                active_pane: Some(42),
+                window_title: None,
+                ..
+            }
+        ));
+
+        let with_title: BridgeToApp = serde_json::from_str(
+            r#"{"type":"init","window_key":"2","data_dir":"/tmp/d","theme_dark":false,"active_pane":99,"window_title":"KKVideo"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            with_title,
+            BridgeToApp::Init {
+                ref window_key,
+                theme_dark: false,
+                active_pane: Some(99),
+                window_title: Some(ref title),
+                ..
+            } if window_key == "2" && title == "KKVideo"
+        ));
     }
 }

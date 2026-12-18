@@ -23,7 +23,7 @@ const SCRATCH_FOLDER: &str = if cfg!(windows) {
 } else {
     "`mktemp -d`"
 };
-const SHELL_QUOTING: &str = if cfg!(windows) {
+pub(crate) const SHELL_QUOTING: &str = if cfg!(windows) {
     "write an apostrophe as `''` in PowerShell or `'\\''` in Bash; cmd.exe has no single quotes, so use double quotes there"
 } else {
     "write an apostrophe as `'\\''`"

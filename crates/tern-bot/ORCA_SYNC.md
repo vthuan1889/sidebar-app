@@ -3,7 +3,7 @@
 TTbot (`crates/tern-bot`, `crates/tern-bot-proto`) is a Rust port of the bot core of [Orca](https://github.com/stablyai/orca).
 This file pins the last upstream commit that was triaged and records what each sync ported or skipped.
 
-Synced upstream: `ff4b4e66496`
+Synced upstream: `a793d4bd092`
 
 ## Checking for new upstream changes
 
@@ -31,6 +31,30 @@ Slack/Linear/Google/Composio/MCP tool relay, harness specifics (Antigravity, Cod
 native-chat journal, i18n, and TypeScript-only performance work.
 
 ## Log
+
+### 2026-12-18 — `e75c1e3dd47` → `a793d4bd092`
+
+52 upstream bot-core commits triaged across all areas (397 commits in range). Ported:
+
+| Upstream | TTbot behavior |
+| --- | --- |
+| 6bf55f40a91 | Worker dispatch prompt repeats the shell apostrophe rule (`SHELL_QUOTING`) so inline reports stay literal. |
+| d0a452d079d | Group mentions glued to CJK text or full-width punctuation (`@Sage에게`, `@Sage，`) match the longest member name, and owner `@everyone`/`@all` accepts the same glued end. |
+
+Skipped on purpose: everything in items, automations, memory-preamble-skills and other-bot was
+Slack/connector/cloud work, Electron/renderer UI or chunk-splitting perf, native-chat journal/turn
+notes, approvals, harness-specific (Antigravity/Claude/Codex/OpenCode/Pi/Auggie), paired servers, or a
+feature TTbot does not have (Tidy-up, stopped drafts, preamble guide split).
+
+### 2026-12-17 — `ff4b4e66496` → `e75c1e3dd47`
+
+58 upstream bot-core commits triaged across all areas. Nothing ported: every commit was
+Slack/Gmail/connector work, Orca Cloud/sharing, paired-server/WSL federation, Electron/renderer UI,
+native-chat journal or Tidy-up, Antigravity/ACP harness specifics, or TypeScript perf/chunk-splitting.
+The automations cron day-skip fix (`938ad07a0b5`) is already covered by `cron.rs::next_after_ms`
+(skips whole months, days and hours); the Tidy-up memory-upkeep slot fixes (`6ffde5a2e63`,
+`fe26e320ca5`) target Orca's chat-reading Tidy-up, not TTbot's plain-cron `memory_upkeep`; the paired
+`send --on` cardless fix (`0849b92c083`) has no counterpart because TTbot has no paired requests.
 
 ### 2026-12-16 — `df906b679ab` → `ff4b4e66496`
 

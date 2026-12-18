@@ -117,46 +117,158 @@ pub fn group_mention_body(
     )
 }
 
+// CJK runs the next word or full-width punctuation straight onto a name (`@Sage에게`, `@Sage，`).
+fn is_glued_end(after: &[char]) -> bool {
+    let Some(&c) = after.first() else { return false };
+    let cjk = matches!(
+        c as u32,
+        0x1100..=0x11FF
+            | 0x2E80..=0x2FDF
+            | 0x3005
+            | 0x3007
+            | 0x3040..=0x309F
+            | 0x30A0..=0x30FF
+            | 0x3130..=0x318F
+            | 0x31F0..=0x31FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xA960..=0xA97F
+            | 0xAC00..=0xD7AF
+            | 0xD7B0..=0xD7FF
+            | 0xF900..=0xFAFF
+            | 0xFF66..=0xFF9D
+            | 0x20000..=0x2A6DF
+            | 0x2A700..=0x2EBEF
+            | 0x2F800..=0x2FA1F
+            | 0x30000..=0x323AF
+    );
+    cjk || matches!(
+        c,
+        '\u{FF0C}'
+            | '\u{3001}'
+            | '\u{3002}'
+            | '\u{FF1A}'
+            | '\u{FF1B}'
+            | '\u{FF01}'
+            | '\u{FF1F}'
+            | '\u{FF09}'
+    )
+}
+
+fn is_name_end(after: &[char]) -> bool {
+    let Some(&c) = after.first() else { return true };
+    c.is_whitespace()
+        || matches!(c, ',' | ':' | ';' | '!' | '?' | ')' | ']')
+        || (c == '.' && after.get(1).is_none_or(|next| next.is_whitespace()))
+}
+
+fn is_mention_word_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '.' | '@')
+}
+
+fn matches_at(rest: &[char], key: &str) -> bool {
+    let mut key_chars = key.chars();
+    for &c in rest {
+        let Some(k) = key_chars.next() else { return true };
+        if !c.eq_ignore_ascii_case(&k) {
+            return false;
+        }
+    }
+    key_chars.next().is_none()
+}
+
 pub fn extract_mentions(
     text: &str,
     members: &[BotGroupMemberSummary],
     author_kind: &str,
     author_ref: &str,
 ) -> Vec<BotGroupMemberSummary> {
-    let masked = mask_unaddressed(text);
-    let tokens: Vec<String> = masked
-        .split_whitespace()
-        .filter_map(|w| w.strip_prefix('@'))
-        .map(|s| {
-            s.trim_matches(|c: char| matches!(c, ',' | '.' | ':' | ';' | '!' | '?' | ')' | ']'))
-                .to_ascii_lowercase()
-        })
-        .filter(|s| !s.is_empty())
-        .collect();
-
+    let masked: Vec<char> = mask_unaddressed(text).chars().collect();
     let mut matched = Vec::new();
     let mut seen = HashSet::new();
 
-    if author_kind == "owner" && tokens.iter().any(|t| t == "all" || t == "everyone") {
-        for m in members {
-            let full = format!("{}/{}", m.host_name, m.bot_slug);
-            if !full.eq_ignore_ascii_case(author_ref) && seen.insert(full) {
-                matched.push(m.clone());
-            }
+    for i in 0..masked.len() {
+        if masked[i] != '@' || (i > 0 && is_mention_word_char(masked[i - 1])) {
+            continue;
         }
-        return matched;
-    }
+        let rest = &masked[i + 1..];
+        let mut longest_spelled = 0usize;
+        let mut strong_len = 0usize;
+        let mut strong: Vec<usize> = Vec::new();
+        let mut glued_len = 0usize;
+        let mut glued: Vec<usize> = Vec::new();
 
-    for tok in tokens {
-        for m in members {
+        for (idx, m) in members.iter().enumerate() {
             let full = format!("{}/{}", m.host_name, m.bot_slug);
             if full.eq_ignore_ascii_case(author_ref) {
                 continue;
             }
-            let slug_match = m.bot_slug.eq_ignore_ascii_case(&tok);
-            let full_match = full.eq_ignore_ascii_case(&tok);
-            let name_match = m.bot_name.to_ascii_lowercase().replace(' ', "-") == tok;
-            if (slug_match || full_match || name_match) && seen.insert(full) {
+            for key in [
+                m.bot_slug.clone(),
+                full,
+                m.bot_name.replace(' ', "-"),
+            ] {
+                if !matches_at(rest, &key) {
+                    continue;
+                }
+                let len = key.chars().count();
+                longest_spelled = longest_spelled.max(len);
+                let after = &rest[len..];
+                if is_name_end(after) {
+                    if len > strong_len {
+                        strong_len = len;
+                        strong.clear();
+                    }
+                    if len == strong_len && !strong.contains(&idx) {
+                        strong.push(idx);
+                    }
+                } else if len >= longest_spelled && is_glued_end(after) {
+                    if len > glued_len {
+                        glued_len = len;
+                        glued.clear();
+                    }
+                    if len == glued_len && !glued.contains(&idx) {
+                        glued.push(idx);
+                    }
+                }
+            }
+        }
+
+        let (chosen_len, chosen) = if glued_len > 0 && glued_len == longest_spelled {
+            (glued_len, glued)
+        } else {
+            (strong_len, strong)
+        };
+
+        if author_kind == "owner" {
+            let broadcast = ["everyone", "all"].into_iter().find_map(|word| {
+                if !matches_at(rest, word) {
+                    return None;
+                }
+                let len = word.chars().count();
+                let after = &rest[len..];
+                (is_name_end(after) || (len >= longest_spelled && is_glued_end(after)))
+                    .then_some(len)
+            });
+            if let Some(word_len) = broadcast
+                && chosen_len <= word_len
+            {
+                let mut all = Vec::new();
+                let mut seen_all = HashSet::new();
+                for m in members {
+                    let full = format!("{}/{}", m.host_name, m.bot_slug);
+                    if !full.eq_ignore_ascii_case(author_ref) && seen_all.insert(full) {
+                        all.push(m.clone());
+                    }
+                }
+                return all;
+            }
+        }
+
+        for idx in chosen {
+            let m = &members[idx];
+            let full = format!("{}/{}", m.host_name, m.bot_slug);
+            if seen.insert(full) {
                 matched.push(m.clone());
             }
         }

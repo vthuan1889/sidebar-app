@@ -22,7 +22,7 @@ use crate::home::{
     memory_undo, read_home_files, sync_skill_links, write_home_file,
 };
 use crate::paths::{Paths, atomic_write_text, local_host_name, now_unix_ms};
-use crate::preamble::materialize_preamble;
+use crate::preamble::{SHELL_QUOTING, materialize_preamble};
 use crate::scheduler::compute_initial_next_run;
 use crate::{cron, worktree};
 
@@ -379,7 +379,7 @@ impl LocalEngine {
              - Report completion ONCE before ending:\n\
                `tern-bot mail done --dispatch-id {dispatch_id} --outcome succeeded --subject 'Done' --body 'Summary of changes and tests' --json`\n\
              - If your work is waiting on CI or a review, report completion now and say what is still pending; never end your turn silently waiting.\n\
-             - Put text you pass as a flag value in single quotes: in double quotes the shell first runs any $(command) or `command` in it.\n"
+             - Put text you pass as a flag value in single quotes: in double quotes the shell first runs any $(command) or `command` in it. In single quotes, {SHELL_QUOTING}.\n"
         );
         atomic_write_text(&prompt_path, &body, false)
             .map_err(|e| format!("write worker prompt failed: {e}"))?;

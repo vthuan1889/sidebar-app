@@ -27,6 +27,52 @@ fn owner_mentions(text: &str) -> Vec<String> {
     mentioned(text, "owner", "owner")
 }
 
+fn slugs_in(text: &str, members: &[BotGroupMemberSummary], author_kind: &str, author_ref: &str) -> Vec<String> {
+    extract_mentions(text, members, author_kind, author_ref)
+        .into_iter()
+        .map(|m| m.bot_slug)
+        .collect()
+}
+
+#[test]
+fn a_mention_glued_to_cjk_text_or_full_width_punctuation_still_resolves() {
+    for text in [
+        "@alice看一下",
+        "@alice，",
+        "@alice님",
+        "@aliceさん、",
+        "@alice。",
+        "ping @alice에게 please",
+    ] {
+        assert_eq!(owner_mentions(text), ["alice"], "{text:?}");
+    }
+    assert_eq!(owner_mentions("@alice，@bob"), ["alice", "bob"]);
+    assert_eq!(owner_mentions("@alice：@bob"), ["alice", "bob"]);
+    assert_eq!(owner_mentions("@everyone에게"), ["alice", "bob"]);
+    assert_eq!(owner_mentions("@all님"), ["alice", "bob"]);
+    assert!(owner_mentions("`@alice看一下`").is_empty());
+}
+
+#[test]
+fn a_longer_member_name_wins_over_a_prefix_or_broadcast() {
+    let members = [
+        member("sage", "Sage"),
+        member("sage-bot", "Sage봇"),
+        member("everyone-bot", "Everyone봇"),
+        member("helper", "小助手"),
+        member("reviewer", "리뷰어"),
+    ];
+    let slugs = |text: &str| slugs_in(text, &members, "owner", "owner");
+    assert_eq!(slugs("@Sage봇에게"), ["sage-bot"]);
+    assert_eq!(slugs("@Sage에게"), ["sage"]);
+    assert!(slugs("@Sage봇x").is_empty());
+    assert!(slugs("@everyone봇x").is_empty());
+    assert_eq!(slugs("@everyone에게"), ["sage", "sage-bot", "everyone-bot", "helper", "reviewer"]);
+    assert_eq!(slugs("@小助手你好"), ["helper"]);
+    assert_eq!(slugs("@리뷰어님"), ["reviewer"]);
+    assert!(slugs_in("@Sage에게", &members[..1], "bot", "h/sage").is_empty());
+}
+
 #[test]
 fn masked_spans_never_resolve_but_a_real_mention_beside_them_does() {
     for text in [

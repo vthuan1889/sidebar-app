@@ -46,6 +46,7 @@ local function render_card(kit: any, scope: any, list_node: any, sess: any)
 					{ id = "focus", label = if sess.dormant then "Mở lại session" else "Nhảy tới session" },
 					{ id = "new_tab", label = "Tab terminal mới" },
 					{ id = "new_omp", label = "Tab OMP agent mới" },
+					{ id = "new_agy", label = "Tab Agy agent mới" },
 					"-",
 				}
 				for _, m in ipairs(shared.move_menu_items(sess.stage)) do
@@ -68,6 +69,8 @@ local function render_card(kit: any, scope: any, list_node: any, sess: any)
 					shared.send(u, "new_tab", { host_id = sess.host_id, session_id = sess.id, host_name = sess.host_name, session_name = sess.name, cwd = sess.last_cwd, omp = false, close_overview = true })
 				elseif id == "new_omp" then
 					shared.send(u, "new_tab", { host_id = sess.host_id, session_id = sess.id, host_name = sess.host_name, session_name = sess.name, cwd = sess.last_cwd, omp = true, close_overview = true })
+				elseif id == "new_agy" then
+					shared.send(u, "new_tab", { host_id = sess.host_id, session_id = sess.id, host_name = sess.host_name, session_name = sess.name, cwd = sess.last_cwd, agy = true, close_overview = true })
 				elseif string.sub(id, 1, 5) == "move:" then
 					shared.send(u, "move_session", { skey = skey, stage = string.sub(id, 6) })
 				elseif id == "rename" then

@@ -485,9 +485,21 @@ function M.close_session(cx: WindowCx, sid: number, skey: string?, on_done: (Win
 	on_done(cx)
 end
 
+local AGY_NEW_TAB_COMMAND = "agy '--dangerously-skip-permissions'"
+
+local function resolve_new_tab_command(msg: { [string]: any }): string?
+	if msg.agy == true or msg.agent == "agy" then
+		return AGY_NEW_TAB_COMMAND
+	end
+	if msg.omp == true or msg.agent == "omp" then
+		return "omp"
+	end
+	return nil
+end
+
 function M.new_tab(cx: WindowCx, msg: { [string]: any }, on_done: (WindowCx) -> ())
 	local sid = tonumber(msg.session_id) or 0
-	local with_omp = msg.omp == true
+	local launch_cmd = resolve_new_tab_command(msg)
 	local live_exists = false
 	local live_host_kind: string? = nil
 	if sid > 0 then
@@ -524,7 +536,7 @@ function M.new_tab(cx: WindowCx, msg: { [string]: any }, on_done: (WindowCx) -> 
 			local cwd = pre_cwd or new_tab_cwd(tcx, sid)
 			pcall(function()
 				tcx.layout:new_tab({
-					command = if with_omp then "omp" else nil,
+					command = launch_cmd,
 					cwd = cwd,
 				}, { focus = true })
 			end)
@@ -593,7 +605,7 @@ function M.new_tab(cx: WindowCx, msg: { [string]: any }, on_done: (WindowCx) -> 
 				end)
 				pcall(function()
 					tcx.layout:new_tab({
-						command = if with_omp then "omp" else nil,
+						command = launch_cmd,
 						cwd = norm_cwd,
 					}, { focus = true })
 				end)
@@ -601,7 +613,7 @@ function M.new_tab(cx: WindowCx, msg: { [string]: any }, on_done: (WindowCx) -> 
 				return
 			end
 
-			if #auto_sids > 0 and norm_cwd == nil and not with_omp then
+			if #auto_sids > 0 and norm_cwd == nil and launch_cmd == nil then
 				local keep_id = auto_sids[1]
 				close_transient(auto_sids, keep_id)
 				pcall(function()
@@ -645,7 +657,7 @@ function M.new_tab(cx: WindowCx, msg: { [string]: any }, on_done: (WindowCx) -> 
 				pcall(function()
 					tcx.sessions:switch(created.id)
 				end)
-				if with_omp then
+				if launch_cmd ~= nil then
 					local created_id = created.id
 					tern.timer(40, function(scx: WindowCx?)
 						if not scx or unloading then
@@ -674,7 +686,7 @@ function M.new_tab(cx: WindowCx, msg: { [string]: any }, on_done: (WindowCx) -> 
 							end
 						end
 						local ok_nt, new_pane = pcall(function()
-							return scx.layout:new_tab({ command = "omp", cwd = norm_cwd }, { focus = true })
+							return scx.layout:new_tab({ command = launch_cmd, cwd = norm_cwd }, { focus = true })
 						end)
 						if ok_nt then
 							for _, pid in ipairs(initial_panes) do

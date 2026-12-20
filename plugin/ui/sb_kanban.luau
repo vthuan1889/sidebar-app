@@ -9,6 +9,19 @@ local M = {}
 
 local CARD_MOTION = table.freeze({ flip = 200, bounce = 0.05 })
 
+local function tab_waiting_info(tab: any): (string, string)
+	for _, p in ipairs(tab.panes or {}) do
+		if p.status == "waiting" then
+			if p.plan_pending == true or p.waiting_kind == "plan" then
+				return "plan", "Chờ duyệt plan"
+			elseif p.waiting_kind == "permission" then
+				return "quyền", "Chờ cấp quyền"
+			end
+		end
+	end
+	return "chờ", "Agent đang chờ trả lời"
+end
+
 local function render_badges(kit: any, parent: any, counts: any, bv: any)
 	if not counts then
 		return
@@ -107,6 +120,7 @@ local function render_tab_row(kit: any, scope: any, parent: any, sess: any, tab:
 		class = "sb-tab"
 			.. (if tab.active then " on" else "")
 			.. (if tab.marked then " marked" else "")
+			.. (if tab.cmd_only then " cmd-only" else "")
 			.. " "
 			.. shared.status_class(tab.status),
 		on = {
@@ -175,13 +189,18 @@ local function render_tab_row(kit: any, scope: any, parent: any, sess: any, tab:
 	if tab.marked then
 		kit.el(tmain, "mk", "span", { class = "sb-tab-mark", text = "★", title = "Đánh dấu đọc" })
 	end
-	local st_lbl = shared.status_label(tab.status, nil, false)
-	if st_lbl ~= "" and (tab.status == "working" or tab.status == "waiting" or tab.status == "unread") then
-		local pcls = "sb-dot " .. shared.status_class(tab.status)
-		if tab.status == "working" or tab.status == "waiting" then
-			pcls ..= " pulse"
-		end
-		kit.el(tmain, "dot", "span", { class = pcls, title = st_lbl })
+	if tab.status == "waiting" then
+		local w_tag, w_tip = tab_waiting_info(tab)
+		local st_pill = kit.el(tmain, "st", "span", {
+			class = "sb-tab-st st-waiting",
+			title = w_tip,
+		})
+		kit.el(st_pill, "d", "span", { class = "sb-dot st-waiting pulse" })
+		kit.el(st_pill, "l", "span", { class = "sb-tab-st-l", text = w_tag })
+	elseif tab.status == "working" then
+		kit.el(tmain, "dot", "span", { class = "sb-dot st-working pulse", title = "Agent đang chạy" })
+	elseif tab.status == "unread" then
+		kit.el(tmain, "dot", "span", { class = "sb-dot st-unread", title = "Làm xong · chưa xem" })
 	end
 
 	local xbtn = kit.el(trow, "x", "button", {
@@ -205,11 +224,15 @@ end
 
 local function render_session_card(kit: any, scope: any, list_node: any, sess: any, show_cmd: boolean)
 	local skey = sess.skey
+	local has_tabs = #(sess.tabs or {}) > 0
 	local card = kit.place(scope, "sess:" .. skey, list_node, "div", {
 		class = "sb-card"
 			.. (if sess.current then " cur" else "")
 			.. (if sess.dormant then " dormant" else "")
 			.. (if sess.is_bot then " bot" else "")
+			.. (if not has_tabs then " empty" else "")
+			.. (if sess.folded then " folded" else "")
+			.. (if has_tabs and not sess.folded then " has-tabs" else "")
 			.. " "
 			.. shared.status_class(sess.status),
 		drag = { payload = "sess:" .. skey, axis = "both", threshold = 5 },
@@ -226,6 +249,7 @@ local function render_session_card(kit: any, scope: any, list_node: any, sess: a
 					{ id = "focus", label = if sess.dormant then "Mở lại session" else "Chuyển tới session" },
 					{ id = "new_tab", label = "Tab terminal mới" },
 					{ id = "new_omp", label = "Tab OMP agent mới" },
+					{ id = "new_agy", label = "Tab Agy agent mới" },
 					"-",
 				}
 				for _, m in ipairs(shared.move_menu_items(sess.stage)) do
@@ -252,6 +276,8 @@ local function render_session_card(kit: any, scope: any, list_node: any, sess: a
 					shared.send(u, "new_tab", { host_id = sess.host_id, session_id = sess.id, host_name = sess.host_name, session_name = sess.name, cwd = sess.last_cwd, omp = false })
 				elseif id == "new_omp" then
 					shared.send(u, "new_tab", { host_id = sess.host_id, session_id = sess.id, host_name = sess.host_name, session_name = sess.name, cwd = sess.last_cwd, omp = true })
+				elseif id == "new_agy" then
+					shared.send(u, "new_tab", { host_id = sess.host_id, session_id = sess.id, host_name = sess.host_name, session_name = sess.name, cwd = sess.last_cwd, agy = true })
 				elseif string.sub(id, 1, 5) == "move:" then
 					shared.send(u, "move_session", { skey = skey, stage = string.sub(id, 6) })
 				elseif id == "rename" then
@@ -281,7 +307,6 @@ local function render_session_card(kit: any, scope: any, list_node: any, sess: a
 		},
 	})
 
-	local has_tabs = #(sess.tabs or {}) > 0
 	if has_tabs then
 		local cv = kit.el(head, "cv", "button", {
 			class = "sb-chev",
@@ -336,9 +361,11 @@ local function render_session_card(kit: any, scope: any, list_node: any, sess: a
 	-- Right summary & hover quick-actions
 	local meta = kit.el(cmain, "meta", "div", { class = "sb-card-meta" })
 	if (sess.waiting_count or 0) > 0 then
-		kit.el(meta, "w", "span", { class = "sb-dot st-waiting pulse" })
+		kit.el(meta, "w", "span", { class = "sb-dot st-waiting pulse", title = "Có agent đang chờ" })
 	elseif (sess.working_count or 0) > 0 then
-		kit.el(meta, "r", "span", { class = "sb-dot st-working pulse" })
+		kit.el(meta, "r", "span", { class = "sb-dot st-working pulse", title = "Có agent đang chạy" })
+	elseif sess.status == "unread" then
+		kit.el(meta, "u", "span", { class = "sb-dot st-unread", title = "Có kết quả chưa xem" })
 	end
 	if (sess.agent_count or 0) > 0 then
 		kit.el(meta, "ac", "span", { class = "sb-card-cnt", text = tostring(sess.agent_count) })
@@ -379,7 +406,25 @@ local function render_session_card(kit: any, scope: any, list_node: any, sess: a
 			end,
 		},
 	})
-	kit.el(btn_o, "i", "span", { class = "sb-ico-sm", icon = "sparkle" })
+	kit.el(btn_o, "i", "span", { class = "sb-ico-sm", icon = shared.safe_icon(shared.agent_icon("omp"), "app-omp") })
+
+	local btn_a = kit.el(acts, "a", "button", {
+		class = "sb-mini-btn",
+		title = "Tab Agy agent mới",
+		on = {
+			click = function(u)
+				shared.send(u, "new_tab", {
+					host_id = sess.host_id,
+					session_id = sess.id,
+					host_name = sess.host_name,
+					session_name = sess.name,
+					cwd = sess.last_cwd,
+					agy = true,
+				})
+			end,
+		},
+	})
+	kit.el(btn_a, "i", "span", { class = "sb-ico-sm", icon = shared.safe_icon(shared.agent_icon("agy"), "sparkle") })
 
 	-- Tab tree inside expanded session
 	if has_tabs and not sess.folded then

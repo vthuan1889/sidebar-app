@@ -6,6 +6,7 @@ pub mod items;
 pub mod mail;
 pub mod migrations;
 pub mod orch;
+pub mod settings;
 
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};

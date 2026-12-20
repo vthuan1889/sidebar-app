@@ -15,7 +15,8 @@ use tern_bot::engine::LocalEngine;
 use tern_bot::hub::Hub;
 use tern_bot::paths::{Paths, atomic_write_text};
 use tern_bot::remote_install::{
-    InstallChannel, clean_powershell_stderr, find_workspace_root, pack_minimal_source_tarball,
+    InstallChannel, PLUGIN_SYNC_FILE, clean_powershell_stderr, compute_plugin_stamp,
+    find_plugin_dir, find_workspace_root, pack_minimal_source_tarball, pack_plugin_tarball,
     parse_probe_output,
 };
 use tern_bot::transport::ssh::parse_ssh_config_aliases;
@@ -326,5 +327,79 @@ fn host_disabled_by_default_and_mail_local_alias() {
     assert_eq!(msgs[0]["to_addr"].as_str(), Some("bot:TT-PC-2/orch"));
 
     drop(hub);
+    let _ = std::fs::remove_dir_all(&paths.root);
+}
+
+#[test]
+fn plugin_stamp_deterministic_and_tarball_valid() {
+    let plugin_dir = find_plugin_dir().expect("plugin dir");
+    let stamp1 = compute_plugin_stamp(&plugin_dir).unwrap();
+    let stamp2 = compute_plugin_stamp(&plugin_dir).unwrap();
+    assert_eq!(stamp1, stamp2);
+    let (ver, hex) = stamp1.split_once('+').unwrap();
+    assert_eq!(ver, "0.2.0");
+    assert_eq!(hex.len(), 12);
+    assert!(hex.bytes().all(|b| b.is_ascii_hexdigit()));
+
+    let gz = pack_plugin_tarball(&plugin_dir, &stamp1).unwrap();
+    assert!(gz.len() > 5_000 && gz.len() < 2_000_000);
+    let dec = GzDecoder::new(&gz[..]);
+    let mut ar = Archive::new(dec);
+    let mut names = Vec::new();
+    let mut sync_json = String::new();
+    for entry in ar.entries().unwrap() {
+        let mut e = entry.unwrap();
+        let p = e.path().unwrap().to_string_lossy().replace('\\', "/");
+        if p == PLUGIN_SYNC_FILE {
+            e.read_to_string(&mut sync_json).unwrap();
+        }
+        names.push(p);
+    }
+    assert!(names.iter().any(|p| p == "plugin.toml"));
+    assert!(names.iter().any(|p| p == "host.luau"));
+    assert!(names.iter().any(|p| p == "ui/sidebar.luau"));
+    assert!(names.iter().any(|p| p == PLUGIN_SYNC_FILE));
+    assert!(!names.iter().any(|p| p.starts_with("tests/")));
+    assert!(!names.iter().any(|p| p == "tern.d.luau"));
+    let parsed: serde_json::Value = serde_json::from_str(&sync_json).unwrap();
+    assert_eq!(parsed["stamp"].as_str(), Some(stamp1.as_str()));
+    assert_eq!(parsed["version"].as_str(), Some("0.2.0"));
+}
+
+#[test]
+fn probe_output_parsing_extended_plugin_fields() {
+    let ext = "__TB_PROBE__|Linux|x86_64|/home/dev|0|0.1.0+abcdef123456|/home/dev/.tern-bots/bin/tern-bot|1|/home/dev/.local/bin/tern|0.2.0+112233445566|0\n";
+    let p = parse_probe_output(ext, InstallChannel::Ssh).unwrap();
+    assert_eq!(p.tern_bin.as_deref(), Some("/home/dev/.local/bin/tern"));
+    assert_eq!(p.installed_plugin_version.as_deref(), Some("0.2.0+112233445566"));
+    assert!(!p.plugin_linked);
+
+    let linked = "__TB_PROBE__|Windows|AMD64|C:\\Users\\thuan|0|||0|C:\\Tern\\tern.exe||1\n";
+    let lp = parse_probe_output(linked, InstallChannel::Ssh).unwrap();
+    assert_eq!(lp.tern_bin.as_deref(), Some("C:\\Tern\\tern.exe"));
+    assert_eq!(lp.installed_plugin_version, None);
+    assert!(lp.plugin_linked);
+
+    let legacy = "__TB_PROBE__|Linux|x86_64|/home/dev|1|0.1.0+a1b2c3d4e5f6|/home/dev/.tern-bots/bin/tern-bot\n";
+    let lg = parse_probe_output(legacy, InstallChannel::Ssh).unwrap();
+    assert_eq!(lg.tern_bin, None);
+    assert_eq!(lg.installed_plugin_version, None);
+    assert!(!lg.plugin_linked);
+}
+
+#[test]
+fn migration_v5_adds_plugin_columns_safely() {
+    let paths = temp_paths("mig_v5");
+    let db_path = paths.db_path();
+    let db = Db::open(&db_path).unwrap();
+    db.set_remote_host_enabled("node-a", true).unwrap();
+    db.update_remote_host_plugin("node-a", Some(Some("0.2.0+aabbccddeeff")), Some(true), Some(false))
+        .unwrap();
+    let rec = db.get_remote_host("node-a").unwrap().unwrap();
+    assert_eq!(rec.installed_plugin_version.as_deref(), Some("0.2.0+aabbccddeeff"));
+    assert_eq!(rec.has_tern, Some(true));
+    assert!(!rec.plugin_linked);
+
+    drop(db);
     let _ = std::fs::remove_dir_all(&paths.root);
 }

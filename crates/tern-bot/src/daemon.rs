@@ -70,6 +70,7 @@ pub fn run_daemon(paths: Paths, listen: Option<&str>) -> Result<(), String> {
         })
         .ok();
 
+    hub.refresh_catalog_async();
     crate::scheduler::spawn_scheduler_thread(Arc::clone(&hub), Arc::clone(&hub.scheduler_state));
     crate::connectors::spawn_connector_manager_thread(Arc::clone(&hub), Arc::clone(&hub.connector_mgr));
 

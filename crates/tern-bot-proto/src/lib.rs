@@ -57,4 +57,177 @@ mod tests {
         let back: HubToBridge = serde_json::from_str(&raw).unwrap();
         assert_eq!(msg, back);
     }
+
+    #[test]
+    fn resolve_exec_config_cascade_and_cross_agent_safety() {
+        let global = AutomationExecConfig {
+            coordinator: AgentModelProfile {
+                agent: Some("omp".into()),
+                model: Some("anthropic/claude-opus-4-6".into()),
+                effort: Some("high".into()),
+            },
+            worker: AgentModelProfile {
+                agent: Some("omp".into()),
+                model: Some("deepseek-v4.1-flash".into()),
+                effort: Some("medium".into()),
+            },
+            swarm_enabled: Some(true),
+        };
+        let bot_base = AgentModelProfile {
+            agent: Some("omp".into()),
+            model: Some("base-model".into()),
+            effort: Some("low".into()),
+        };
+
+        // 1. Inherit all from global when overrides are empty.
+        let r1 = resolve_automation_exec_config(
+            &global,
+            &bot_base,
+            &AutomationExecConfig::default(),
+            &AutomationExecConfig::default(),
+        );
+        assert_eq!(r1.coordinator.agent, "omp");
+        assert_eq!(r1.coordinator.model.as_deref(), Some("anthropic/claude-opus-4-6"));
+        assert_eq!(r1.coordinator.effort.as_deref(), Some("high"));
+        assert_eq!(r1.coordinator.source, "default");
+        assert_eq!(r1.worker.agent, "omp");
+        assert_eq!(r1.worker.model.as_deref(), Some("deepseek-v4.1-flash"));
+        assert_eq!(r1.worker.effort.as_deref(), Some("medium"));
+        assert!(r1.swarm_enabled);
+
+        // 2. Per-bot switches Coordinator to agy WITHOUT specifying model -> must NOT leak omp model!
+        let bot_override = AutomationExecConfig {
+            coordinator: AgentModelProfile {
+                agent: Some("agy".into()),
+                model: None,
+                effort: Some("xhigh".into()),
+            },
+            worker: AgentModelProfile {
+                agent: None,
+                model: Some("zai/glm-5".into()),
+                effort: None,
+            },
+            swarm_enabled: None,
+        };
+        let r2 = resolve_automation_exec_config(
+            &global,
+            &bot_base,
+            &bot_override,
+            &AutomationExecConfig::default(),
+        );
+        assert_eq!(r2.coordinator.agent, "agy");
+        assert_eq!(r2.coordinator.model, None);
+        assert_eq!(r2.coordinator.effort.as_deref(), Some("xhigh"));
+        assert_eq!(r2.coordinator.source, "bot");
+        // Worker keeps global agent "omp" and inherits global effort "medium" with bot model "zai/glm-5".
+        assert_eq!(r2.worker.agent, "omp");
+        assert_eq!(r2.worker.model.as_deref(), Some("zai/glm-5"));
+        assert_eq!(r2.worker.effort.as_deref(), Some("medium"));
+        assert_eq!(r2.worker.source, "bot");
+
+        // 3. Per-automation overrides worker to agy with specific model and disables swarm.
+        let auto_override = AutomationExecConfig {
+            coordinator: AgentModelProfile {
+                agent: None,
+                model: Some("gemini-4-neon-xhigh".into()),
+                effort: None,
+            },
+            worker: AgentModelProfile {
+                agent: Some("agy".into()),
+                model: Some("gemini-4-hydrogen-medium".into()),
+                effort: Some("medium".into()),
+            },
+            swarm_enabled: Some(false),
+        };
+        let r3 = resolve_automation_exec_config(&global, &bot_base, &bot_override, &auto_override);
+        assert_eq!(r3.coordinator.agent, "agy");
+        assert_eq!(r3.coordinator.model.as_deref(), Some("gemini-4-neon-xhigh"));
+        assert_eq!(r3.coordinator.effort.as_deref(), Some("xhigh"));
+        assert_eq!(r3.coordinator.source, "automation");
+        assert_eq!(r3.worker.agent, "agy");
+        assert_eq!(r3.worker.model.as_deref(), Some("gemini-4-hydrogen-medium"));
+        assert_eq!(r3.worker.effort.as_deref(), Some("medium"));
+        assert_eq!(r3.worker.source, "automation");
+        assert!(!r3.swarm_enabled);
+    }
+
+    #[test]
+    fn roundtrip_new_bridge_messages() {
+        let msg = BridgeToHub::BotAutoDefaultsUpdate {
+            config: AutomationExecConfig {
+                coordinator: AgentModelProfile {
+                    agent: Some("agy".into()),
+                    model: Some("gemini-4-neon-xhigh".into()),
+                    effort: Some("xhigh".into()),
+                },
+                worker: AgentModelProfile {
+                    agent: Some("omp".into()),
+                    model: Some("anthropic/claude-sonnet-5-5".into()),
+                    effort: Some("medium".into()),
+                },
+                swarm_enabled: Some(true),
+            },
+        };
+        let raw = serde_json::to_string(&msg).unwrap();
+        let back: BridgeToHub = serde_json::from_str(&raw).unwrap();
+        assert_eq!(msg, back);
+
+        let reply = BridgeToHub::BotReplyPane {
+            host: "local".into(),
+            pane_id: 99,
+            text: "Approve plan".into(),
+            use_agent_ask: true,
+        };
+        let raw_reply = serde_json::to_string(&reply).unwrap();
+        let back_reply: BridgeToHub = serde_json::from_str(&raw_reply).unwrap();
+        assert_eq!(reply, back_reply);
+
+        let legacy_pane: FleetPane = serde_json::from_str(r#"{"id":7,"title":"omp"}"#).unwrap();
+        assert!(!legacy_pane.plan_pending);
+        assert_eq!(legacy_pane.status, None);
+        assert_eq!(legacy_pane.waiting_kind, None);
+        assert_eq!(legacy_pane.waiting_prompt, None);
+        assert!(legacy_pane.waiting_options.is_empty());
+
+        let rich_pane = FleetPane {
+            id: 8,
+            title: "agy".into(),
+            is_agent: true,
+            agent_kind: Some("agy".into()),
+            agent_state: Some("waiting_input".into()),
+            plan_pending: false,
+            status: Some("waiting".into()),
+            waiting_kind: Some("question".into()),
+            waiting_prompt: Some("Pick a strategy?".into()),
+            waiting_options: vec!["Option A".into(), "Option B".into()],
+            ..Default::default()
+        };
+        let raw_pane = serde_json::to_string(&rich_pane).unwrap();
+        let back_pane: FleetPane = serde_json::from_str(&raw_pane).unwrap();
+        assert_eq!(rich_pane, back_pane);
+
+        let live_ny = LiveHarnessNeedsYou {
+            id: "pane:8".into(),
+            host_name: "local".into(),
+            bot_ref: "local/orch".into(),
+            bot_name: "Orch".into(),
+            source_kind: "chat".into(),
+            title: "Home Chat".into(),
+            source_id: "chat_1".into(),
+            session_name: Some("bot:orch".into()),
+            pane_id: 8,
+            agent: "agy".into(),
+            waiting_kind: "question".into(),
+            prompt: Some("Pick a strategy?".into()),
+            options: vec!["Option A".into(), "Option B".into()],
+        };
+        let snap = BotsSnapshot {
+            live_needs_you: vec![live_ny],
+            needs_you_total: 1,
+            ..Default::default()
+        };
+        let raw_snap = serde_json::to_string(&snap).unwrap();
+        let back_snap: BotsSnapshot = serde_json::from_str(&raw_snap).unwrap();
+        assert_eq!(snap, back_snap);
+    }
 }

@@ -399,7 +399,7 @@ pub fn handle_local_group_mention(hub: &Hub, params: &Value) -> Result<Value, St
         && let Ok(Some(chat)) = hub.engine.db.get_chat(cid)
         && let Some(pid) = chat.tern_pane_id
     {
-        hub.push_bot_turn(&rec.slug, cid, pid, &body, Duration::from_secs(5));
+        let _ = hub.push_bot_turn(&rec.slug, cid, pid, &body, true, Duration::from_secs(5));
     }
 
     Ok(json!({ "ok": true, "mail_id": mail.id }))

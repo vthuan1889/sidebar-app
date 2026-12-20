@@ -39,6 +39,16 @@ pub struct FleetPane {
     pub agent_kind: Option<String>,
     #[serde(default)]
     pub agent_state: Option<String>,
+    #[serde(default)]
+    pub plan_pending: bool,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub waiting_kind: Option<String>,
+    #[serde(default)]
+    pub waiting_prompt: Option<String>,
+    #[serde(default)]
+    pub waiting_options: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

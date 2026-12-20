@@ -3,7 +3,7 @@
 TTbot (`crates/tern-bot`, `crates/tern-bot-proto`) is a Rust port of the bot core of [Orca](https://github.com/stablyai/orca).
 This file pins the last upstream commit that was triaged and records what each sync ported or skipped.
 
-Synced upstream: `a793d4bd092`
+Synced upstream: `75f07f52e91`
 
 ## Checking for new upstream changes
 
@@ -31,6 +31,15 @@ Slack/Linear/Google/Composio/MCP tool relay, harness specifics (Antigravity, Cod
 native-chat journal, i18n, and TypeScript-only performance work.
 
 ## Log
+
+### 2026-12-19 — `a793d4bd092` → `75f07f52e91`
+
+25 upstream bot-core commits triaged across all areas (270 commits in range). Nothing ported: every commit was
+Orca Cloud/team-share owner scoping, native-chat/journal memory provenance, structured-agent-session staging and
+custody/cleanup, harness-specific (Codex/Claude/terminal-status), Look-around suggestion store or failed-run
+renderer Details, group thread/tab layout, sidebar/browser/worker-thread features, or TS build tooling — none of
+which TTbot has. `6f5b8a56a0b` (`bot set --agent` + catalog validation) overlaps TTbot's existing `bot set --agent`,
+but host catalog validation depends on Orca's launch/setup model and conflicts with TTbot's custom-agent support.
 
 ### 2026-12-18 — `e75c1e3dd47` → `a793d4bd092`
 

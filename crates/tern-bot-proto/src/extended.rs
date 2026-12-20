@@ -1,6 +1,228 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentModelProfile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+}
+
+fn clean_opt_str(v: Option<&str>) -> Option<String> {
+    let trimmed = v?.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("inherit")
+        || trimmed.eq_ignore_ascii_case("default")
+    {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+impl AgentModelProfile {
+    pub fn normalized(&self) -> Self {
+        let effort = clean_opt_str(self.effort.as_deref()).and_then(|e| {
+            if e.eq_ignore_ascii_case("auto") {
+                None
+            } else {
+                Some(e.to_ascii_lowercase())
+            }
+        });
+        Self {
+            agent: clean_opt_str(self.agent.as_deref()).map(|a| a.to_ascii_lowercase()),
+            model: clean_opt_str(self.model.as_deref()),
+            effort,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        let n = self.normalized();
+        n.agent.is_none() && n.model.is_none() && n.effort.is_none()
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutomationExecConfig {
+    #[serde(default)]
+    pub coordinator: AgentModelProfile,
+    #[serde(default)]
+    pub worker: AgentModelProfile,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swarm_enabled: Option<bool>,
+}
+
+impl AutomationExecConfig {
+    pub fn normalized(&self) -> Self {
+        Self {
+            coordinator: self.coordinator.normalized(),
+            worker: self.worker.normalized(),
+            swarm_enabled: self.swarm_enabled,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.coordinator.is_empty() && self.worker.is_empty() && self.swarm_enabled.is_none()
+    }
+
+    pub fn default_global() -> Self {
+        Self {
+            coordinator: AgentModelProfile {
+                agent: Some("omp".into()),
+                model: None,
+                effort: None,
+            },
+            worker: AgentModelProfile {
+                agent: Some("omp".into()),
+                model: None,
+                effort: None,
+            },
+            swarm_enabled: Some(true),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedAgentProfile {
+    pub agent: String,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub source: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedAutomationExecConfig {
+    pub coordinator: ResolvedAgentProfile,
+    pub worker: ResolvedAgentProfile,
+    pub swarm_enabled: bool,
+}
+
+fn resolve_profile_stack(
+    layers: &[(&str, AgentModelProfile)],
+    fallback_agent: &str,
+    fallback_source: &str,
+) -> ResolvedAgentProfile {
+    let mut winning_agent: Option<String> = None;
+    let mut winning_source: Option<&str> = None;
+
+    for (src, prof) in layers {
+        if let Some(ag) = &prof.agent {
+            winning_agent = Some(ag.clone());
+            winning_source = Some(*src);
+            break;
+        }
+    }
+
+    let agent = winning_agent.unwrap_or_else(|| fallback_agent.to_ascii_lowercase());
+    let mut model: Option<String> = None;
+    let mut effort: Option<String> = None;
+    let mut highest_src: Option<&str> = None;
+
+    for (src, prof) in layers {
+        if let Some(layer_agent) = &prof.agent
+            && !layer_agent.eq_ignore_ascii_case(&agent)
+        {
+            break;
+        }
+        let mut contributed = prof.agent.is_some();
+        if model.is_none()
+            && let Some(m) = &prof.model
+        {
+            model = Some(m.clone());
+            contributed = true;
+        }
+        if effort.is_none()
+            && let Some(e) = &prof.effort
+        {
+            effort = Some(e.clone());
+            contributed = true;
+        }
+        if contributed && highest_src.is_none() {
+            highest_src = Some(*src);
+        }
+    }
+
+    let source = highest_src
+        .or(winning_source)
+        .unwrap_or(fallback_source)
+        .to_string();
+
+    ResolvedAgentProfile {
+        agent,
+        model,
+        effort,
+        source,
+    }
+}
+
+pub fn resolve_automation_exec_config(
+    global: &AutomationExecConfig,
+    bot_base: &AgentModelProfile,
+    bot_override: &AutomationExecConfig,
+    auto_override: &AutomationExecConfig,
+) -> ResolvedAutomationExecConfig {
+    let g = global.normalized();
+    let base = bot_base.normalized();
+    let bo = bot_override.normalized();
+    let ao = auto_override.normalized();
+
+    let coord_layers = [
+        ("automation", ao.coordinator),
+        ("bot", bo.coordinator),
+        ("default", g.coordinator),
+        ("bot_base", base),
+    ];
+    let coordinator = resolve_profile_stack(&coord_layers, "omp", "default");
+
+    let worker_layers = [
+        ("automation", ao.worker),
+        ("bot", bo.worker),
+        ("default", g.worker),
+    ];
+    let worker = resolve_profile_stack(&worker_layers, &coordinator.agent, "default");
+
+    let swarm_enabled = ao
+        .swarm_enabled
+        .or(bo.swarm_enabled)
+        .or(g.swarm_enabled)
+        .unwrap_or(true);
+
+    ResolvedAutomationExecConfig {
+        coordinator,
+        worker,
+        swarm_enabled,
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentModelOption {
+    pub id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub efforts: Vec<String>,
+    #[serde(default)]
+    pub recommended: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentCatalogEntry {
+    pub agent: String,
+    #[serde(default)]
+    pub available: bool,
+    #[serde(default)]
+    pub models: Vec<AgentModelOption>,
+    #[serde(default)]
+    pub default_efforts: Vec<String>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct TaskSummary {
     pub id: String,
@@ -44,6 +266,10 @@ pub struct DispatchSummary {
     pub remote_dispatch_id: Option<String>,
     pub agent: String,
     #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(default)]
     pub execution_mode: String,
     #[serde(default)]
     pub tern_session_name: Option<String>,
@@ -73,6 +299,12 @@ pub struct RunSummary {
     pub cwd: String,
     #[serde(default)]
     pub status: String,
+    #[serde(default)]
+    pub worker_agent: Option<String>,
+    #[serde(default)]
+    pub worker_model: Option<String>,
+    #[serde(default)]
+    pub worker_effort: Option<String>,
     #[serde(default)]
     pub created_at: i64,
     #[serde(default)]
@@ -126,6 +358,8 @@ pub struct AutomationSummary {
     pub target_chat_mode: String,
     pub prompt: String,
     #[serde(default)]
+    pub exec_config: AutomationExecConfig,
+    #[serde(default)]
     pub linked_item_id: Option<i64>,
     #[serde(default)]
     pub next_run_at: Option<i64>,
@@ -137,6 +371,10 @@ pub struct AutomationSummary {
     pub last_status: Option<String>,
     #[serde(default)]
     pub last_summary: Option<String>,
+    #[serde(default)]
+    pub last_chat_id: Option<String>,
+    #[serde(default)]
+    pub last_orch_run_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -146,6 +384,8 @@ pub struct AutomationRunSummary {
     pub status: String,
     #[serde(default)]
     pub chat_id: Option<String>,
+    #[serde(default)]
+    pub orch_run_id: Option<String>,
     #[serde(default)]
     pub summary: Option<String>,
     #[serde(default)]

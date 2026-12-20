@@ -3,9 +3,17 @@ name = "tern-agy-hook"
 version = "0.1.0"
 edition = "2024"
 
+[lib]
+name = "tern_agy_hook"
+path = "src/lib.rs"
+
 [[bin]]
 name = "tern-agy-hook"
 path = "src/main.rs"
+
+[[bin]]
+name = "tern-agy-shim"
+path = "src/shim.rs"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }

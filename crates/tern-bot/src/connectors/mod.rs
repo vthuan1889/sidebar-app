@@ -88,6 +88,7 @@ pub fn handle_incoming_external_message(
         let _ = hub.engine.db.update_item(UpdateItemInput {
             item_id: created.id,
             expected_version: Some(created.version),
+            origin_chat_id: None,
             title: None,
             description: None,
             done_means: None,
@@ -165,7 +166,7 @@ pub fn handle_incoming_external_message(
         && let Ok(Some(chat)) = hub.engine.db.get_chat(&cid)
         && let Some(pid) = chat.tern_pane_id
     {
-        hub.push_bot_turn(&rec.slug, &cid, pid, &safe_body, Duration::from_secs(5));
+        let _ = hub.push_bot_turn(&rec.slug, &cid, pid, &safe_body, true, Duration::from_secs(5));
     }
 
     hub.broadcast_snapshot();

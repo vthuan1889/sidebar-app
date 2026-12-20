@@ -1,9 +1,9 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use flate2::Compression;
@@ -12,15 +12,19 @@ use sha2::{Digest, Sha256};
 use tern_bot_proto::{HostTransportKind, HubToBridge, RemoteInstallState, UiCommandOp};
 
 use crate::hub::Hub;
-use crate::paths::base64_encode;
+use crate::paths::{base64_encode, now_unix_ms};
 use crate::transport::detect::classify_host_transport;
 use crate::transport::ssh::resolve_ssh_target;
 use crate::version;
 
 pub const INSTALL_OK_MARKER: &str = "__TERN_BOT_INSTALL_OK__";
 pub const PROBE_MARKER: &str = "__TB_PROBE__";
+pub const PLUGIN_ID: &str = "sidebar-app";
+pub const PLUGIN_SYNC_FILE: &str = ".sidebar-app-sync.json";
+pub const PLUGIN_ARCHIVE_NAME: &str = "sidebar-app-plugin.tar.gz";
 const MAX_CONCURRENT_INSTALLS: usize = 2;
 const DEFAULT_RELEASE_REPO: &str = "vthuan1889/sidebar-app";
+const PLUGIN_STAMP_TTL: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InstallChannel {
@@ -38,6 +42,16 @@ pub struct RemoteProbeInfo {
     pub installed_build_id: Option<String>,
     pub remote_bin_path: String,
     pub channel: InstallChannel,
+    pub tern_bin: Option<String>,
+    pub installed_plugin_version: Option<String>,
+    pub plugin_linked: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LocalPluginStatus {
+    pub has_tern: bool,
+    pub plugin_linked: bool,
+    pub installed_stamp: Option<String>,
 }
 
 #[derive(Default)]
@@ -45,6 +59,7 @@ pub struct RemoteInstallCoordinator {
     in_flight: Mutex<HashSet<String>>,
     conc_lock: Mutex<usize>,
     conc_cv: Condvar,
+    build_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 
 struct HostFlightGuard {
@@ -99,6 +114,11 @@ impl RemoteInstallCoordinator {
             .lock()
             .unwrap()
             .contains(&host_name.to_ascii_lowercase())
+    }
+
+    pub fn acquire_build_lock(&self, key: &str) -> Arc<Mutex<()>> {
+        let mut locks = self.build_locks.lock().unwrap();
+        Arc::clone(locks.entry(key.to_string()).or_insert_with(|| Arc::new(Mutex::new(()))))
     }
 }
 
@@ -172,6 +192,17 @@ pub fn parse_probe_output(raw: &str, channel: InstallChannel) -> Option<RemotePr
         let installed_build_id = version::parse_build_id(parts[5]);
         let raw_bin = parts[6].trim();
         let has_docker = parts.get(7).map(|s| s.trim() == "1").unwrap_or(false);
+        let tern_bin = parts
+            .get(8)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let installed_plugin_version = parts
+            .get(9)
+            .map(|s| s.trim())
+            .filter(|s| is_valid_plugin_stamp(s))
+            .map(ToString::to_string);
+        let plugin_linked = parts.get(10).map(|s| s.trim() == "1").unwrap_or(false);
         let remote_bin_path = if raw_bin.is_empty() {
             default_remote_bin_path(&os, &home_dir)
         } else {
@@ -186,6 +217,9 @@ pub fn parse_probe_output(raw: &str, channel: InstallChannel) -> Option<RemotePr
             installed_build_id,
             remote_bin_path,
             channel,
+            tern_bin,
+            installed_plugin_version,
+            plugin_linked,
         });
     }
     None
@@ -220,6 +254,425 @@ pub fn find_workspace_root() -> Option<PathBuf> {
 fn is_valid_workspace_root(dir: &Path) -> bool {
     dir.join("crates/tern-bot/Cargo.toml").is_file()
         && dir.join("crates/tern-bot-proto/Cargo.toml").is_file()
+}
+
+fn is_valid_plugin_dir(dir: &Path) -> bool {
+    let manifest = dir.join("plugin.toml");
+    if !manifest.is_file() {
+        return false;
+    }
+    fs::read_to_string(&manifest)
+        .map(|s| s.lines().any(|l| {
+            let t = l.trim();
+            t == "id = \"sidebar-app\"" || t == "id=\"sidebar-app\""
+        }))
+        .unwrap_or(false)
+}
+
+pub fn is_valid_plugin_stamp(raw: &str) -> bool {
+    let s = raw.trim();
+    if s.is_empty() || s.len() > 64 {
+        return false;
+    }
+    if let Some((ver, hex)) = s.split_once('+') {
+        return !ver.is_empty()
+            && ver.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+            && hex.len() == 12
+            && hex.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    let mut parts = s.split('.');
+    let Some(a) = parts.next() else { return false };
+    let Some(b) = parts.next() else { return false };
+    let Some(c) = parts.next() else { return false };
+    !a.is_empty()
+        && !b.is_empty()
+        && !c.is_empty()
+        && a.bytes().all(|ch| ch.is_ascii_digit())
+        && b.bytes().all(|ch| ch.is_ascii_digit())
+        && c.bytes().all(|ch| ch.is_ascii_digit() || ch == b'-' || ch.is_ascii_alphabetic())
+}
+
+pub fn parse_plugin_version(plugin_dir: &Path) -> String {
+    let manifest = plugin_dir.join("plugin.toml");
+    let Ok(text) = fs::read_to_string(&manifest) else {
+        return "0.0.0".into();
+    };
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("version") {
+            let rest = rest.trim_start();
+            if let Some(val) = rest.strip_prefix('=') {
+                let cleaned = val.trim().trim_matches('"').trim_matches('\'').trim();
+                if !cleaned.is_empty() {
+                    return cleaned.to_string();
+                }
+            }
+        }
+    }
+    "0.0.0".into()
+}
+
+pub fn plugin_semver(stamp_or_ver: &str) -> &str {
+    stamp_or_ver.split_once('+').map(|(v, _)| v).unwrap_or(stamp_or_ver)
+}
+
+fn local_tern_plugins_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        std::env::var_os("APPDATA").map(|v| PathBuf::from(v).join("Tern").join("plugins"))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var_os("HOME").map(|v| {
+            PathBuf::from(v)
+                .join("Library")
+                .join("Application Support")
+                .join("Tern")
+                .join("plugins")
+        })
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|s| !s.is_empty()) {
+            Some(PathBuf::from(xdg).join("tern").join("plugins"))
+        } else {
+            std::env::var_os("HOME").map(|v| PathBuf::from(v).join(".config").join("tern").join("plugins"))
+        }
+    }
+}
+
+fn resolve_linked_or_installed_plugin_dir(plugins_dir: &Path) -> Option<(PathBuf, bool)> {
+    let link_file = plugins_dir.join(format!("{PLUGIN_ID}.path"));
+    if link_file.is_file() {
+        if let Ok(raw) = fs::read_to_string(&link_file) {
+            let target = PathBuf::from(raw.trim());
+            if is_valid_plugin_dir(&target) {
+                return Some((target, true));
+            }
+        }
+        return None;
+    }
+    let inst_dir = plugins_dir.join(PLUGIN_ID);
+    if is_valid_plugin_dir(&inst_dir) {
+        return Some((inst_dir, false));
+    }
+    None
+}
+
+pub fn find_plugin_dir() -> Option<PathBuf> {
+    if let Ok(env_dir) = std::env::var("TERN_SIDEBAR_PLUGIN_DIR")
+        && !env_dir.trim().is_empty()
+    {
+        let p = PathBuf::from(env_dir.trim());
+        if is_valid_plugin_dir(&p) {
+            return Some(p);
+        }
+    }
+    if let Some(ws) = find_workspace_root() {
+        let p = ws.join("plugin");
+        if is_valid_plugin_dir(&p) {
+            return Some(p);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let p = dir.join("../../plugin");
+        if is_valid_plugin_dir(&p) {
+            return Some(p);
+        }
+    }
+    if let Some(plugins_dir) = local_tern_plugins_dir()
+        && let Some((p, _linked)) = resolve_linked_or_installed_plugin_dir(&plugins_dir)
+    {
+        return Some(p);
+    }
+    None
+}
+
+fn normalize_lf(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' && i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+            out.push(b'\n');
+            i += 2;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn is_skipped_plugin_dir(name: &str) -> bool {
+    matches!(name, ".git" | "tests" | "target" | "__pycache__")
+}
+
+fn is_skipped_plugin_file(name: &str) -> bool {
+    matches!(name, "tern.d.luau" | ".tern-origin.json" | PLUGIN_SYNC_FILE)
+}
+
+fn collect_plugin_stamp_files(
+    dir: &Path,
+    prefix: &str,
+    out: &mut Vec<(String, PathBuf)>,
+) -> Result<(), String> {
+    let mut entries: Vec<fs::DirEntry> = fs::read_dir(dir)
+        .map_err(|e| format!("read plugin dir '{}': {e}", dir.display()))?
+        .filter_map(Result::ok)
+        .collect();
+    entries.sort_by_key(|e| e.file_name());
+    for ent in entries {
+        let path = ent.path();
+        let name = ent.file_name().to_string_lossy().to_string();
+        let rel = if prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{prefix}/{name}")
+        };
+        if path.is_dir() {
+            if !is_skipped_plugin_dir(&name) {
+                collect_plugin_stamp_files(&path, &rel, out)?;
+            }
+        } else if path.is_file() && !is_skipped_plugin_file(&name) {
+            let ext = path
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_ascii_lowercase());
+            if matches!(ext.as_deref(), Some("toml" | "luau" | "css")) {
+                out.push((rel, path));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn compute_plugin_stamp(plugin_dir: &Path) -> Result<String, String> {
+    if !is_valid_plugin_dir(plugin_dir) {
+        return Err(format!(
+            "'{}' is not a valid sidebar-app plugin directory",
+            plugin_dir.display()
+        ));
+    }
+    let ver = parse_plugin_version(plugin_dir);
+    let mut files = Vec::new();
+    collect_plugin_stamp_files(plugin_dir, "", &mut files)?;
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut hasher = Sha256::new();
+    for (rel, abs) in &files {
+        let raw = fs::read(abs)
+            .map_err(|e| format!("read plugin file '{}': {e}", abs.display()))?;
+        let norm = normalize_lf(&raw);
+        hasher.update(rel.as_bytes());
+        hasher.update([0u8]);
+        hasher.update(&norm);
+        hasher.update([0u8]);
+    }
+    let digest = hasher.finalize();
+    let short_hex: String = digest.iter().take(6).map(|b| format!("{b:02x}")).collect();
+    Ok(format!("{ver}+{short_hex}"))
+}
+
+fn plugin_stamp_cache() -> &'static Mutex<Option<(Instant, Option<String>)>> {
+    static CACHE: OnceLock<Mutex<Option<(Instant, Option<String>)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+pub fn invalidate_plugin_stamp_cache() {
+    if let Ok(mut g) = plugin_stamp_cache().lock() {
+        *g = None;
+    }
+}
+
+pub fn local_plugin_stamp_cached() -> Option<String> {
+    if let Ok(g) = plugin_stamp_cache().lock()
+        && let Some((ts, ref val)) = *g
+        && ts.elapsed() < PLUGIN_STAMP_TTL
+    {
+        return val.clone();
+    }
+    let computed = find_plugin_dir().and_then(|d| compute_plugin_stamp(&d).ok());
+    if let Ok(mut g) = plugin_stamp_cache().lock() {
+        *g = Some((Instant::now(), computed.clone()));
+    }
+    computed
+}
+
+pub fn combined_target_key() -> String {
+    format!(
+        "{}|{}",
+        version::BUILD_ID,
+        local_plugin_stamp_cached().unwrap_or_default()
+    )
+}
+
+fn find_local_tern_bin() -> Option<PathBuf> {
+    if let Some(paths) = std::env::var_os("PATH") {
+        let bin_name = if cfg!(windows) { "tern.exe" } else { "tern" };
+        for dir in std::env::split_paths(&paths) {
+            let cand = dir.join(bin_name);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Some(la) = std::env::var_os("LOCALAPPDATA") {
+            let c = PathBuf::from(la).join("Programs").join("Tern").join("tern.exe");
+            if c.is_file() {
+                return Some(c);
+            }
+        }
+        if let Some(up) = std::env::var_os("USERPROFILE") {
+            let c = PathBuf::from(up).join(".local").join("bin").join("tern.exe");
+            if c.is_file() {
+                return Some(c);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(h) = std::env::var_os("HOME") {
+            let home = PathBuf::from(h);
+            for rel in [".local/bin/tern", ".tern/bin/tern"] {
+                let c = home.join(rel);
+                if c.is_file() {
+                    return Some(c);
+                }
+            }
+        }
+        for abs in ["/usr/local/bin/tern", "/opt/homebrew/bin/tern"] {
+            let c = PathBuf::from(abs);
+            if c.is_file() {
+                return Some(c);
+            }
+        }
+    }
+    None
+}
+
+pub fn read_plugin_sync_stamp(plugin_dir: &Path) -> Option<String> {
+    let sync_file = plugin_dir.join(PLUGIN_SYNC_FILE);
+    let raw = fs::read_to_string(&sync_file).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    val.get("stamp")
+        .and_then(|v| v.as_str())
+        .filter(|s| is_valid_plugin_stamp(s))
+        .map(ToString::to_string)
+}
+
+pub fn detect_local_installed_plugin_status() -> LocalPluginStatus {
+    let has_tern = find_local_tern_bin().is_some();
+    let Some(plugins_dir) = local_tern_plugins_dir() else {
+        return LocalPluginStatus {
+            has_tern,
+            ..Default::default()
+        };
+    };
+    let link_file = plugins_dir.join(format!("{PLUGIN_ID}.path"));
+    if link_file.is_file() {
+        let linked_stamp = fs::read_to_string(&link_file)
+            .ok()
+            .map(|s| PathBuf::from(s.trim()))
+            .filter(|p| is_valid_plugin_dir(p))
+            .and_then(|p| compute_plugin_stamp(&p).ok());
+        return LocalPluginStatus {
+            has_tern,
+            plugin_linked: true,
+            installed_stamp: linked_stamp,
+        };
+    }
+    let inst_dir = plugins_dir.join(PLUGIN_ID);
+    let installed_stamp = if is_valid_plugin_dir(&inst_dir) {
+        read_plugin_sync_stamp(&inst_dir).or_else(|| compute_plugin_stamp(&inst_dir).ok())
+    } else {
+        None
+    };
+    LocalPluginStatus {
+        has_tern,
+        plugin_linked: false,
+        installed_stamp,
+    }
+}
+
+pub fn pack_plugin_tarball(plugin_dir: &Path, stamp: &str) -> Result<Vec<u8>, String> {
+    if !is_valid_plugin_dir(plugin_dir) {
+        return Err(format!(
+            "'{}' is not a valid sidebar-app plugin directory",
+            plugin_dir.display()
+        ));
+    }
+    let encoder = GzEncoder::new(Vec::new(), Compression::default());
+    let mut tar = tar::Builder::new(encoder);
+
+    append_plugin_dir_filtered(&mut tar, plugin_dir, "")?;
+
+    let ver = plugin_semver(stamp);
+    let sync_json = serde_json::json!({
+        "stamp": stamp,
+        "version": ver,
+        "synced_at": now_unix_ms(),
+    })
+    .to_string();
+    let sync_bytes = sync_json.as_bytes();
+    let mut h = tar::Header::new_gnu();
+    h.set_size(sync_bytes.len() as u64);
+    h.set_mode(0o644);
+    h.set_mtime(0);
+    h.set_cksum();
+    tar.append_data(&mut h, PLUGIN_SYNC_FILE, sync_bytes)
+        .map_err(|e| format!("tar append {PLUGIN_SYNC_FILE}: {e}"))?;
+
+    let enc = tar
+        .into_inner()
+        .map_err(|e| format!("finalize plugin tar failed: {e}"))?;
+    enc.finish()
+        .map_err(|e| format!("finish plugin gzip failed: {e}"))
+}
+
+fn append_plugin_dir_filtered<W: Write>(
+    tar: &mut tar::Builder<W>,
+    abs_dir: &Path,
+    rel_prefix: &str,
+) -> Result<(), String> {
+    let mut entries: Vec<fs::DirEntry> = fs::read_dir(abs_dir)
+        .map_err(|e| format!("read plugin dir '{}': {e}", abs_dir.display()))?
+        .filter_map(Result::ok)
+        .collect();
+    entries.sort_by_key(|e| e.file_name());
+
+    for ent in entries {
+        let path = ent.path();
+        let name = ent.file_name().to_string_lossy().to_string();
+        let rel = if rel_prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{rel_prefix}/{name}")
+        };
+        if path.is_dir() {
+            if is_skipped_plugin_dir(&name) {
+                continue;
+            }
+            append_plugin_dir_filtered(tar, &path, &rel)?;
+        } else if path.is_file() {
+            if is_skipped_plugin_file(&name) || name.ends_with(".db") || name.ends_with(".png") {
+                continue;
+            }
+            let bytes = fs::read(&path)
+                .map_err(|e| format!("read plugin file '{}': {e}", path.display()))?;
+            let mut h = tar::Header::new_gnu();
+            h.set_size(bytes.len() as u64);
+            h.set_mode(0o644);
+            h.set_mtime(0);
+            h.set_cksum();
+            tar.append_data(&mut h, &rel, &bytes[..])
+                .map_err(|e| format!("tar append plugin '{rel}': {e}"))?;
+        }
+    }
+    Ok(())
 }
 
 pub fn pack_minimal_source_tarball(workspace_root: &Path) -> Result<Vec<u8>, String> {
@@ -318,9 +771,22 @@ bin=\"$HOME/.tern-bots/bin/tern-bot\"\n\
 if [ ! -x \"$bin\" ]; then bin=$(command -v tern-bot 2>/dev/null || true); fi\n\
 bid=\"\"\n\
 if [ -n \"$bin\" ]; then bid=$(\"$bin\" build-id 2>/dev/null || \"$bin\" --version 2>/dev/null || true); fi\n\
-printf \"__TB_PROBE__|%s|%s|%s|%s|%s|%s|%s\\n\" \"$u\" \"$m\" \"$HOME\" \"$hc\" \"$bid\" \"$bin\" \"$hd\"\n";
+tbin=$(command -v tern 2>/dev/null || true)\n\
+if [ -z \"$tbin\" ]; then\n\
+  for c in \"$HOME/.local/bin/tern\" \"$HOME/.tern/bin/tern\" /usr/local/bin/tern /opt/homebrew/bin/tern; do\n\
+    if [ -x \"$c\" ]; then tbin=\"$c\"; break; fi\n\
+  done\n\
+fi\n\
+if [ \"$u\" = \"Darwin\" ]; then pdir=\"$HOME/Library/Application Support/Tern/plugins\"; else pdir=\"${XDG_CONFIG_HOME:-$HOME/.config}/tern/plugins\"; fi\n\
+plink=0\n\
+if [ -f \"$pdir/sidebar-app.path\" ]; then plink=1; fi\n\
+pstamp=\"\"\n\
+if [ -f \"$pdir/sidebar-app/.sidebar-app-sync.json\" ]; then\n\
+  pstamp=$(sed -n 's/.*\"stamp\"[[:space:]]*:[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p' \"$pdir/sidebar-app/.sidebar-app-sync.json\" 2>/dev/null | head -n 1 || true)\n\
+fi\n\
+printf \"__TB_PROBE__|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\\n\" \"$u\" \"$m\" \"$HOME\" \"$hc\" \"$bid\" \"$bin\" \"$hd\" \"$tbin\" \"$pstamp\" \"$plink\"\n";
 
-const POSIX_PROBE_CMD: &str = "sh -c 'u=$(uname -s 2>/dev/null || echo unknown); m=$(uname -m 2>/dev/null || echo unknown); hc=0; (command -v cargo >/dev/null 2>&1 || [ -x \"$HOME/.cargo/bin/cargo\" ]) && hc=1; hd=0; (command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1) && hd=1; bin=\"$HOME/.tern-bots/bin/tern-bot\"; [ -x \"$bin\" ] || bin=$(command -v tern-bot 2>/dev/null || true); bid=\"\"; [ -n \"$bin\" ] && bid=$(\"$bin\" build-id 2>/dev/null || \"$bin\" --version 2>/dev/null || true); printf \"__TB_PROBE__|%s|%s|%s|%s|%s|%s|%s\\n\" \"$u\" \"$m\" \"$HOME\" \"$hc\" \"$bid\" \"$bin\" \"$hd\"'";
+const POSIX_PROBE_CMD: &str = "sh -c 'u=$(uname -s 2>/dev/null || echo unknown); m=$(uname -m 2>/dev/null || echo unknown); hc=0; (command -v cargo >/dev/null 2>&1 || [ -x \"$HOME/.cargo/bin/cargo\" ]) && hc=1; hd=0; (command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1) && hd=1; bin=\"$HOME/.tern-bots/bin/tern-bot\"; [ -x \"$bin\" ] || bin=$(command -v tern-bot 2>/dev/null || true); bid=\"\"; [ -n \"$bin\" ] && bid=$(\"$bin\" build-id 2>/dev/null || \"$bin\" --version 2>/dev/null || true); tbin=$(command -v tern 2>/dev/null || true); if [ -z \"$tbin\" ]; then for c in \"$HOME/.local/bin/tern\" \"$HOME/.tern/bin/tern\" /usr/local/bin/tern /opt/homebrew/bin/tern; do [ -x \"$c\" ] && tbin=\"$c\" && break; done; fi; if [ \"$u\" = \"Darwin\" ]; then pdir=\"$HOME/Library/Application Support/Tern/plugins\"; else pdir=\"${XDG_CONFIG_HOME:-$HOME/.config}/tern/plugins\"; fi; plink=0; [ -f \"$pdir/sidebar-app.path\" ] && plink=1; pstamp=\"\"; [ -f \"$pdir/sidebar-app/.sidebar-app-sync.json\" ] && pstamp=$(sed -n \"s/.*\\\"stamp\\\"[[:space:]]*:[[:space:]]*\\\"\\([^\\\"]*\\)\\\".*/\\1/p\" \"$pdir/sidebar-app/.sidebar-app-sync.json\" 2>/dev/null | head -n 1 || true); printf \"__TB_PROBE__|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\\n\" \"$u\" \"$m\" \"$HOME\" \"$hc\" \"$bid\" \"$bin\" \"$hd\" \"$tbin\" \"$pstamp\" \"$plink\"'";
 
 fn powershell_encoded_command(script: &str) -> String {
     let mut utf16 = Vec::with_capacity(script.len() * 2);
@@ -332,7 +798,7 @@ fn powershell_encoded_command(script: &str) -> String {
 
 fn win_probe_cmd() -> String {
     powershell_encoded_command(
-        "$u='Windows';$m=$env:PROCESSOR_ARCHITECTURE;$hc=if(Get-Command cargo -ErrorAction SilentlyContinue){1}else{0};$h=$env:USERPROFILE;$bin=Join-Path $h '.tern-bots\\bin\\tern-bot.exe';if(!(Test-Path $bin)){$c=Get-Command tern-bot -ErrorAction SilentlyContinue;if($c){$bin=$c.Source}else{$bin=''}};$bid='';if($bin){$bid=(& $bin build-id 2>$null);if(!$bid){$bid=(& $bin --version 2>$null) -join ' '}};Write-Output \"__TB_PROBE__|$u|$m|$h|$hc|$bid|$bin|0\"",
+        "$u='Windows';$m=$env:PROCESSOR_ARCHITECTURE;$hc=if(Get-Command cargo -ErrorAction SilentlyContinue){1}else{0};$h=$env:USERPROFILE;$bin=Join-Path $h '.tern-bots\\bin\\tern-bot.exe';if(!(Test-Path $bin)){$c=Get-Command tern-bot -ErrorAction SilentlyContinue;if($c){$bin=$c.Source}else{$bin=''}};$bid='';if($bin){$bid=(& $bin build-id 2>$null);if(!$bid){$bid=(& $bin --version 2>$null) -join ' '}};$tbin='';$tc=Get-Command tern -ErrorAction SilentlyContinue;if($tc){$tbin=$tc.Source}else{foreach($c in @((Join-Path $env:LOCALAPPDATA 'Programs\\Tern\\tern.exe'),(Join-Path $h '.local\\bin\\tern.exe'))){if(Test-Path $c){$tbin=$c;break}}};$pdir=Join-Path $env:APPDATA 'Tern\\plugins';$plink=if(Test-Path (Join-Path $pdir 'sidebar-app.path')){1}else{0};$pstamp='';$sf=Join-Path $pdir 'sidebar-app\\.sidebar-app-sync.json';if(Test-Path $sf){try{$pstamp=(Get-Content $sf -Raw | ConvertFrom-Json).stamp}catch{}};Write-Output \"__TB_PROBE__|$u|$m|$h|$hc|$bid|$bin|0|$tbin|$pstamp|$plink\"",
     )
 }
 
@@ -660,20 +1126,28 @@ struct ResolvedBinary {
     expected_sha256: Option<String>,
 }
 
-fn release_base_url() -> String {
+fn release_base_urls() -> Vec<String> {
     if let Ok(v) = std::env::var("TERN_BOT_ARTIFACT_BASE_URL")
         && !v.trim().is_empty()
     {
-        return v.trim().trim_end_matches('/').to_string();
+        return vec![v.trim().trim_end_matches('/').to_string()];
     }
     let repo = std::env::var("TERN_BOT_RELEASE_REPO")
         .ok()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| DEFAULT_RELEASE_REPO.to_string());
-    format!(
+    let mut urls = vec![format!("https://github.com/{repo}/releases/latest/download")];
+    if let Some(pstamp) = local_plugin_stamp_cached() {
+        let pver = plugin_semver(&pstamp);
+        if pver != version::PKG_VERSION && !pver.is_empty() {
+            urls.push(format!("https://github.com/{repo}/releases/download/v{pver}"));
+        }
+    }
+    urls.push(format!(
         "https://github.com/{repo}/releases/download/v{}",
         version::PKG_VERSION
-    )
+    ));
+    urls
 }
 
 fn parse_sha256sums(txt: &str, asset: &str) -> Option<String> {
@@ -698,22 +1172,35 @@ fn try_tier2_release(
     download_to_cache: bool,
 ) -> Option<(Option<PathBuf>, String, String)> {
     let asset = release_asset_name(&probe.os, &probe.arch)?;
-    let base = release_base_url();
-    let bid_resp = ureq::get(&format!("{base}/build_id.txt"))
-        .timeout(Duration::from_secs(6))
-        .call()
-        .ok()?;
-    let remote_bid = bid_resp.into_string().ok()?;
-    if remote_bid.trim() != version::BUILD_ID {
-        return None;
+    let mut matched_base: Option<(String, String)> = None;
+    for base in release_base_urls() {
+        let Ok(bid_resp) = ureq::get(&format!("{base}/build_id.txt"))
+            .timeout(Duration::from_secs(6))
+            .call()
+        else {
+            continue;
+        };
+        let Ok(remote_bid) = bid_resp.into_string() else {
+            continue;
+        };
+        if remote_bid.trim() != version::BUILD_ID {
+            continue;
+        }
+        let Ok(sums_resp) = ureq::get(&format!("{base}/SHA256SUMS.txt"))
+            .timeout(Duration::from_secs(6))
+            .call()
+        else {
+            continue;
+        };
+        let Ok(sums_txt) = sums_resp.into_string() else {
+            continue;
+        };
+        if let Some(sha) = parse_sha256sums(&sums_txt, &asset) {
+            matched_base = Some((base, sha));
+            break;
+        }
     }
-
-    let sums_resp = ureq::get(&format!("{base}/SHA256SUMS.txt"))
-        .timeout(Duration::from_secs(6))
-        .call()
-        .ok()?;
-    let sums_txt = sums_resp.into_string().ok()?;
-    let expected_sha = parse_sha256sums(&sums_txt, &asset)?;
+    let (base, expected_sha) = matched_base?;
     let asset_url = format!("{base}/{asset}");
 
     if !download_to_cache {
@@ -736,6 +1223,36 @@ fn try_tier2_release(
         .dist_bin_path(version::BUILD_ID, &probe.os, &probe.arch);
     atomic_write_bytes(&cache_path, &bytes).ok()?;
     Some((Some(cache_path), asset_url, expected_sha))
+}
+
+fn try_release_plugin_asset(expected_stamp: &str) -> Option<(String, String)> {
+    for base in release_base_urls() {
+        let Ok(st_resp) = ureq::get(&format!("{base}/plugin_stamp.txt"))
+            .timeout(Duration::from_secs(6))
+            .call()
+        else {
+            continue;
+        };
+        let Ok(remote_stamp) = st_resp.into_string() else {
+            continue;
+        };
+        if remote_stamp.trim() != expected_stamp {
+            continue;
+        }
+        let Ok(sums_resp) = ureq::get(&format!("{base}/SHA256SUMS.txt"))
+            .timeout(Duration::from_secs(6))
+            .call()
+        else {
+            continue;
+        };
+        let Ok(sums_txt) = sums_resp.into_string() else {
+            continue;
+        };
+        if let Some(sha) = parse_sha256sums(&sums_txt, PLUGIN_ARCHIVE_NAME) {
+            return Some((format!("{base}/{PLUGIN_ARCHIVE_NAME}"), sha));
+        }
+    }
+    None
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -773,7 +1290,7 @@ fn build_on_ssh_builder_and_cache(
             "set -e\n\
              rm -rf \"$HOME/.tern-bots/build/{bid}\"\n\
              mkdir -p \"$HOME/.tern-bots/build/{bid}\" \"$HOME/.tern-bots/build/cargo-home\" \"$HOME/.tern-bots/build/target\"\n\
-             tar -xzf \"$HOME/.tern-bots/build/src.tar.gz\" -C \"$HOME/.tern-bots/build/{bid}\"\n\
+             tar -m -xzf \"$HOME/.tern-bots/build/src.tar.gz\" -C \"$HOME/.tern-bots/build/{bid}\"\n\
              if ! docker image inspect tern-bot-builder:alpine >/dev/null 2>&1; then\n\
                printf \"FROM rust:1-alpine\\nRUN apk add --no-cache build-base\\n\" | docker build -t tern-bot-builder:alpine -\n\
              fi\n\
@@ -785,7 +1302,7 @@ fn build_on_ssh_builder_and_cache(
                -e CARGO_TARGET_DIR=/work/target \\\n\
                -e RUSTFLAGS=\"-C target-feature=+crt-static\" \\\n\
                tern-bot-builder:alpine \\\n\
-               cargo build --release --target {musl_target} -p tern-bot\n",
+               sh -c \"cargo clean --release --target {musl_target} -p tern-bot-proto -p tern-bot || true; cargo build --release --target {musl_target} -p tern-bot\"\n",
             bid = version::BUILD_ID
         )
     } else {
@@ -794,7 +1311,8 @@ fn build_on_ssh_builder_and_cache(
              export PATH=\"$HOME/.cargo/bin:$PATH\"\n\
              rm -rf \"$HOME/.tern-bots/build/{bid}\"\n\
              mkdir -p \"$HOME/.tern-bots/build/{bid}\"\n\
-             tar -xzf \"$HOME/.tern-bots/build/src.tar.gz\" -C \"$HOME/.tern-bots/build/{bid}\"\n\
+             tar -m -xzf \"$HOME/.tern-bots/build/src.tar.gz\" -C \"$HOME/.tern-bots/build/{bid}\"\n\
+             CARGO_TARGET_DIR=\"$HOME/.tern-bots/build/target\" cargo clean --release --manifest-path \"$HOME/.tern-bots/build/{bid}/Cargo.toml\" -p tern-bot-proto -p tern-bot || true\n\
              CARGO_TARGET_DIR=\"$HOME/.tern-bots/build/target\" cargo build --release --manifest-path \"$HOME/.tern-bots/build/{bid}/Cargo.toml\" -p tern-bot\n",
             bid = version::BUILD_ID
         )
@@ -908,11 +1426,25 @@ fn resolve_binary(
         });
     }
 
-    // Tier 3: Build once on an SSH host with cargo or docker and cache locally for fan-out.
+    // Tier 3: Singleflight build once per (BUILD_ID, os, arch) on an SSH host with cargo/docker.
     if probe.channel == InstallChannel::Ssh
         && probe.os != "windows"
         && let Some(ws_root) = find_workspace_root()
     {
+        let lock_key = format!("{}:{}:{}", version::BUILD_ID, probe.os, probe.arch);
+        let build_lock = hub.install_coord.acquire_build_lock(&lock_key);
+        let _build_guard = build_lock.lock().unwrap();
+        let recheck_cache = hub
+            .engine
+            .paths
+            .dist_bin_path(version::BUILD_ID, &probe.os, &probe.arch);
+        if recheck_cache.is_file() {
+            return Ok(ResolvedBinary {
+                local_path: Some(recheck_cache),
+                release_url: None,
+                expected_sha256: None,
+            });
+        }
         if (probe.has_cargo || (probe.os == "linux" && probe.has_docker))
             && let Some(ssh_t) = host_addr
         {
@@ -1101,6 +1633,149 @@ fn install_via_relay(
     Ok(())
 }
 
+fn install_plugin_ssh_posix(addr: &str, tern_bin: &str, tarball: &[u8]) -> Result<(), String> {
+    let upload_cmd = "mkdir -p $HOME/.tern-bots && cat > $HOME/.tern-bots/plugin-stage.tar.gz";
+    let (ucode, _out, uerr) =
+        run_ssh_pipe_stdin(addr, upload_cmd, tarball, Duration::from_secs(60))?;
+    if ucode != 0 {
+        return Err(format!("upload plugin tarball failed ({ucode}): {}", uerr.trim()));
+    }
+    let escaped_tern = tern_bin.replace('\'', "'\\''");
+    let script = format!(
+        "set -e\n\
+         if [ -z \"${{XDG_RUNTIME_DIR:-}}\" ] && [ -d \"/run/user/$(id -u)\" ]; then\n\
+           export XDG_RUNTIME_DIR=\"/run/user/$(id -u)\"\n\
+         fi\n\
+         ARCHIVE=\"$HOME/.tern-bots/plugin-stage.tar.gz\"\n\
+         STAGE=\"$HOME/.tern-bots/plugin-stage\"\n\
+         rm -rf \"$STAGE\"\n\
+         mkdir -p \"$STAGE\"\n\
+         tar -xzf \"$ARCHIVE\" -C \"$STAGE\"\n\
+         '{escaped_tern}' plugin install \"$STAGE\" --force\n\
+         rm -rf \"$STAGE\" \"$ARCHIVE\"\n"
+    );
+    let (icode, _iout, ierr) =
+        run_ssh_pipe_stdin(addr, "sh -s", script.as_bytes(), Duration::from_secs(45))?;
+    if icode != 0 {
+        return Err(format!("remote plugin install failed ({icode}): {}", ierr.trim()));
+    }
+    Ok(())
+}
+
+fn install_plugin_ssh_windows(addr: &str, tern_bin: &str, tarball: &[u8]) -> Result<(), String> {
+    let local_tmp = std::env::temp_dir().join(format!(
+        "tern_plugin_stage_{}_{}.tar.gz",
+        std::process::id(),
+        now_unix_ms()
+    ));
+    fs::write(&local_tmp, tarball).map_err(|e| format!("write temp plugin archive failed: {e}"))?;
+
+    let mkdir_cmd = powershell_encoded_command(
+        "New-Item -ItemType Directory -Force -Path (Join-Path $env:USERPROFILE '.tern-bots') | Out-Null",
+    );
+    let mkdir_res = run_ssh_capture(addr, &mkdir_cmd, Duration::from_secs(12));
+    if let Err(e) = mkdir_res {
+        let _ = fs::remove_file(&local_tmp);
+        return Err(e);
+    }
+    let (mcode, _mo, me) = mkdir_res.unwrap();
+    if mcode != 0 {
+        let _ = fs::remove_file(&local_tmp);
+        return Err(format!(
+            "create remote Windows .tern-bots dir failed: {}",
+            clean_powershell_stderr(&me)
+        ));
+    }
+
+    let scp_res = run_scp_upload(
+        &local_tmp,
+        addr,
+        ".tern-bots/plugin-stage.tar.gz",
+        Duration::from_secs(60),
+    );
+    let _ = fs::remove_file(&local_tmp);
+    scp_res?;
+
+    let escaped_tern = tern_bin.replace('\'', "''");
+    let script = format!(
+        "$ErrorActionPreference='Stop';\
+         $archive=Join-Path $env:USERPROFILE '.tern-bots\\plugin-stage.tar.gz';\
+         $stage=Join-Path $env:USERPROFILE '.tern-bots\\plugin-stage';\
+         if(Test-Path $stage){{ Remove-Item -Recurse -Force $stage }};\
+         New-Item -ItemType Directory -Force -Path $stage | Out-Null;\
+         & tar -xzf $archive -C $stage;\
+         if($LASTEXITCODE -ne 0){{ throw \"tar extract failed ($LASTEXITCODE)\" }};\
+         & '{escaped_tern}' plugin install $stage --force;\
+         if($LASTEXITCODE -ne 0){{ throw \"tern plugin install failed ($LASTEXITCODE)\" }};\
+         Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue;\
+         Remove-Item -Force $archive -ErrorAction SilentlyContinue"
+    );
+    let (icode, _io, ie) = run_ssh_capture(
+        addr,
+        &powershell_encoded_command(&script),
+        Duration::from_secs(45),
+    )?;
+    if icode != 0 {
+        return Err(format!(
+            "remote Windows plugin install failed ({icode}): {}",
+            clean_powershell_stderr(&ie)
+        ));
+    }
+    Ok(())
+}
+
+fn install_plugin_via_relay(
+    hub: &Hub,
+    host_name: &str,
+    probe: &RemoteProbeInfo,
+    tern_bin: &str,
+    stamp: &str,
+) -> Result<(), String> {
+    let repo = std::env::var("TERN_BOT_RELEASE_REPO")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_RELEASE_REPO.to_string());
+    let release_match = try_release_plugin_asset(stamp);
+    let cmd = if probe.os == "windows" {
+        let escaped_tern = tern_bin.replace('\'', "''");
+        let script = if let Some((url, expected_sha)) = release_match {
+            format!(
+                "$ErrorActionPreference='Stop';$archive=Join-Path $env:USERPROFILE '.tern-bots\\plugin-stage.tar.gz';$stage=Join-Path $env:USERPROFILE '.tern-bots\\plugin-stage';New-Item -ItemType Directory -Force -Path (Join-Path $env:USERPROFILE '.tern-bots')|Out-Null;Invoke-WebRequest -UseBasicParsing '{url}' -OutFile $archive;$h=(Get-FileHash $archive -Algorithm SHA256).Hash.ToLower();if($h -ne '{expected_sha}'){{Remove-Item -Force $archive;throw 'plugin sha256 mismatch'}};if(Test-Path $stage){{Remove-Item -Recurse -Force $stage}};New-Item -ItemType Directory -Force -Path $stage|Out-Null;& tar -xzf $archive -C $stage;if($LASTEXITCODE -ne 0){{throw 'tar failed'}};& '{escaped_tern}' plugin install $stage --force;if($LASTEXITCODE -ne 0){{throw 'plugin install failed'}};Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue;Remove-Item -Force $archive -ErrorAction SilentlyContinue;Write-Output '{INSTALL_OK_MARKER}'"
+            )
+        } else {
+            format!(
+                "$ErrorActionPreference='Stop';& '{escaped_tern}' plugin install github.com/{repo}/plugin --force;if($LASTEXITCODE -ne 0){{throw 'plugin install failed'}};Write-Output '{INSTALL_OK_MARKER}'"
+            )
+        };
+        powershell_encoded_command(&script)
+    } else {
+        let escaped_tern = tern_bin.replace('\'', "'\\''");
+        if let Some((url, expected_sha)) = release_match {
+            format!(
+                "sh -lc 'set -e; ARCHIVE=\"$HOME/.tern-bots/plugin-stage.tar.gz\"; STAGE=\"$HOME/.tern-bots/plugin-stage\"; mkdir -p \"$HOME/.tern-bots\"; if command -v curl >/dev/null 2>&1; then curl -fsSL \"{url}\" -o \"$ARCHIVE\"; else wget -qO \"$ARCHIVE\" \"{url}\"; fi; if command -v sha256sum >/dev/null 2>&1; then echo \"{expected_sha}  $ARCHIVE\" | sha256sum -c -; elif command -v shasum >/dev/null 2>&1; then echo \"{expected_sha}  $ARCHIVE\" | shasum -a 256 -c -; fi; rm -rf \"$STAGE\"; mkdir -p \"$STAGE\"; tar -xzf \"$ARCHIVE\" -C \"$STAGE\"; \"{escaped_tern}\" plugin install \"$STAGE\" --force; rm -rf \"$STAGE\" \"$ARCHIVE\"; echo \"{INSTALL_OK_MARKER}\"'"
+            )
+        } else {
+            format!(
+                "sh -lc 'set -e; \"{escaped_tern}\" plugin install github.com/{repo}/plugin --force; echo \"{INSTALL_OK_MARKER}\"'"
+            )
+        }
+    };
+    let ack = hub.execute_ui_command(
+        UiCommandOp::RemoteExecViaTernPane {
+            host: host_name.to_string(),
+            command: cmd,
+            cwd: None,
+            timeout_ms: Some(120_000),
+        },
+        Duration::from_secs(125),
+    )?;
+    let out = ack.output.unwrap_or_default();
+    if !out.contains(INSTALL_OK_MARKER) {
+        return Err("Relay plugin install finished without completion marker".into());
+    }
+    Ok(())
+}
+
 pub fn spawn_provision_or_update(hub: Arc<Hub>, host_name: String, force: bool) {
     let Some(flight_guard) = hub.install_coord.try_enter(&host_name) else {
         return;
@@ -1119,6 +1794,7 @@ pub fn provision_or_update_host_sync(
     host_name: &str,
     force: bool,
 ) -> Result<(), String> {
+    invalidate_plugin_stamp_cache();
     if !is_host_still_enabled(hub, host_name) {
         return Err("host_disabled: host is toggled off".into());
     }
@@ -1133,6 +1809,7 @@ pub fn provision_or_update_host_sync(
         RemoteInstallState::Installing
     };
 
+    set_step(hub, host_name, ui_state, "Đang chờ lượt cập nhật...");
     let _slot = hub.install_coord.acquire_concurrency_slot();
     if !is_host_still_enabled(hub, host_name) {
         return Err("host_disabled: cancelled before start".into());
@@ -1192,7 +1869,7 @@ pub fn provision_or_update_host_sync(
         let _ = hub.engine.db.update_remote_host_install(
             host_name,
             ui_state,
-            Some("Đã nhận diện hệ thống; đang chuẩn bị binary..."),
+            Some("Đã nhận diện hệ thống; đang chuẩn bị cập nhật..."),
             Some(&probe.os),
             Some(&probe.arch),
             Some(&canonical_bin),
@@ -1200,13 +1877,19 @@ pub fn provision_or_update_host_sync(
             None,
             None,
         );
+        let _ = hub.engine.db.update_remote_host_plugin(
+            host_name,
+            Some(probe.installed_plugin_version.as_deref()),
+            Some(probe.tern_bin.is_some()),
+            Some(probe.plugin_linked),
+        );
         hub.broadcast_snapshot();
 
-        let needs_install = force
+        let needs_bot_install = force
             || probe.installed_build_id.as_deref() != Some(version::BUILD_ID)
             || probe.remote_bin_path != canonical_bin;
 
-        if needs_install {
+        if needs_bot_install {
             let ssh_opt = if !ssh_target.is_empty() {
                 Some(ssh_target.as_str())
             } else {
@@ -1250,6 +1933,59 @@ pub fn provision_or_update_host_sync(
             }
         }
 
+        let local_plugin_dir = find_plugin_dir();
+        let local_plugin_stamp = local_plugin_dir
+            .as_deref()
+            .and_then(|d| compute_plugin_stamp(d).ok());
+        let needs_plugin_install = probe.tern_bin.is_some()
+            && !probe.plugin_linked
+            && local_plugin_stamp.is_some()
+            && (force || probe.installed_plugin_version.as_deref() != local_plugin_stamp.as_deref());
+        let mut synced_plugin_stamp: Option<String> = None;
+
+        if needs_plugin_install
+            && let (Some(tern_bin), Some(plugin_dir), Some(stamp)) = (
+                probe.tern_bin.as_deref(),
+                local_plugin_dir.as_deref(),
+                local_plugin_stamp.as_deref(),
+            )
+        {
+            if !is_host_still_enabled(hub, host_name) {
+                return Err("host_disabled: cancelled before plugin sync".into());
+            }
+            set_step(
+                hub,
+                host_name,
+                ui_state,
+                &format!("Đang cài đặt/cập nhật plugin {PLUGIN_ID} ({})...", plugin_semver(stamp)),
+            );
+            match probe.channel {
+                InstallChannel::Ssh => {
+                    let addr = if !ssh_target.is_empty() {
+                        ssh_target.as_str()
+                    } else {
+                        return Err("missing SSH target for plugin sync".into());
+                    };
+                    let tarball = pack_plugin_tarball(plugin_dir, stamp)?;
+                    if probe.os == "windows" {
+                        install_plugin_ssh_windows(addr, tern_bin, &tarball)?;
+                    } else {
+                        install_plugin_ssh_posix(addr, tern_bin, &tarball)?;
+                    }
+                }
+                InstallChannel::TernRelay => {
+                    install_plugin_via_relay(hub, host_name, &probe, tern_bin, stamp)?;
+                }
+            }
+            let _ = hub.engine.db.update_remote_host_plugin(
+                host_name,
+                Some(Some(stamp)),
+                Some(true),
+                Some(false),
+            );
+            synced_plugin_stamp = Some(stamp.to_string());
+        }
+
         set_step(
             hub,
             host_name,
@@ -1271,18 +2007,33 @@ pub fn provision_or_update_host_sync(
         if probe.channel == InstallChannel::Ssh {
             let _ = hub.sync_remote_host(host_name);
         } else {
-            hub.mark_remote_cache_ready(host_name, version::BUILD_ID);
+            hub.mark_remote_cache_ready(
+                host_name,
+                version::BUILD_ID,
+                synced_plugin_stamp.as_deref().or(probe.installed_plugin_version.as_deref()),
+            );
         }
         hub.broadcast_snapshot();
-        hub.broadcast(HubToBridge::Notice {
-            level: "success".into(),
-            title: format!("Host {host_name} đã sẵn sàng"),
-            detail: Some(format!(
+        let detail = if let Some(ref ps) = synced_plugin_stamp {
+            format!(
+                "tern-bot {} · plugin {} ({}/{})",
+                version::BUILD_ID,
+                ps,
+                probe.os,
+                probe.arch
+            )
+        } else {
+            format!(
                 "tern-bot {} ({}/{})",
                 version::BUILD_ID,
                 probe.os,
                 probe.arch
-            )),
+            )
+        };
+        hub.broadcast(HubToBridge::Notice {
+            level: "success".into(),
+            title: format!("Host {host_name} đã sẵn sàng"),
+            detail: Some(detail),
         });
         Ok(())
     })();
@@ -1290,6 +2041,7 @@ pub fn provision_or_update_host_sync(
     if let Err(err) = &res
         && is_host_still_enabled(hub, host_name)
     {
+        let failed_key = combined_target_key();
         let _ = hub.engine.db.update_remote_host_install(
             host_name,
             RemoteInstallState::Error,
@@ -1299,7 +2051,7 @@ pub fn provision_or_update_host_sync(
             None,
             None,
             Some(err),
-            Some(Some(version::BUILD_ID)),
+            Some(Some(&failed_key)),
         );
         hub.clear_remote_cache_online(host_name, Some(err.clone()));
         hub.broadcast_snapshot();

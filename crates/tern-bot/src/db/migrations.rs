@@ -285,6 +285,65 @@ ALTER TABLE work_items ADD COLUMN check_back_at INTEGER;
 UPDATE work_items SET waiting_since = updated_at WHERE status = 'waiting';
 "#;
 
+const MIGRATION_V4_TABLES: &str = r#"
+CREATE TABLE IF NOT EXISTS app_settings (
+    key TEXT PRIMARY KEY,
+    value_json TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+"#;
+
+const MIGRATION_V4_COLUMNS: &[(&str, &str, &str)] = &[
+    ("bots", "automation_config_json", "TEXT"),
+    ("automations", "exec_config_json", "TEXT"),
+    ("automation_runs", "orch_run_id", "TEXT"),
+    ("runs", "worker_agent", "TEXT"),
+    ("runs", "worker_model", "TEXT"),
+    ("runs", "worker_effort", "TEXT"),
+    ("dispatches", "model", "TEXT"),
+    ("dispatches", "effort", "TEXT"),
+];
+
+const MIGRATION_V5_COLUMNS: &[(&str, &str, &str)] = &[
+    ("remote_hosts", "installed_plugin_version", "TEXT"),
+    ("remote_hosts", "has_tern", "INTEGER"),
+    ("remote_hosts", "plugin_linked", "INTEGER NOT NULL DEFAULT 0"),
+];
+
+fn ensure_column_if_table_exists(
+    conn: &Connection,
+    table: &str,
+    col: &str,
+    col_type: &str,
+) -> rusqlite::Result<()> {
+    let table_exists: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
+        [table],
+        |r| r.get(0),
+    )?;
+    if table_exists == 0 {
+        return Ok(());
+    }
+    let pragma = format!("PRAGMA table_info({table})");
+    let mut stmt = conn.prepare(&pragma)?;
+    let mut rows = stmt.query([])?;
+    let mut has_col = false;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        if name == col {
+            has_col = true;
+            break;
+        }
+    }
+    if !has_col {
+        conn.execute(
+            &format!("ALTER TABLE {table} ADD COLUMN {col} {col_type}"),
+            [],
+        )?;
+    }
+    Ok(())
+}
+
 pub fn apply_all(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -317,6 +376,25 @@ pub fn apply_all(conn: &Connection) -> rusqlite::Result<()> {
         conn.execute_batch(MIGRATION_V3)?;
         conn.execute(
             "INSERT INTO schema_migrations(version, applied_at) VALUES (3, ?1)",
+            [now_unix_ms()],
+        )?;
+    }
+    if current < 4 {
+        conn.execute_batch(MIGRATION_V4_TABLES)?;
+        for &(table, col, col_type) in MIGRATION_V4_COLUMNS {
+            ensure_column_if_table_exists(conn, table, col, col_type)?;
+        }
+        conn.execute(
+            "INSERT INTO schema_migrations(version, applied_at) VALUES (4, ?1)",
+            [now_unix_ms()],
+        )?;
+    }
+    if current < 5 {
+        for &(table, col, col_type) in MIGRATION_V5_COLUMNS {
+            ensure_column_if_table_exists(conn, table, col, col_type)?;
+        }
+        conn.execute(
+            "INSERT INTO schema_migrations(version, applied_at) VALUES (5, ?1)",
             [now_unix_ms()],
         )?;
     }

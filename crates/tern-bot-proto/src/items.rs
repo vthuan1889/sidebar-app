@@ -101,6 +101,8 @@ pub struct WorkItemSummary {
     pub bot_ref: String,
     pub bot_name: String,
     pub host_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_chat_id: Option<String>,
     pub title: String,
     #[serde(default)]
     pub description: Option<String>,
@@ -116,4 +118,26 @@ pub struct WorkItemSummary {
     pub pending_ask: Option<NeedsYouAsk>,
     #[serde(default)]
     pub links: Vec<WorkItemLink>,
+}
+
+/// Live AI agent harness pane (chat or worker) currently blocked waiting for user input/approval.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveHarnessNeedsYou {
+    pub id: String,
+    pub host_name: String,
+    pub bot_ref: String,
+    pub bot_name: String,
+    pub source_kind: String,
+    pub title: String,
+    pub source_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_name: Option<String>,
+    pub pane_id: u64,
+    pub agent: String,
+    #[serde(default)]
+    pub waiting_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    #[serde(default)]
+    pub options: Vec<String>,
 }

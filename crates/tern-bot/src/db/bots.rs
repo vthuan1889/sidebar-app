@@ -1,7 +1,7 @@
 use rusqlite::{OptionalExtension, params};
 use tern_bot_proto::{
-    BotChatSummary, BotRole, BotRunStatus, BotSummary, BotWorkerSummary, HostBotStatus,
-    HostTransportKind, RemoteInstallState,
+    AgentModelProfile, AutomationExecConfig, BotChatSummary, BotRole, BotRunStatus, BotSummary,
+    BotWorkerSummary, HostBotStatus, HostTransportKind, RemoteInstallState,
 };
 
 use crate::paths::now_unix_ms;
@@ -17,6 +17,7 @@ pub struct BotRecord {
     pub agent: String,
     pub model: Option<String>,
     pub effort: Option<String>,
+    pub automation_config: AutomationExecConfig,
     pub role: BotRole,
     pub purpose: String,
     pub paused: bool,
@@ -25,6 +26,16 @@ pub struct BotRecord {
     pub home_chat_id: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
+}
+
+impl BotRecord {
+    pub fn base_profile(&self) -> AgentModelProfile {
+        AgentModelProfile {
+            agent: Some(self.agent.clone()),
+            model: self.model.clone(),
+            effort: self.effort.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -56,6 +67,9 @@ pub struct RemoteHostRecord {
     pub installed_build_id: Option<String>,
     pub last_error: Option<String>,
     pub last_failed_build_id: Option<String>,
+    pub installed_plugin_version: Option<String>,
+    pub has_tern: Option<bool>,
+    pub plugin_linked: bool,
     pub updated_at: i64,
 }
 
@@ -69,12 +83,13 @@ pub fn pick_avatar_color(slug: &str) -> &'static str {
 
 impl Db {
     pub fn insert_bot(&self, rec: &BotRecord) -> Result<(), String> {
+        let auto_cfg_json = encode_auto_cfg(&rec.automation_config)?;
         let conn = self.conn();
         conn.execute(
             "INSERT INTO bots (
-                id, slug, name, host_name, agent, model, effort, role, purpose,
+                id, slug, name, host_name, agent, model, effort, automation_config_json, role, purpose,
                 paused, default_cwd, avatar_color, home_chat_id, created_at, updated_at
-            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
+            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
             params![
                 rec.id,
                 rec.slug,
@@ -83,6 +98,7 @@ impl Db {
                 rec.agent,
                 rec.model,
                 rec.effort,
+                auto_cfg_json,
                 rec.role.as_str(),
                 rec.purpose,
                 if rec.paused { 1 } else { 0 },
@@ -101,7 +117,8 @@ impl Db {
         let conn = self.conn();
         conn.query_row(
             "SELECT id, slug, name, host_name, agent, model, effort, role, purpose,
-                    paused, default_cwd, avatar_color, home_chat_id, created_at, updated_at
+                    paused, default_cwd, avatar_color, home_chat_id, created_at, updated_at,
+                    automation_config_json
              FROM bots WHERE slug = ?1",
             [slug],
             row_to_bot_record,
@@ -115,7 +132,8 @@ impl Db {
         let mut stmt = conn
             .prepare(
                 "SELECT id, slug, name, host_name, agent, model, effort, role, purpose,
-                        paused, default_cwd, avatar_color, home_chat_id, created_at, updated_at
+                        paused, default_cwd, avatar_color, home_chat_id, created_at, updated_at,
+                        automation_config_json
                  FROM bots
                  ORDER BY CASE WHEN role = 'orchestrator' THEN 0 ELSE 1 END, created_at ASC",
             )
@@ -139,10 +157,28 @@ impl Db {
         purpose: Option<&str>,
         role: Option<BotRole>,
     ) -> Result<BotRecord, String> {
+        self.update_bot_fields_with_auto_cfg(slug, agent, model, effort, purpose, role, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_bot_fields_with_auto_cfg(
+        &self,
+        slug: &str,
+        agent: Option<&str>,
+        model: Option<Option<&str>>,
+        effort: Option<Option<&str>>,
+        purpose: Option<&str>,
+        role: Option<BotRole>,
+        automation_config: Option<&AutomationExecConfig>,
+    ) -> Result<BotRecord, String> {
         let mut cur = self
             .get_bot_by_slug(slug)?
             .ok_or_else(|| format!("bot_not_found: '{slug}'"))?;
         if let Some(a) = agent {
+            if !cur.agent.eq_ignore_ascii_case(a) {
+                cur.model = None;
+                cur.effort = None;
+            }
             cur.agent = a.to_string();
         }
         if let Some(m) = model {
@@ -157,16 +193,21 @@ impl Db {
         if let Some(r) = role {
             cur.role = r;
         }
+        if let Some(ac) = automation_config {
+            cur.automation_config = ac.normalized();
+        }
+        let auto_cfg_json = encode_auto_cfg(&cur.automation_config)?;
         cur.updated_at = now_unix_ms();
         let conn = self.conn();
         conn.execute(
-            "UPDATE bots SET agent=?1, model=?2, effort=?3, purpose=?4, role=?5, updated_at=?6 WHERE slug=?7",
+            "UPDATE bots SET agent=?1, model=?2, effort=?3, purpose=?4, role=?5, automation_config_json=?6, updated_at=?7 WHERE slug=?8",
             params![
                 cur.agent,
                 cur.model,
                 cur.effort,
                 cur.purpose,
                 cur.role.as_str(),
+                auto_cfg_json,
                 cur.updated_at,
                 slug
             ],
@@ -277,6 +318,18 @@ impl Db {
         .map_err(|e| format!("query chat failed: {e}"))
     }
 
+    pub fn get_chat_by_pane(&self, pane_id: u64) -> Result<Option<BotChatSummary>, String> {
+        let conn = self.conn();
+        conn.query_row(
+            "SELECT id, bot_id, kind, title, tern_session_name, tern_pane_id, agent, status, last_ask, last_answer, updated_at
+             FROM bot_chats WHERE tern_pane_id = ?1 ORDER BY updated_at DESC LIMIT 1",
+            [pane_id as i64],
+            row_to_chat_summary,
+        )
+        .optional()
+        .map_err(|e| format!("query chat by pane failed: {e}"))
+    }
+
     pub fn list_chats(&self, bot_id: &str, include_closed: bool) -> Result<Vec<BotChatSummary>, String> {
         let conn = self.conn();
         let sql = if include_closed {
@@ -338,8 +391,8 @@ impl Db {
     pub fn clear_closed_pane_id(&self, pane_id: u64) -> Result<(), String> {
         let conn = self.conn();
         conn.execute(
-            "UPDATE bot_chats SET tern_pane_id = NULL WHERE tern_pane_id = ?1",
-            [pane_id as i64],
+            "UPDATE bot_chats SET tern_pane_id = NULL, status = 'open', updated_at = ?1 WHERE tern_pane_id = ?2",
+            params![now_unix_ms(), pane_id as i64],
         )
         .map_err(|e| format!("clear closed pane failed: {e}"))?;
         Ok(())
@@ -439,12 +492,16 @@ impl Db {
             let workers = self.list_bot_workers(&rec.id)?;
             let (needs_you_count, open_items_count) = self.count_bot_items(&rec.id)?;
             let any_chat_working = chats.iter().any(|c| c.status == "working");
-            let any_worker_working = workers
-                .iter()
-                .any(|w| w.status == "spawning" || w.status == "running");
+            let any_chat_waiting = chats.iter().any(|c| c.status == "waiting");
+            let any_worker_working = workers.iter().any(|w| {
+                matches!(
+                    w.status.as_str(),
+                    "spawning" | "running" | "waiting_reply" | "waiting_input"
+                )
+            });
             let status = if rec.paused {
                 BotRunStatus::Paused
-            } else if needs_you_count > 0 {
+            } else if needs_you_count > 0 || any_chat_waiting {
                 BotRunStatus::NeedsYou
             } else if any_chat_working || any_worker_working {
                 BotRunStatus::Working
@@ -459,6 +516,7 @@ impl Db {
                 agent: rec.agent,
                 model: rec.model,
                 effort: rec.effort,
+                automation_config: rec.automation_config,
                 role: rec.role,
                 purpose: rec.purpose,
                 paused: rec.paused,
@@ -513,7 +571,8 @@ impl Db {
         conn.query_row(
             "SELECT name, address, tern_host_id, transport, state, max_concurrent_workers,
                     enabled, auto_update, install_state, install_step, remote_os, remote_arch,
-                    remote_bin_path, installed_build_id, last_error, last_failed_build_id, updated_at
+                    remote_bin_path, installed_build_id, last_error, last_failed_build_id,
+                    updated_at, installed_plugin_version, has_tern, plugin_linked
              FROM remote_hosts WHERE LOWER(name) = LOWER(?1)",
             [name],
             row_to_remote_host_record,
@@ -528,7 +587,8 @@ impl Db {
             .prepare(
                 "SELECT name, address, tern_host_id, transport, state, max_concurrent_workers,
                         enabled, auto_update, install_state, install_step, remote_os, remote_arch,
-                        remote_bin_path, installed_build_id, last_error, last_failed_build_id, updated_at
+                        remote_bin_path, installed_build_id, last_error, last_failed_build_id,
+                        updated_at, installed_plugin_version, has_tern, plugin_linked
                  FROM remote_hosts ORDER BY name ASC",
             )
             .map_err(|e| format!("prepare remote_host_records failed: {e}"))?;
@@ -649,6 +709,43 @@ impl Db {
         Ok(())
     }
 
+    pub fn update_remote_host_plugin(
+        &self,
+        name: &str,
+        installed_plugin_version: Option<Option<&str>>,
+        has_tern: Option<bool>,
+        plugin_linked: Option<bool>,
+    ) -> Result<(), String> {
+        let now = now_unix_ms();
+        let conn = self.conn();
+        let canonical: String = conn
+            .query_row(
+                "SELECT name FROM remote_hosts WHERE LOWER(name) = LOWER(?1)",
+                [name],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("lookup remote_host failed: {e}"))?
+            .unwrap_or_else(|| name.to_string());
+        let (set_ver, ver_val) = match installed_plugin_version {
+            Some(v) => (1i64, v),
+            None => (0i64, None),
+        };
+        let has_tern_i: Option<i64> = has_tern.map(|b| if b { 1 } else { 0 });
+        let linked_i: Option<i64> = plugin_linked.map(|b| if b { 1 } else { 0 });
+        conn.execute(
+            "UPDATE remote_hosts
+             SET installed_plugin_version = CASE WHEN ?2 = 1 THEN ?3 ELSE installed_plugin_version END,
+                 has_tern = COALESCE(?4, has_tern),
+                 plugin_linked = COALESCE(?5, plugin_linked),
+                 updated_at = ?6
+             WHERE name = ?1",
+            params![canonical, set_ver, ver_val, has_tern_i, linked_i, now],
+        )
+        .map_err(|e| format!("update remote_host_plugin failed: {e}"))?;
+        Ok(())
+    }
+
     pub fn clear_remote_host_failed_build(&self, name: &str) -> Result<(), String> {
         let conn = self.conn();
         conn.execute(
@@ -683,6 +780,8 @@ impl Db {
                 remote_bin_path: r.remote_bin_path,
                 installed_build_id: r.installed_build_id,
                 update_available: false,
+                installed_plugin_version: r.installed_plugin_version,
+                plugin_update_available: false,
             })
             .collect())
     }
@@ -713,6 +812,9 @@ fn row_to_remote_host_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<RemoteHo
         last_error: r.get(14)?,
         last_failed_build_id: r.get(15)?,
         updated_at: r.get(16)?,
+        installed_plugin_version: r.get(17)?,
+        has_tern: r.get::<_, Option<i64>>(18)?.map(|v| v != 0),
+        plugin_linked: r.get::<_, i64>(19)? != 0,
     })
 }
 
@@ -734,9 +836,27 @@ fn str_to_transport(s: &str) -> HostTransportKind {
     }
 }
 
+fn encode_auto_cfg(cfg: &AutomationExecConfig) -> Result<Option<String>, String> {
+    let norm = cfg.normalized();
+    if norm.is_empty() {
+        Ok(None)
+    } else {
+        serde_json::to_string(&norm)
+            .map(Some)
+            .map_err(|e| format!("encode automation_config failed: {e}"))
+    }
+}
+
+fn decode_auto_cfg(raw: Option<String>) -> AutomationExecConfig {
+    raw.and_then(|s| serde_json::from_str::<AutomationExecConfig>(&s).ok())
+        .map(|c| c.normalized())
+        .unwrap_or_default()
+}
+
 fn row_to_bot_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<BotRecord> {
     let role_s: String = r.get(7)?;
     let paused_i: i64 = r.get(9)?;
+    let auto_cfg_raw: Option<String> = r.get(15)?;
     Ok(BotRecord {
         id: r.get(0)?,
         slug: r.get(1)?,
@@ -745,6 +865,7 @@ fn row_to_bot_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<BotRecord> {
         agent: r.get(4)?,
         model: r.get(5)?,
         effort: r.get(6)?,
+        automation_config: decode_auto_cfg(auto_cfg_raw),
         role: BotRole::from_str_lossy(&role_s),
         purpose: r.get(8)?,
         paused: paused_i != 0,

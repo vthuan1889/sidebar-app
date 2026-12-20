@@ -1,0 +1,782 @@
+use std::sync::{Arc, Mutex};
+
+use serde_json::json;
+use tern_bot::engine::LocalEngine;
+use tern_bot::hub::Hub;
+use tern_bot::paths::Paths;
+use tern_bot_proto::{
+    BotRole, BotRunStatus, BridgeToHub, CreateBotInput, FleetHost, FleetPane, FleetSession,
+    FleetSnapshot, FleetTab, HubToBridge, RpcRequest, UiCommandAck, UiCommandOp,
+};
+
+fn temp_paths(tag: &str) -> Paths {
+    let dir = std::env::temp_dir().join(format!(
+        "tern_bot_ny_sync_{tag}_{}_{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    Paths { root: dir }
+}
+
+struct MockBridge {
+    cmds: Arc<Mutex<Vec<UiCommandOp>>>,
+}
+
+impl MockBridge {
+    fn take_cmds(&self) -> Vec<UiCommandOp> {
+        let mut g = self.cmds.lock().unwrap();
+        std::mem::take(&mut *g)
+    }
+}
+
+fn spawn_mock_bridge(hub: &Arc<Hub>, reopen_pane_id: u64) -> MockBridge {
+    let rx = hub.add_subscriber();
+    let hub_weak = Arc::downgrade(hub);
+    let cmds = Arc::new(Mutex::new(Vec::new()));
+    let cmds_bg = Arc::clone(&cmds);
+    std::thread::spawn(move || {
+        while let Ok(msg) = rx.recv() {
+            if let HubToBridge::UiCommand(cmd) = msg {
+                let pane_id = match &cmd.op {
+                    UiCommandOp::OpenBotChat {
+                        existing_pane_id, ..
+                    } => existing_pane_id.or(Some(reopen_pane_id)),
+                    UiCommandOp::SendToPane { pane_id, .. } => Some(*pane_id),
+                    _ => None,
+                };
+                cmds_bg.lock().unwrap().push(cmd.op);
+                if let Some(h) = hub_weak.upgrade() {
+                    h.handle_bridge_msg(BridgeToHub::UiCommandAck(UiCommandAck {
+                        id: cmd.id,
+                        ok: true,
+                        pane_id,
+                        session_id: None,
+                        output: None,
+                        error: None,
+                    }));
+                } else {
+                    break;
+                }
+            }
+        }
+    });
+    MockBridge { cmds }
+}
+
+fn rpc(eng: &LocalEngine, method: &str, params: serde_json::Value) -> serde_json::Value {
+    let resp = eng.handle_rpc(RpcRequest {
+        id: uuid::Uuid::new_v4().to_string(),
+        method: method.into(),
+        params,
+    });
+    assert!(resp.ok, "{method} failed: {:?}", resp.error);
+    resp.result.unwrap_or(serde_json::Value::Null)
+}
+
+fn daemon_rpc(hub: &Arc<Hub>, method: &str, params: serde_json::Value) -> serde_json::Value {
+    let resp = hub.handle_daemon_rpc(RpcRequest {
+        id: uuid::Uuid::new_v4().to_string(),
+        method: method.into(),
+        params,
+    });
+    assert!(resp.ok, "{method} failed: {:?}", resp.error);
+    resp.result.unwrap_or(serde_json::Value::Null)
+}
+
+fn fleet_with_panes(host_name: &str, panes: Vec<(String, FleetPane)>) -> FleetSnapshot {
+    let sessions = panes
+        .into_iter()
+        .enumerate()
+        .map(|(i, (sess_name, pane))| FleetSession {
+            id: 100 + i as u64,
+            name: sess_name,
+            host_id: 1,
+            host_name: host_name.into(),
+            host_kind: "local".into(),
+            host_state: "connected".into(),
+            current: i == 0,
+            busy: pane.busy,
+            tabs: vec![FleetTab {
+                id: 1000 + i as u64,
+                pos: 1,
+                title: pane.title.clone(),
+                name: None,
+                cwd: pane.cwd.clone(),
+                active: true,
+                busy: pane.busy,
+                panes: vec![pane],
+            }],
+        })
+        .collect();
+    FleetSnapshot {
+        hosts: vec![FleetHost {
+            id: 1,
+            name: host_name.into(),
+            kind: "local".into(),
+            address: None,
+            state: "connected".into(),
+            current: true,
+            rtt_ms: None,
+        }],
+        sessions,
+        focused_pane: None,
+        focused_tab: None,
+        focused_session: None,
+    }
+}
+
+#[test]
+fn answering_needs_you_pushes_to_open_origin_chat_pane_and_records_mail() {
+    let paths = temp_paths("open_origin_pane");
+    let eng = Arc::new(LocalEngine::open(paths.clone()).unwrap());
+    eng.set_local_host_name("TT-PC-2");
+    let hub = Arc::new(Hub::new(Arc::clone(&eng)));
+    let bridge = spawn_mock_bridge(&hub, 4999);
+
+    let bot = eng
+        .create_bot(CreateBotInput {
+            host: "local".into(),
+            name: "Orch".into(),
+            slug: Some("orch".into()),
+            purpose: "Coordinate".into(),
+            template: Some("orchestrator".into()),
+            agent: Some("omp".into()),
+            model: None,
+            effort: None,
+            role: Some(BotRole::Orchestrator),
+            default_cwd: None,
+        })
+        .unwrap();
+    let home_chat_id = bot.home_chat_id.expect("home chat exists");
+
+    // Create a secondary task chat and bind it to pane 4201.
+    let prep = rpc(
+        &eng,
+        "bots.prepare_open_chat",
+        json!({
+            "slug": "orch",
+            "new_chat": true,
+            "title": "Deploy Task Thread",
+            "focus": false,
+        }),
+    );
+    let task_chat_id = prep["chat"]["id"].as_str().unwrap().to_string();
+    assert_ne!(task_chat_id, home_chat_id);
+
+    rpc(
+        &eng,
+        "bots.bind_chat_pane",
+        json!({
+            "chat_id": task_chat_id,
+            "pane_id": 4201,
+            "session_name": "bot:orch",
+        }),
+    );
+
+    hub.apply_fleet_snapshot(fleet_with_panes(
+        "TT-PC-2",
+        vec![(
+            "bot:orch".into(),
+            FleetPane {
+                id: 4201,
+                title: "Deploy Task Thread".into(),
+                program: "omp".into(),
+                kind: "agent".into(),
+                is_agent: true,
+                agent_kind: Some("omp".into()),
+                agent_state: Some("idle".into()),
+                ..Default::default()
+            },
+        )],
+    ));
+    bridge.take_cmds();
+
+    // items.add with pane_id (no explicit origin_chat_id) resolves task_chat_id via get_chat_by_pane.
+    let added = rpc(
+        &eng,
+        "items.add",
+        json!({
+            "slug": "orch",
+            "title": "Deploy API",
+            "pane_id": 4201,
+        }),
+    );
+    let item_id = added["item"]["id"].as_i64().unwrap();
+    assert_eq!(
+        added["item"]["origin_chat_id"].as_str(),
+        Some(task_chat_id.as_str())
+    );
+
+    rpc(
+        &eng,
+        "items.set",
+        json!({
+            "id": item_id,
+            "status": "needs_you",
+            "ask": "Deploy now?",
+        }),
+    );
+
+    hub.handle_bridge_msg(BridgeToHub::BotAnswerItem {
+        bot_ref: "TT-PC-2/orch".into(),
+        item_id,
+        comment_id: None,
+        answer_text: "Yes".into(),
+    });
+
+    let cmds = bridge.take_cmds();
+    assert_eq!(cmds.len(), 1);
+    match &cmds[0] {
+        UiCommandOp::SendToPane {
+            pane_id,
+            text,
+            use_agent_ask,
+        } => {
+            assert_eq!(*pane_id, 4201);
+            assert!(*use_agent_ask);
+            assert!(text.contains(&format!("Work Item #{item_id}")), "{text}");
+            assert!(text.contains("Answer: Yes"), "{text}");
+        }
+        other => panic!("expected SendToPane, got {other:?}"),
+    }
+
+    let inbox = rpc(
+        &eng,
+        "mail.check",
+        json!({ "to": "bot:TT-PC-2/orch", "types": ["item_answer"], "ack": false }),
+    );
+    let msgs = inbox["messages"].as_array().unwrap();
+    assert_eq!(msgs.len(), 1);
+    assert!(msgs[0]["body"].as_str().unwrap().contains("Answer: Yes"));
+    assert_eq!(msgs[0]["item_id"].as_i64(), Some(item_id));
+    let conn = rusqlite::Connection::open(paths.db_path()).unwrap();
+    let stored_chat: Option<String> = conn
+        .query_row(
+            "SELECT to_chat_id FROM mail_messages WHERE id = ?1",
+            [msgs[0]["id"].as_str().unwrap()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored_chat.as_deref(), Some(task_chat_id.as_str()));
+
+    // Answering via daemon hub.route ("items.answer") also pushes to the open origin pane.
+    let added2 = rpc(
+        &eng,
+        "items.add",
+        json!({
+            "slug": "orch",
+            "title": "Post-deploy smoke",
+            "origin_chat_id": task_chat_id,
+        }),
+    );
+    let item2_id = added2["item"]["id"].as_i64().unwrap();
+    rpc(
+        &eng,
+        "items.set",
+        json!({
+            "id": item2_id,
+            "status": "needs_you",
+            "ask": "Run smoke?",
+        }),
+    );
+    daemon_rpc(
+        &hub,
+        "hub.route",
+        json!({
+            "host": "local",
+            "method": "items.answer",
+            "params": { "id": item2_id, "text": "Run it", "actor": "owner" },
+        }),
+    );
+    let cmds2 = bridge.take_cmds();
+    assert_eq!(cmds2.len(), 1);
+    assert!(matches!(
+        &cmds2[0],
+        UiCommandOp::SendToPane { pane_id: 4201, text, use_agent_ask: true }
+            if text.contains("Answer: Run it")
+    ));
+}
+
+#[test]
+fn answering_needs_you_reopens_closed_pane_without_focus() {
+    let paths = temp_paths("reopen_closed_pane");
+    let eng = Arc::new(LocalEngine::open(paths.clone()).unwrap());
+    eng.set_local_host_name("TT-PC-2");
+    let hub = Arc::new(Hub::new(Arc::clone(&eng)));
+    let bridge = spawn_mock_bridge(&hub, 4399);
+
+    let bot = eng
+        .create_bot(CreateBotInput {
+            host: "local".into(),
+            name: "ClaudeBot".into(),
+            slug: Some("claudebot".into()),
+            purpose: "Build".into(),
+            template: Some("coder".into()),
+            agent: Some("claude".into()),
+            model: None,
+            effort: None,
+            role: Some(BotRole::WorkerBot),
+            default_cwd: None,
+        })
+        .unwrap();
+    let home_chat_id = bot.home_chat_id.expect("home chat exists");
+
+    rpc(
+        &eng,
+        "bots.bind_chat_pane",
+        json!({
+            "chat_id": home_chat_id,
+            "pane_id": 4301,
+            "session_name": "bot:claudebot",
+        }),
+    );
+
+    let added = rpc(
+        &eng,
+        "items.add",
+        json!({
+            "slug": "claudebot",
+            "title": "Run DB migration",
+        }),
+    );
+    let item_id = added["item"]["id"].as_i64().unwrap();
+    rpc(
+        &eng,
+        "items.set",
+        json!({
+            "id": item_id,
+            "status": "needs_you",
+            "ask": "Approve migration?",
+        }),
+    );
+
+    // Close the pane and sync an empty fleet snapshot.
+    hub.handle_bridge_msg(BridgeToHub::TernEvent {
+        event: "pane_closed".into(),
+        pane_id: Some(4301),
+        status: None,
+        state: None,
+        result: None,
+    });
+    hub.apply_fleet_snapshot(fleet_with_panes("TT-PC-2", vec![]));
+    bridge.take_cmds();
+
+    let closed_chat = eng.db.get_chat(&home_chat_id).unwrap().unwrap();
+    assert_eq!(closed_chat.tern_pane_id, None);
+    assert_eq!(closed_chat.status, "open");
+
+    hub.handle_bridge_msg(BridgeToHub::BotAnswerItem {
+        bot_ref: "TT-PC-2/claudebot".into(),
+        item_id,
+        comment_id: None,
+        answer_text: "Approve migration".into(),
+    });
+
+    let cmds = bridge.take_cmds();
+    assert_eq!(cmds.len(), 1);
+    match &cmds[0] {
+        UiCommandOp::OpenBotChat {
+            bot_slug,
+            existing_pane_id,
+            focus,
+            initial_prompt,
+            ..
+        } => {
+            assert_eq!(bot_slug, "claudebot");
+            assert_eq!(*existing_pane_id, None);
+            assert!(!*focus, "reopened chat must stay unfocused in background");
+            let prompt = initial_prompt
+                .as_deref()
+                .expect("reopened chat must carry initial_prompt with the answer");
+            assert!(prompt.contains("Answer: Approve migration"), "{prompt}");
+        }
+        other => panic!("expected OpenBotChat, got {other:?}"),
+    }
+
+    let rebound_chat = eng.db.get_chat(&home_chat_id).unwrap().unwrap();
+    assert_eq!(rebound_chat.tern_pane_id, Some(4399));
+}
+
+#[test]
+fn escalated_worker_mail_ask_targets_correct_bot_and_unblocks_on_answer() {
+    let paths = temp_paths("worker_escalate");
+    let eng = Arc::new(LocalEngine::open(paths.clone()).unwrap());
+    eng.set_local_host_name("TT-PC-2");
+    let hub = Arc::new(Hub::new(Arc::clone(&eng)));
+    let bridge = spawn_mock_bridge(&hub, 5999);
+
+    // Create unrelated bot first so list_bot_records().next() would hit `alpha` if buggy.
+    eng.create_bot(CreateBotInput {
+        host: "local".into(),
+        name: "Alpha".into(),
+        slug: Some("alpha".into()),
+        purpose: "First bot".into(),
+        template: Some("coder".into()),
+        agent: Some("omp".into()),
+        model: None,
+        effort: None,
+        role: Some(BotRole::WorkerBot),
+        default_cwd: None,
+    })
+    .unwrap();
+
+    eng.create_bot(CreateBotInput {
+        host: "local".into(),
+        name: "Orch".into(),
+        slug: Some("orch".into()),
+        purpose: "Orchestrator".into(),
+        template: Some("orchestrator".into()),
+        agent: Some("omp".into()),
+        model: None,
+        effort: None,
+        role: Some(BotRole::Orchestrator),
+        default_cwd: None,
+    })
+    .unwrap();
+
+    let work_dir = paths.root.join("repo");
+    std::fs::create_dir_all(&work_dir).unwrap();
+    let run_res = rpc(
+        &eng,
+        "runs.create",
+        json!({
+            "slug": "orch",
+            "objective": "Worker ask escalation test",
+            "cwd": work_dir.to_string_lossy(),
+        }),
+    );
+    let run_id = run_res["run"]["id"].as_str().unwrap().to_string();
+
+    let prep = rpc(
+        &eng,
+        "workers.prepare_start",
+        json!({
+            "run_id": run_id,
+            "title": "Serializer choice",
+            "spec": "Implement serializer",
+            "worktree": "keep",
+        }),
+    );
+    let disp_id = prep["dispatch"]["id"].as_str().unwrap().to_string();
+    eng.db
+        .bind_dispatch_pane(&disp_id, Some(&format!("orch:{run_id}")), Some(5301), None)
+        .unwrap();
+
+    // workers.resolve_pane locates active dispatch via TERN_PANE fallback.
+    let resolved = rpc(&eng, "workers.resolve_pane", json!({ "pane_id": 5301 }));
+    assert_eq!(resolved["dispatch"]["id"].as_str(), Some(disp_id.as_str()));
+
+    let sent = rpc(
+        &eng,
+        "mail.send",
+        json!({
+            "from": format!("dispatch:{disp_id}"),
+            "to": "bot:TT-PC-2/orch",
+            "dispatch_id": disp_id,
+            "msg_type": "question",
+            "subject": "Question",
+            "body": "Which serializer?",
+            "options": ["Option A", "Option B"],
+            "escalate_item": true,
+        }),
+    );
+    let mail_id = sent["mail"]["id"].as_str().unwrap().to_string();
+    let esc_item_id = sent["mail"]["item_id"]
+        .as_i64()
+        .expect("mail.item_id populated from escalate_item");
+
+    // Item must target `orch` (not `alpha`), link both dispatch & mail, and set worker waiting_reply.
+    let alpha_items = eng.db.list_items(Some("alpha"), true).unwrap();
+    assert!(alpha_items.is_empty(), "unrelated bot alpha must not receive escalated item");
+    let detail = eng.db.get_item_detail(esc_item_id).unwrap().unwrap();
+    assert!(detail.item.bot_ref.ends_with("/orch"));
+    assert_eq!(detail.item.status, tern_bot_proto::WorkItemStatus::NeedsYou);
+    assert!(detail
+        .item
+        .links
+        .iter()
+        .any(|l| l.kind == "dispatch" && l.ref_value == disp_id));
+    assert!(detail
+        .item
+        .links
+        .iter()
+        .any(|l| l.kind == "mail" && l.ref_value == mail_id));
+    assert_eq!(
+        eng.db.get_dispatch(&disp_id).unwrap().unwrap().status,
+        "waiting_reply"
+    );
+
+    bridge.take_cmds();
+
+    // Owner answers the Needs You item -> worker mail receives reply & dispatch unblocks.
+    hub.handle_bridge_msg(BridgeToHub::BotAnswerItem {
+        bot_ref: "TT-PC-2/orch".into(),
+        item_id: esc_item_id,
+        comment_id: None,
+        answer_text: "Option A".into(),
+    });
+
+    let found_reply = rpc(&eng, "mail.find_reply", json!({ "id": mail_id }));
+    assert_eq!(
+        found_reply["reply"]["body"].as_str(),
+        Some("Option A")
+    );
+    assert_eq!(
+        eng.db.get_dispatch(&disp_id).unwrap().unwrap().status,
+        "running"
+    );
+    assert!(
+        bridge.take_cmds().is_empty(),
+        "direct worker mail unblock must not redundantly nudge orchestrator pane"
+    );
+}
+
+#[test]
+fn fleet_waiting_panes_sync_to_live_needs_you_and_clear_when_resumed() {
+    let paths = temp_paths("fleet_live_ny");
+    let eng = Arc::new(LocalEngine::open(paths.clone()).unwrap());
+    eng.set_local_host_name("TT-PC-2");
+    let hub = Arc::new(Hub::new(Arc::clone(&eng)));
+    let bridge = spawn_mock_bridge(&hub, 6999);
+
+    let rev = eng
+        .create_bot(CreateBotInput {
+            host: "local".into(),
+            name: "Reviewer".into(),
+            slug: Some("reviewer".into()),
+            purpose: "Review".into(),
+            template: Some("reviewer".into()),
+            agent: Some("agy".into()),
+            model: None,
+            effort: None,
+            role: Some(BotRole::WorkerBot),
+            default_cwd: None,
+        })
+        .unwrap();
+    let rev_chat = rev.home_chat_id.unwrap();
+    rpc(
+        &eng,
+        "bots.bind_chat_pane",
+        json!({ "chat_id": rev_chat, "pane_id": 5101, "session_name": "bot:reviewer" }),
+    );
+
+    let orch = eng
+        .create_bot(CreateBotInput {
+            host: "local".into(),
+            name: "Orch".into(),
+            slug: Some("orch".into()),
+            purpose: "Orchestrate".into(),
+            template: Some("orchestrator".into()),
+            agent: Some("omp".into()),
+            model: None,
+            effort: None,
+            role: Some(BotRole::Orchestrator),
+            default_cwd: None,
+        })
+        .unwrap();
+    let orch_chat = orch.home_chat_id.unwrap();
+    rpc(
+        &eng,
+        "bots.bind_chat_pane",
+        json!({ "chat_id": orch_chat, "pane_id": 5102, "session_name": "bot:orch" }),
+    );
+
+    let work_dir = paths.root.join("repo");
+    std::fs::create_dir_all(&work_dir).unwrap();
+    let run_res = rpc(
+        &eng,
+        "runs.create",
+        json!({
+            "slug": "orch",
+            "objective": "Worker waiting test",
+            "cwd": work_dir.to_string_lossy(),
+        }),
+    );
+    let run_id = run_res["run"]["id"].as_str().unwrap().to_string();
+    let prep = rpc(
+        &eng,
+        "workers.prepare_start",
+        json!({
+            "run_id": run_id,
+            "title": "Codex worker task",
+            "spec": "Run tests",
+            "agent": "codex",
+            "worktree": "keep",
+        }),
+    );
+    let disp_id = prep["dispatch"]["id"].as_str().unwrap().to_string();
+    eng.db
+        .bind_dispatch_pane(&disp_id, Some(&format!("orch:{run_id}")), Some(5103), None)
+        .unwrap();
+
+    // Waiting fleet snapshot: agy question chat + omp plan chat + codex permission worker.
+    hub.apply_fleet_snapshot(fleet_with_panes(
+        "TT-PC-2",
+        vec![
+            (
+                "bot:reviewer".into(),
+                FleetPane {
+                    id: 5101,
+                    title: "agy — Reviewer".into(),
+                    program: "agy".into(),
+                    kind: "agent".into(),
+                    is_agent: true,
+                    agent_kind: Some("agy".into()),
+                    agent_state: Some("waiting_input".into()),
+                    status: Some("waiting".into()),
+                    waiting_kind: Some("question".into()),
+                    waiting_prompt: Some("Pick DB?".into()),
+                    waiting_options: vec!["SQLite".into(), "Postgres".into()],
+                    ..Default::default()
+                },
+            ),
+            (
+                "bot:orch".into(),
+                FleetPane {
+                    id: 5102,
+                    title: "omp — Orch".into(),
+                    program: "omp".into(),
+                    kind: "agent".into(),
+                    is_agent: true,
+                    agent_kind: Some("omp".into()),
+                    agent_state: Some("idle".into()),
+                    plan_pending: true,
+                    status: Some("waiting".into()),
+                    waiting_kind: Some("plan".into()),
+                    waiting_prompt: Some("Approve 3-step rollout?".into()),
+                    ..Default::default()
+                },
+            ),
+            (
+                format!("orch:{run_id}"),
+                FleetPane {
+                    id: 5103,
+                    title: "codex worker".into(),
+                    program: "codex".into(),
+                    kind: "agent".into(),
+                    is_agent: true,
+                    agent_kind: Some("codex".into()),
+                    agent_state: Some("waiting_input".into()),
+                    status: Some("waiting".into()),
+                    waiting_kind: Some("permission".into()),
+                    waiting_prompt: Some("Allow cargo test?".into()),
+                    ..Default::default()
+                },
+            ),
+        ],
+    ));
+
+    let snap = hub.build_bots_snapshot();
+    assert_eq!(snap.live_needs_you.len(), 3);
+    assert_eq!(snap.needs_you_total, 3);
+    assert!(
+        eng.db.list_items(None, true).unwrap().is_empty(),
+        "live harness waiting must NOT create synthetic work_items rows"
+    );
+
+    let rev_bot = snap.bots.iter().find(|b| b.slug == "reviewer").unwrap();
+    assert_eq!(rev_bot.status, BotRunStatus::NeedsYou);
+    assert_eq!(rev_bot.needs_you_count, 1);
+    assert_eq!(rev_bot.chats[0].status, "waiting");
+
+    let orch_bot = snap.bots.iter().find(|b| b.slug == "orch").unwrap();
+    assert_eq!(orch_bot.status, BotRunStatus::NeedsYou);
+    assert_eq!(orch_bot.needs_you_count, 2);
+    assert_eq!(orch_bot.chats[0].status, "waiting");
+    assert_eq!(orch_bot.workers[0].status, "waiting_input");
+
+    let agy_live = snap
+        .live_needs_you
+        .iter()
+        .find(|l| l.pane_id == 5101)
+        .unwrap();
+    assert_eq!(agy_live.waiting_kind, "question");
+    assert_eq!(agy_live.prompt.as_deref(), Some("Pick DB?"));
+    assert_eq!(agy_live.options, vec!["SQLite", "Postgres"]);
+
+    // Direct inline reply from Needs You UI reaches SendToPane via BridgeToHub::BotReplyPane.
+    bridge.take_cmds();
+    hub.handle_bridge_msg(BridgeToHub::BotReplyPane {
+        host: "TT-PC-2".into(),
+        pane_id: 5102,
+        text: "Proceed with the plan.".into(),
+        use_agent_ask: true,
+    });
+    let reply_cmds = bridge.take_cmds();
+    assert_eq!(reply_cmds.len(), 1);
+    assert!(matches!(
+        &reply_cmds[0],
+        UiCommandOp::SendToPane {
+            pane_id: 5102,
+            text,
+            use_agent_ask: true
+        } if text == "Proceed with the plan."
+    ));
+
+    // All 3 panes resume working -> live_needs_you clears and statuses return to Working/running.
+    hub.apply_fleet_snapshot(fleet_with_panes(
+        "TT-PC-2",
+        vec![
+            (
+                "bot:reviewer".into(),
+                FleetPane {
+                    id: 5101,
+                    title: "agy — Reviewer".into(),
+                    program: "agy".into(),
+                    kind: "agent".into(),
+                    busy: true,
+                    is_agent: true,
+                    agent_kind: Some("agy".into()),
+                    agent_state: Some("working".into()),
+                    status: Some("working".into()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "bot:orch".into(),
+                FleetPane {
+                    id: 5102,
+                    title: "omp — Orch".into(),
+                    program: "omp".into(),
+                    kind: "agent".into(),
+                    busy: true,
+                    is_agent: true,
+                    agent_kind: Some("omp".into()),
+                    agent_state: Some("working".into()),
+                    plan_pending: false,
+                    status: Some("working".into()),
+                    ..Default::default()
+                },
+            ),
+            (
+                format!("orch:{run_id}"),
+                FleetPane {
+                    id: 5103,
+                    title: "codex worker".into(),
+                    program: "codex".into(),
+                    kind: "agent".into(),
+                    busy: true,
+                    is_agent: true,
+                    agent_kind: Some("codex".into()),
+                    agent_state: Some("working".into()),
+                    status: Some("working".into()),
+                    ..Default::default()
+                },
+            ),
+        ],
+    ));
+
+    let snap2 = hub.build_bots_snapshot();
+    assert!(snap2.live_needs_you.is_empty());
+    assert_eq!(snap2.needs_you_total, 0);
+    let rev_bot2 = snap2.bots.iter().find(|b| b.slug == "reviewer").unwrap();
+    let orch_bot2 = snap2.bots.iter().find(|b| b.slug == "orch").unwrap();
+    assert_eq!(rev_bot2.status, BotRunStatus::Working);
+    assert_eq!(rev_bot2.needs_you_count, 0);
+    assert_eq!(rev_bot2.chats[0].status, "working");
+    assert_eq!(orch_bot2.status, BotRunStatus::Working);
+    assert_eq!(orch_bot2.needs_you_count, 0);
+    assert_eq!(orch_bot2.chats[0].status, "working");
+    assert_eq!(orch_bot2.workers[0].status, "running");
+}

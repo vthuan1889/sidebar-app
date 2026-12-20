@@ -5,10 +5,11 @@ use serde_json::Value;
 
 use crate::bot::{BotSummary, CreateBotInput, HostBotStatus};
 use crate::extended::{
-    AutomationSummary, BotGroupSummary, BotMemberSummary, ConnectorSummary, RunSummary,
+    AgentCatalogEntry, AutomationExecConfig, AutomationSummary, BotGroupSummary,
+    BotMemberSummary, ConnectorSummary, RunSummary,
 };
 use crate::fleet::FleetSnapshot;
-use crate::items::WorkItemSummary;
+use crate::items::{LiveHarnessNeedsYou, WorkItemSummary};
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct BotsSnapshot {
@@ -18,6 +19,8 @@ pub struct BotsSnapshot {
     pub bots: Vec<BotSummary>,
     #[serde(default)]
     pub items: Vec<WorkItemSummary>,
+    #[serde(default)]
+    pub live_needs_you: Vec<LiveHarnessNeedsYou>,
     #[serde(default)]
     pub runs: Vec<RunSummary>,
     #[serde(default)]
@@ -35,7 +38,13 @@ pub struct BotsSnapshot {
     #[serde(default)]
     pub daemon_connected: bool,
     #[serde(default)]
+    pub automation_defaults: AutomationExecConfig,
+    #[serde(default)]
+    pub agent_catalog: Vec<AgentCatalogEntry>,
+    #[serde(default)]
     pub local_build_id: Option<String>,
+    #[serde(default)]
+    pub local_plugin_version: Option<String>,
     #[serde(default)]
     pub generated_at: i64,
 }
@@ -61,6 +70,8 @@ pub enum UiCommandOp {
         existing_pane_id: Option<u64>,
         #[serde(default)]
         focus: bool,
+        #[serde(default)]
+        tab_title: Option<String>,
     },
     SpawnWorkerPane {
         host: String,
@@ -76,6 +87,8 @@ pub enum UiCommandOp {
         initial_prompt: Option<String>,
         #[serde(default)]
         focus: bool,
+        #[serde(default)]
+        tab_title: Option<String>,
     },
     SendToPane {
         pane_id: u64,
@@ -152,6 +165,21 @@ pub enum BridgeToHub {
     },
     UiCommandAck(UiCommandAck),
     BotCreate(CreateBotInput),
+    BotUpdateSettings {
+        bot_ref: String,
+        #[serde(default)]
+        agent: Option<String>,
+        #[serde(default)]
+        model: Option<String>,
+        #[serde(default)]
+        effort: Option<String>,
+        #[serde(default)]
+        automation_config: Option<AutomationExecConfig>,
+    },
+    BotAutoDefaultsUpdate {
+        config: AutomationExecConfig,
+    },
+    BotRefreshCatalog,
     BotTogglePause {
         bot_ref: String,
         paused: bool,
@@ -176,6 +204,13 @@ pub enum BridgeToHub {
         #[serde(default)]
         comment_id: Option<String>,
         answer_text: String,
+    },
+    BotReplyPane {
+        host: String,
+        pane_id: u64,
+        text: String,
+        #[serde(default)]
+        use_agent_ask: bool,
     },
     BotDelete {
         bot_ref: String,
@@ -228,6 +263,8 @@ pub enum BridgeToHub {
         prompt: String,
         #[serde(default)]
         target_chat_mode: Option<String>,
+        #[serde(default)]
+        exec_config: Option<AutomationExecConfig>,
     },
     BotAutoUpdate {
         bot_ref: String,
@@ -241,6 +278,8 @@ pub enum BridgeToHub {
         target_chat_mode: Option<String>,
         #[serde(default)]
         enabled: Option<bool>,
+        #[serde(default)]
+        exec_config: Option<AutomationExecConfig>,
     },
     BotAutoToggle {
         bot_ref: String,

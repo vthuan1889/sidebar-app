@@ -1,12 +1,15 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::time::Duration;
 
+use std::path::Path;
+
 use serde_json::{Value, json};
 use tern_bot_proto::{
-    AutomationSummary, BotRunStatus, BotSummary, BotsSnapshot, BridgeToHub, FleetHost,
-    FleetSnapshot, HostBotStatus, HostTransportKind, HubToBridge, RemoteInstallState, RpcRequest,
+    AgentCatalogEntry, AutomationExecConfig, AutomationSummary, BotRunStatus, BotSummary,
+    BotsSnapshot, BridgeToHub, FleetHost, FleetPane, FleetSnapshot, HostBotStatus,
+    HostTransportKind, HubToBridge, LiveHarnessNeedsYou, RemoteInstallState, RpcRequest,
     RpcResponse, UiCommand, UiCommandAck, UiCommandOp, WorkItemSummary,
 };
 
@@ -30,6 +33,9 @@ pub struct RemoteHostCache {
     pub online: bool,
     pub rtt_ms: Option<f64>,
     pub daemon_version: Option<String>,
+    pub installed_plugin_version: Option<String>,
+    pub has_tern: Option<bool>,
+    pub plugin_linked: bool,
     pub bots: Vec<BotSummary>,
     pub items: Vec<WorkItemSummary>,
     pub automations: Vec<AutomationSummary>,
@@ -45,6 +51,7 @@ pub struct Hub {
     pending_ui: Mutex<HashMap<String, mpsc::Sender<UiCommandAck>>>,
     subscribers: Mutex<Vec<mpsc::Sender<HubToBridge>>>,
     sync_seq: AtomicU64,
+    catalog_cache: RwLock<Vec<AgentCatalogEntry>>,
     pub scheduler_state: Arc<Mutex<SchedulerState>>,
     pub connector_mgr: Arc<ConnectorManager>,
     pub install_coord: Arc<RemoteInstallCoordinator>,
@@ -64,6 +71,9 @@ impl Hub {
                         online: false,
                         rtt_ms: h.rtt_ms,
                         daemon_version: None,
+                        installed_plugin_version: h.installed_plugin_version,
+                        has_tern: None,
+                        plugin_linked: false,
                         bots: Vec::new(),
                         items: Vec::new(),
                         automations: Vec::new(),
@@ -81,6 +91,7 @@ impl Hub {
             pending_ui: Mutex::new(HashMap::new()),
             subscribers: Mutex::new(Vec::new()),
             sync_seq: AtomicU64::new(0),
+            catalog_cache: RwLock::new(crate::catalog::fallback_agent_catalog()),
             scheduler_state: Arc::new(Mutex::new(SchedulerState::default())),
             connector_mgr: Arc::new(ConnectorManager::new()),
             install_coord: Arc::new(RemoteInstallCoordinator::default()),
@@ -107,22 +118,163 @@ impl Hub {
         !self.subscribers.lock().unwrap().is_empty()
     }
 
-    /// Types a turn into a bot chat's open pane, first naming SOUL.md/MEMORY.md/memory/ changes
-    /// the chat has not read yet.
-    pub fn push_bot_turn(&self, bot_slug: &str, chat_id: &str, pane_id: u64, body: &str, timeout: Duration) {
-        let home = self.engine.paths.bot_home(bot_slug);
-        let text = match crate::home::home_change_note(&home, chat_id) {
-            Some(note) => format!("{note}\n\n{body}"),
-            None => body.to_string(),
+    pub fn refresh_catalog_async(self: &Arc<Self>) {
+        let h = Arc::clone(self);
+        std::thread::Builder::new()
+            .name("tern-bot-catalog".into())
+            .spawn(move || {
+                let entries = crate::catalog::discover_agent_catalog();
+                *h.catalog_cache.write().unwrap() = entries;
+                h.broadcast_snapshot();
+            })
+            .ok();
+    }
+
+    pub fn refresh_catalog_sync(&self) -> Vec<AgentCatalogEntry> {
+        let entries = crate::catalog::discover_agent_catalog();
+        *self.catalog_cache.write().unwrap() = entries.clone();
+        self.broadcast_snapshot();
+        entries
+    }
+
+    pub fn dispatch_prepared_chat(
+        self: &Arc<Self>,
+        host: &str,
+        prep: OpenChatPrepared,
+    ) -> Result<Option<u64>, String> {
+        let chat_id_opened = prep.chat.id.clone();
+        let session_name = match &prep.op {
+            UiCommandOp::OpenBotChat { session_name, .. } => session_name.clone(),
+            _ => format!("bot:{}", prep.chat.bot_id),
         };
-        let _ = self.execute_ui_command(
+        let ack = self.execute_ui_command(prep.op, Duration::from_secs(12))?;
+        let _ = self.route_rpc(
+            host,
+            "bots.bind_chat_pane",
+            json!({
+                "chat_id": chat_id_opened,
+                "pane_id": ack.pane_id,
+                "session_name": session_name,
+            }),
+        );
+        if !self.is_local_target(host) {
+            let _ = self.sync_remote_host(host);
+        }
+        self.broadcast_snapshot();
+        Ok(ack.pane_id)
+    }
+
+    /// Types a turn into a bot chat's open pane, first naming SOUL.md/MEMORY.md/memory/ changes
+    /// the local chat has not read yet.
+    pub fn push_bot_turn(
+        &self,
+        bot_slug: &str,
+        chat_id: &str,
+        pane_id: u64,
+        body: &str,
+        is_local: bool,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        let text = if is_local {
+            let home = self.engine.paths.bot_home(bot_slug);
+            match crate::home::home_change_note(&home, chat_id) {
+                Some(note) => format!("{note}\n\n{body}"),
+                None => body.to_string(),
+            }
+        } else {
+            body.to_string()
+        };
+        self.execute_ui_command(
             UiCommandOp::SendToPane {
                 pane_id,
                 text,
                 use_agent_ask: true,
             },
             timeout,
-        );
+        )
+        .map(|_| ())
+    }
+
+    fn fleet_has_pane(&self, pane_id: u64) -> bool {
+        let fleet = self.fleet.read().unwrap();
+        fleet.sessions.iter().any(|s| {
+            s.tabs
+                .iter()
+                .any(|t| t.panes.iter().any(|p| p.id == pane_id))
+        })
+    }
+
+    fn deliver_item_answer_to_harness(self: &Arc<Self>, host: &str, answer_val: &Value) {
+        if !self.has_bridge_subscriber() {
+            return;
+        }
+        if answer_val
+            .get("skip_bot_nudge")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            return;
+        }
+        let Some(bot_slug) = answer_val
+            .get("bot_slug")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        else {
+            return;
+        };
+        let Some(turn_body) = answer_val
+            .get("turn_body")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        else {
+            return;
+        };
+        let target_chat_id = answer_val.get("target_chat_id").and_then(Value::as_str);
+
+        let prep_val = match self.route_rpc(
+            host,
+            "bots.prepare_open_chat",
+            json!({
+                "slug": bot_slug,
+                "chat_id": target_chat_id,
+                "new_chat": false,
+                "initial_prompt": turn_body,
+                "focus": false,
+            }),
+        ) {
+            Ok(v) => v,
+            Err(_) => return,
+        };
+        let Ok(mut prep) = serde_json::from_value::<OpenChatPrepared>(prep_val) else {
+            return;
+        };
+
+        if let Some(pid) = prep.chat.tern_pane_id
+            && self.fleet_has_pane(pid)
+            && self
+                .push_bot_turn(
+                    bot_slug,
+                    &prep.chat.id,
+                    pid,
+                    turn_body,
+                    self.is_local_target(host),
+                    Duration::from_secs(10),
+                )
+                .is_ok()
+        {
+            return;
+        }
+
+        if let UiCommandOp::OpenBotChat {
+            existing_pane_id,
+            focus,
+            ..
+        } = &mut prep.op
+        {
+            *existing_pane_id = None;
+            *focus = false;
+        }
+        let _ = self.dispatch_prepared_chat(host, prep);
     }
 
     pub fn register_transport(&self, host_name: impl Into<String>, transport: Arc<dyn HostTransport>) {
@@ -144,7 +296,12 @@ impl Hub {
         }
     }
 
-    pub fn mark_remote_cache_ready(&self, host_name: &str, build_id: &str) {
+    pub fn mark_remote_cache_ready(
+        &self,
+        host_name: &str,
+        build_id: &str,
+        plugin_version: Option<&str>,
+    ) {
         let mut cache = self.remote_cache.write().unwrap();
         let entry = cache
             .entry(host_name.to_string())
@@ -154,6 +311,9 @@ impl Hub {
             });
         entry.online = true;
         entry.daemon_version = Some(build_id.to_string());
+        if let Some(pv) = plugin_version {
+            entry.installed_plugin_version = Some(pv.to_string());
+        }
         entry.last_error = None;
         entry.synced_at = now_unix_ms();
     }
@@ -236,8 +396,9 @@ impl Hub {
             .copied()
             .unwrap_or(0)
             + active_by_host.get("local").copied().unwrap_or(0);
+        let local_plugin_version = crate::remote_install::local_plugin_stamp_cached();
         hosts.push(HostBotStatus {
-            host_name: resolved_local,
+            host_name: resolved_local.clone(),
             host_kind: "local".into(),
             address: None,
             transport: HostTransportKind::Local,
@@ -258,6 +419,8 @@ impl Hub {
                 .map(|p| p.to_string_lossy().to_string()),
             installed_build_id: Some(crate::version::BUILD_ID.into()),
             update_available: false,
+            installed_plugin_version: local_plugin_version.clone(),
+            plugin_update_available: false,
         });
 
         let mut bots = self.engine.list_bots().unwrap_or_default();
@@ -280,29 +443,6 @@ impl Hub {
             }
         }
 
-        // Overlay live Tern fleet state onto local bot chats when pane ids match.
-        let mut pane_busy_map = HashMap::new();
-        for s in &fleet.sessions {
-            for t in &s.tabs {
-                for p in &t.panes {
-                    pane_busy_map.insert(p.id, (p.busy, p.agent_state.clone()));
-                }
-            }
-        }
-        for b in &mut bots {
-            for c in &mut b.chats {
-                if let Some(pid) = c.tern_pane_id
-                    && let Some((busy, astate)) = pane_busy_map.get(&pid)
-                    && (*busy || astate.as_deref() == Some("working"))
-                {
-                    c.status = "working".into();
-                    if b.status != BotRunStatus::Paused && b.status != BotRunStatus::NeedsYou {
-                        b.status = BotRunStatus::Working;
-                    }
-                }
-            }
-        }
-
         let db_remotes: HashMap<String, crate::db::bots::RemoteHostRecord> = self
             .engine
             .db
@@ -312,143 +452,326 @@ impl Hub {
             .map(|r| (r.name.to_ascii_lowercase(), r))
             .collect();
 
-        let cache = self.remote_cache.read().unwrap();
-        let mut seen_remote = std::collections::HashSet::new();
-        for fh in fleet.hosts.iter().filter(|h| h.kind == "remote") {
-            seen_remote.insert(fh.name.clone());
-            let transport = classify_host_transport(fh);
-            let tern_connected = fh.state == "connected";
-            let cached = cache.get(&fh.name);
-            let db_rec = db_remotes.get(&fh.name.to_ascii_lowercase());
-            let enabled = db_rec.map(|r| r.enabled).unwrap_or(false);
-            let auto_update = db_rec.map(|r| r.auto_update).unwrap_or(true);
-            let remote_os = db_rec.and_then(|r| r.remote_os.clone());
-            let remote_arch = db_rec.and_then(|r| r.remote_arch.clone());
-            let remote_bin_path = db_rec.and_then(|r| r.remote_bin_path.clone());
-            let installed_build_id = cached
-                .and_then(|c| c.daemon_version.clone())
-                .or_else(|| db_rec.and_then(|r| r.installed_build_id.clone()));
-            let install_step = db_rec.and_then(|r| r.install_step.clone());
-            let update_available = enabled
-                && installed_build_id.as_deref() != Some(crate::version::BUILD_ID);
-            let install_state = if !enabled {
-                RemoteInstallState::Disabled
-            } else if let Some(r) = db_rec {
-                match r.install_state {
-                    RemoteInstallState::Installing | RemoteInstallState::Updating => r.install_state,
-                    RemoteInstallState::Error => RemoteInstallState::Error,
-                    _ if update_available => RemoteInstallState::Outdated,
-                    RemoteInstallState::Disabled => RemoteInstallState::Installing,
-                    other => other,
-                }
-            } else {
-                RemoteInstallState::Installing
-            };
-            let host_online =
-                enabled && tern_connected && cached.map(|c| c.online).unwrap_or(false);
-            let daemon_version = installed_build_id.clone();
-            let last_error = if !enabled {
-                None
-            } else if !tern_connected {
-                Some(format!("Tern host state: {}", fh.state))
-            } else if install_state == RemoteInstallState::Error {
-                db_rec
-                    .and_then(|r| r.last_error.clone())
-                    .or_else(|| cached.and_then(|c| c.last_error.clone()))
-            } else {
-                cached
-                    .and_then(|c| c.last_error.clone())
-                    .or_else(|| db_rec.and_then(|r| r.last_error.clone()))
-            };
-            hosts.push(HostBotStatus {
-                host_name: fh.name.clone(),
-                host_kind: "remote".into(),
-                address: fh.address.clone(),
-                transport,
-                online: host_online,
-                rtt_ms: fh.rtt_ms,
-                daemon_version,
-                max_concurrent_workers: db_rec.map(|r| r.max_concurrent_workers).unwrap_or(4),
-                active_workers: active_by_host.get(&fh.name).copied().unwrap_or(0),
-                last_error,
-                enabled,
-                auto_update,
-                install_state,
-                install_step,
-                remote_os,
-                remote_arch,
-                remote_bin_path,
-                installed_build_id,
-                update_available,
-            });
-            if let Some(c) = cached {
-                for mut rb in c.bots.clone() {
-                    if !host_online {
-                        rb.status = BotRunStatus::Offline;
-                        rb.chats.clear();
-                        rb.workers.clear();
+        {
+            let cache = self.remote_cache.read().unwrap();
+            let mut seen_remote = std::collections::HashSet::new();
+            for fh in fleet.hosts.iter().filter(|h| h.kind == "remote") {
+                seen_remote.insert(fh.name.clone());
+                let transport = classify_host_transport(fh);
+                let tern_connected = fh.state == "connected";
+                let cached = cache.get(&fh.name);
+                let db_rec = db_remotes.get(&fh.name.to_ascii_lowercase());
+                let enabled = db_rec.map(|r| r.enabled).unwrap_or(false);
+                let auto_update = db_rec.map(|r| r.auto_update).unwrap_or(true);
+                let remote_os = db_rec.and_then(|r| r.remote_os.clone());
+                let remote_arch = db_rec.and_then(|r| r.remote_arch.clone());
+                let remote_bin_path = db_rec.and_then(|r| r.remote_bin_path.clone());
+                let installed_build_id = cached
+                    .and_then(|c| c.daemon_version.clone())
+                    .or_else(|| db_rec.and_then(|r| r.installed_build_id.clone()));
+                let installed_plugin_version = cached
+                    .and_then(|c| c.installed_plugin_version.clone())
+                    .or_else(|| db_rec.and_then(|r| r.installed_plugin_version.clone()));
+                let has_tern = cached
+                    .and_then(|c| c.has_tern)
+                    .or_else(|| db_rec.and_then(|r| r.has_tern));
+                let plugin_linked = cached.map(|c| c.plugin_linked).unwrap_or(false)
+                    || db_rec.map(|r| r.plugin_linked).unwrap_or(false);
+                let install_step = db_rec.and_then(|r| r.install_step.clone());
+                let bot_update_available = enabled
+                    && installed_build_id.as_deref() != Some(crate::version::BUILD_ID);
+                let plugin_update_available = enabled
+                    && local_plugin_version.is_some()
+                    && has_tern.unwrap_or(true)
+                    && !plugin_linked
+                    && installed_plugin_version.as_deref() != local_plugin_version.as_deref();
+                let update_available = bot_update_available || plugin_update_available;
+                let install_state = if !enabled {
+                    RemoteInstallState::Disabled
+                } else if let Some(r) = db_rec {
+                    match r.install_state {
+                        RemoteInstallState::Installing | RemoteInstallState::Updating => {
+                            r.install_state
+                        }
+                        RemoteInstallState::Error => RemoteInstallState::Error,
+                        _ if update_available => RemoteInstallState::Outdated,
+                        RemoteInstallState::Disabled => RemoteInstallState::Installing,
+                        other => other,
                     }
+                } else {
+                    RemoteInstallState::Installing
+                };
+                let host_online =
+                    enabled && tern_connected && cached.map(|c| c.online).unwrap_or(false);
+                let daemon_version = installed_build_id.clone();
+                let last_error = if !enabled {
+                    None
+                } else if !tern_connected {
+                    Some(format!("Tern host state: {}", fh.state))
+                } else if install_state == RemoteInstallState::Error {
+                    db_rec
+                        .and_then(|r| r.last_error.clone())
+                        .or_else(|| cached.and_then(|c| c.last_error.clone()))
+                } else {
+                    cached
+                        .and_then(|c| c.last_error.clone())
+                        .or_else(|| db_rec.and_then(|r| r.last_error.clone()))
+                };
+                hosts.push(HostBotStatus {
+                    host_name: fh.name.clone(),
+                    host_kind: "remote".into(),
+                    address: fh.address.clone(),
+                    transport,
+                    online: host_online,
+                    rtt_ms: fh.rtt_ms,
+                    daemon_version,
+                    max_concurrent_workers: db_rec.map(|r| r.max_concurrent_workers).unwrap_or(4),
+                    active_workers: active_by_host.get(&fh.name).copied().unwrap_or(0),
+                    last_error,
+                    enabled,
+                    auto_update,
+                    install_state,
+                    install_step,
+                    remote_os,
+                    remote_arch,
+                    remote_bin_path,
+                    installed_build_id,
+                    update_available,
+                    installed_plugin_version,
+                    plugin_update_available,
+                });
+                if let Some(c) = cached {
+                    for mut rb in c.bots.clone() {
+                        if !host_online {
+                            rb.status = BotRunStatus::Offline;
+                            rb.chats.clear();
+                            rb.workers.clear();
+                        }
+                        bots.push(rb);
+                    }
+                    if host_online {
+                        items.extend(c.items.clone());
+                        automations.extend(c.automations.clone());
+                    }
+                }
+            }
+
+            // Include previously synced remote hosts that aren't currently in Tern's fleet list as offline.
+            for (name, c) in cache.iter() {
+                if seen_remote.contains(name) {
+                    continue;
+                }
+                let db_rec = db_remotes.get(&name.to_ascii_lowercase());
+                let enabled = db_rec.map(|r| r.enabled).unwrap_or(false);
+                let auto_update = db_rec.map(|r| r.auto_update).unwrap_or(true);
+                let installed_build_id = db_rec
+                    .and_then(|r| r.installed_build_id.clone())
+                    .or_else(|| c.daemon_version.clone());
+                let installed_plugin_version = db_rec
+                    .and_then(|r| r.installed_plugin_version.clone())
+                    .or_else(|| c.installed_plugin_version.clone());
+                let has_tern = db_rec.and_then(|r| r.has_tern).or(c.has_tern);
+                let plugin_linked = db_rec.map(|r| r.plugin_linked).unwrap_or(false)
+                    || c.plugin_linked;
+                let bot_update_available = enabled
+                    && installed_build_id.as_deref() != Some(crate::version::BUILD_ID);
+                let plugin_update_available = enabled
+                    && local_plugin_version.is_some()
+                    && has_tern.unwrap_or(true)
+                    && !plugin_linked
+                    && installed_plugin_version.as_deref() != local_plugin_version.as_deref();
+                let install_state = if !enabled {
+                    RemoteInstallState::Disabled
+                } else {
+                    db_rec
+                        .map(|r| r.install_state)
+                        .unwrap_or(RemoteInstallState::Disabled)
+                };
+                hosts.push(HostBotStatus {
+                    host_name: name.clone(),
+                    host_kind: "remote".into(),
+                    address: c.address.clone(),
+                    transport: c.transport,
+                    online: false,
+                    rtt_ms: c.rtt_ms,
+                    daemon_version: installed_build_id.clone(),
+                    max_concurrent_workers: db_rec.map(|r| r.max_concurrent_workers).unwrap_or(4),
+                    active_workers: 0,
+                    last_error: if enabled {
+                        Some("Host disconnected".into())
+                    } else {
+                        None
+                    },
+                    enabled,
+                    auto_update,
+                    install_state,
+                    install_step: db_rec.and_then(|r| r.install_step.clone()),
+                    remote_os: db_rec.and_then(|r| r.remote_os.clone()),
+                    remote_arch: db_rec.and_then(|r| r.remote_arch.clone()),
+                    remote_bin_path: db_rec.and_then(|r| r.remote_bin_path.clone()),
+                    update_available: bot_update_available || plugin_update_available,
+                    installed_build_id,
+                    installed_plugin_version,
+                    plugin_update_available,
+                });
+                for mut rb in c.bots.clone() {
+                    rb.status = BotRunStatus::Offline;
+                    rb.chats.clear();
+                    rb.workers.clear();
                     bots.push(rb);
                 }
-                if host_online {
-                    items.extend(c.items.clone());
-                    automations.extend(c.automations.clone());
+            }
+        }
+
+        // Overlay live Tern fleet state onto both local and remote bot chats & active workers.
+        let mut pane_live_map: HashMap<u64, (String, String, &FleetPane)> = HashMap::new();
+        for s in &fleet.sessions {
+            let host = if s.host_name.trim().is_empty() {
+                resolved_local.clone()
+            } else {
+                s.host_name.clone()
+            };
+            for t in &s.tabs {
+                for p in &t.panes {
+                    pane_live_map.insert(p.id, (host.clone(), s.name.clone(), p));
+                }
+            }
+        }
+        let fleet_populated = !fleet.sessions.is_empty();
+        let mut live_needs_you: Vec<LiveHarnessNeedsYou> = Vec::new();
+        let mut seen_live_panes: HashSet<u64> = HashSet::new();
+
+        for b in &mut bots {
+            if b.status == BotRunStatus::Offline {
+                continue;
+            }
+            let bot_ref = b.bot_ref();
+            let mut bot_live_waiting_count: u32 = 0;
+            let mut any_chat_working = false;
+            let mut any_chat_waiting = false;
+            let mut any_worker_active = false;
+            let mut any_worker_waiting = false;
+
+            for c in &mut b.chats {
+                if let Some(pid) = c.tern_pane_id {
+                    if let Some((_p_host, sess_name, p)) = pane_live_map.get(&pid) {
+                        if is_pane_working(p) {
+                            c.status = "working".into();
+                            any_chat_working = true;
+                        } else if is_pane_waiting(p) {
+                            c.status = "waiting".into();
+                            any_chat_waiting = true;
+                            if seen_live_panes.insert(pid) {
+                                bot_live_waiting_count += 1;
+                                live_needs_you.push(LiveHarnessNeedsYou {
+                                    id: format!("pane:{pid}"),
+                                    host_name: b.host_name.clone(),
+                                    bot_ref: bot_ref.clone(),
+                                    bot_name: b.name.clone(),
+                                    source_kind: "chat".into(),
+                                    title: if !c.title.trim().is_empty() {
+                                        c.title.clone()
+                                    } else {
+                                        p.title.clone()
+                                    },
+                                    source_id: c.id.clone(),
+                                    session_name: Some(
+                                        c.tern_session_name
+                                            .clone()
+                                            .unwrap_or_else(|| sess_name.clone()),
+                                    ),
+                                    pane_id: pid,
+                                    agent: p
+                                        .agent_kind
+                                        .clone()
+                                        .filter(|s| !s.trim().is_empty())
+                                        .unwrap_or_else(|| c.agent.clone()),
+                                    waiting_kind: effective_waiting_kind(p),
+                                    prompt: p.waiting_prompt.clone().or_else(|| {
+                                        p.subtitle.clone().filter(|s| !s.trim().is_empty())
+                                    }),
+                                    options: p.waiting_options.clone(),
+                                });
+                            }
+                        } else if c.status == "working" || c.status == "waiting" {
+                            c.status = "open".into();
+                        }
+                    } else if fleet_populated {
+                        if c.status == "working" || c.status == "waiting" {
+                            c.status = "open".into();
+                        }
+                    } else {
+                        any_chat_working |= c.status == "working";
+                        any_chat_waiting |= c.status == "waiting";
+                    }
+                } else if c.status == "working" || c.status == "waiting" {
+                    c.status = "open".into();
+                }
+            }
+
+            for w in &mut b.workers {
+                if let Some(pid) = w.tern_pane_id
+                    && let Some((_p_host, sess_name, p)) = pane_live_map.get(&pid)
+                {
+                    if is_pane_waiting(p) {
+                        w.status = "waiting_input".into();
+                        if seen_live_panes.insert(pid) {
+                            bot_live_waiting_count += 1;
+                            live_needs_you.push(LiveHarnessNeedsYou {
+                                id: format!("pane:{pid}"),
+                                host_name: w.host_name.clone(),
+                                bot_ref: bot_ref.clone(),
+                                bot_name: b.name.clone(),
+                                source_kind: "worker".into(),
+                                title: w.title.clone(),
+                                source_id: w.dispatch_id.clone(),
+                                session_name: Some(
+                                    w.tern_session_name
+                                        .clone()
+                                        .unwrap_or_else(|| sess_name.clone()),
+                                ),
+                                pane_id: pid,
+                                agent: p
+                                    .agent_kind
+                                    .clone()
+                                    .filter(|s| !s.trim().is_empty())
+                                    .unwrap_or_else(|| w.agent.clone()),
+                                waiting_kind: effective_waiting_kind(p),
+                                prompt: p.waiting_prompt.clone().or_else(|| {
+                                    p.subtitle.clone().filter(|s| !s.trim().is_empty())
+                                }),
+                                options: p.waiting_options.clone(),
+                            });
+                        }
+                    } else if is_pane_working(p) && w.status == "waiting_input" {
+                        w.status = "running".into();
+                    }
+                }
+                any_worker_active |= matches!(
+                    w.status.as_str(),
+                    "spawning" | "running" | "waiting_reply" | "waiting_input"
+                );
+                any_worker_waiting |=
+                    matches!(w.status.as_str(), "waiting_reply" | "waiting_input");
+            }
+
+            b.needs_you_count = b.needs_you_count.saturating_add(bot_live_waiting_count);
+            if !b.paused {
+                if b.needs_you_count > 0 || any_chat_waiting || any_worker_waiting {
+                    b.status = BotRunStatus::NeedsYou;
+                } else if any_chat_working || any_worker_active {
+                    b.status = BotRunStatus::Working;
+                } else {
+                    b.status = BotRunStatus::Idle;
                 }
             }
         }
 
-        // Include previously synced remote hosts that aren't currently in Tern's fleet list as offline.
-        for (name, c) in cache.iter() {
-            if seen_remote.contains(name) {
-                continue;
-            }
-            let db_rec = db_remotes.get(&name.to_ascii_lowercase());
-            let enabled = db_rec.map(|r| r.enabled).unwrap_or(false);
-            let auto_update = db_rec.map(|r| r.auto_update).unwrap_or(true);
-            let installed_build_id = db_rec
-                .and_then(|r| r.installed_build_id.clone())
-                .or_else(|| c.daemon_version.clone());
-            let install_state = if !enabled {
-                RemoteInstallState::Disabled
-            } else {
-                db_rec
-                    .map(|r| r.install_state)
-                    .unwrap_or(RemoteInstallState::Disabled)
-            };
-            hosts.push(HostBotStatus {
-                host_name: name.clone(),
-                host_kind: "remote".into(),
-                address: c.address.clone(),
-                transport: c.transport,
-                online: false,
-                rtt_ms: c.rtt_ms,
-                daemon_version: installed_build_id.clone(),
-                max_concurrent_workers: db_rec.map(|r| r.max_concurrent_workers).unwrap_or(4),
-                active_workers: 0,
-                last_error: if enabled { Some("Host disconnected".into()) } else { None },
-                enabled,
-                auto_update,
-                install_state,
-                install_step: db_rec.and_then(|r| r.install_step.clone()),
-                remote_os: db_rec.and_then(|r| r.remote_os.clone()),
-                remote_arch: db_rec.and_then(|r| r.remote_arch.clone()),
-                remote_bin_path: db_rec.and_then(|r| r.remote_bin_path.clone()),
-                update_available: enabled
-                    && installed_build_id.as_deref() != Some(crate::version::BUILD_ID),
-                installed_build_id,
-            });
-            for mut rb in c.bots.clone() {
-                rb.status = BotRunStatus::Offline;
-                rb.chats.clear();
-                rb.workers.clear();
-                bots.push(rb);
-            }
-        }
-
-        let needs_you_total: u32 = items
+        let item_needs_you: u32 = items
             .iter()
             .filter(|i| i.status == tern_bot_proto::WorkItemStatus::NeedsYou)
             .count() as u32;
+        let needs_you_total = item_needs_you + live_needs_you.len() as u32;
         let runs = self.engine.db.list_runs(None, None).unwrap_or_default();
         let groups = self.engine.db.list_groups().unwrap_or_default();
         let connectors = self
@@ -464,14 +787,27 @@ impl Hub {
         let bot_worker_active: u32 = bots
             .iter()
             .flat_map(|b| b.workers.iter())
-            .filter(|w| w.status == "spawning" || w.status == "running")
+            .filter(|w| {
+                matches!(
+                    w.status.as_str(),
+                    "spawning" | "running" | "waiting_reply" | "waiting_input"
+                )
+            })
             .count() as u32;
         let active_workers_total = active_dispatches.max(bot_worker_active);
+
+        let automation_defaults = self
+            .engine
+            .db
+            .get_automation_defaults()
+            .unwrap_or_else(|_| AutomationExecConfig::default_global());
+        let agent_catalog = self.catalog_cache.read().unwrap().clone();
 
         BotsSnapshot {
             hosts,
             bots,
             items,
+            live_needs_you,
             runs,
             automations,
             groups,
@@ -480,7 +816,10 @@ impl Hub {
             needs_you_total,
             active_workers_total,
             daemon_connected: true,
+            automation_defaults,
+            agent_catalog,
             local_build_id: Some(crate::version::BUILD_ID.into()),
+            local_plugin_version,
             generated_at: now_unix_ms(),
         }
     }
@@ -657,10 +996,11 @@ impl Hub {
                     entry.online = false;
                     entry.last_error = Some(err.clone());
                 }
+                let target_key = crate::remote_install::combined_target_key();
                 if let Some(rec) = &db_rec
                     && rec.enabled
                     && rec.auto_update
-                    && rec.last_failed_build_id.as_deref() != Some(crate::version::BUILD_ID)
+                    && rec.last_failed_build_id.as_deref() != Some(target_key.as_str())
                     && rec.installed_build_id.as_deref() != Some(crate::version::BUILD_ID)
                     && !self.install_coord.is_in_flight(host_name)
                     && !err.starts_with("host_offline:")
@@ -690,8 +1030,34 @@ impl Hub {
         });
         let r_os = ping_val.get("os").and_then(Value::as_str);
         let r_arch = ping_val.get("arch").and_then(Value::as_str);
+        let remote_plugin_version = ping_val
+            .get("plugin_version")
+            .and_then(Value::as_str)
+            .filter(|s| crate::remote_install::is_valid_plugin_stamp(s))
+            .map(ToString::to_string);
+        let has_tern = ping_val.get("has_tern").and_then(Value::as_bool);
+        let plugin_linked = ping_val
+            .get("plugin_linked")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let local_plugin_version = crate::remote_install::local_plugin_stamp_cached();
+        let target_key = crate::remote_install::combined_target_key();
+        let bot_outdated = remote_build_id.as_deref() != Some(crate::version::BUILD_ID);
+        let plugin_outdated = local_plugin_version.is_some()
+            && has_tern.unwrap_or(true)
+            && !plugin_linked
+            && remote_plugin_version.as_deref() != local_plugin_version.as_deref();
 
-        if remote_build_id.as_deref() != Some(crate::version::BUILD_ID) {
+        if has_tern.is_some() || remote_plugin_version.is_some() || plugin_linked {
+            let _ = self.engine.db.update_remote_host_plugin(
+                host_name,
+                Some(remote_plugin_version.as_deref()),
+                has_tern,
+                Some(plugin_linked),
+            );
+        }
+
+        if bot_outdated || plugin_outdated {
             if !self.install_coord.is_in_flight(host_name) {
                 let _ = self.engine.db.update_remote_host_install(
                     host_name,
@@ -706,7 +1072,7 @@ impl Hub {
                 );
                 if let Some(rec) = &db_rec
                     && rec.auto_update
-                    && rec.last_failed_build_id.as_deref() != Some(crate::version::BUILD_ID)
+                    && rec.last_failed_build_id.as_deref() != Some(target_key.as_str())
                 {
                     spawn_provision_or_update(Arc::clone(self), host_name.to_string(), false);
                 }
@@ -770,6 +1136,11 @@ impl Hub {
                 });
             entry.online = true;
             entry.daemon_version = version;
+            entry.installed_plugin_version = remote_plugin_version;
+            if has_tern.is_some() {
+                entry.has_tern = has_tern;
+            }
+            entry.plugin_linked = plugin_linked;
             entry.bots = bots;
             entry.items = items;
             entry.automations = automations;
@@ -811,18 +1182,25 @@ impl Hub {
                 ) {
                     continue;
                 }
+                let target_key = crate::remote_install::combined_target_key();
                 if rec.install_state == RemoteInstallState::Error
-                    && rec.last_failed_build_id.as_deref() == Some(crate::version::BUILD_ID)
+                    && rec.last_failed_build_id.as_deref() == Some(target_key.as_str())
                 {
                     continue;
                 }
                 let kind = classify_host_transport(h);
+                let local_pver = crate::remote_install::local_plugin_stamp_cached();
+                let plugin_outdated = local_pver.is_some()
+                    && rec.has_tern.unwrap_or(true)
+                    && !rec.plugin_linked
+                    && rec.installed_plugin_version.as_deref() != local_pver.as_deref();
                 if kind == HostTransportKind::Ssh || registered.contains_key(&h.name) {
                     ssh_names.push(h.name.clone());
                 } else if kind == HostTransportKind::TernRelay
                     && rec.auto_update
-                    && rec.installed_build_id.as_deref() != Some(crate::version::BUILD_ID)
-                    && rec.last_failed_build_id.as_deref() != Some(crate::version::BUILD_ID)
+                    && (rec.installed_build_id.as_deref() != Some(crate::version::BUILD_ID)
+                        || plugin_outdated)
+                    && rec.last_failed_build_id.as_deref() != Some(target_key.as_str())
                     && !self.install_coord.is_in_flight(&h.name)
                 {
                     relay_updates.push(h.name.clone());
@@ -880,6 +1258,7 @@ impl Hub {
     }
 
     pub fn update_host(self: &Arc<Self>, host_name: &str, force: bool) -> Result<(), String> {
+        crate::remote_install::invalidate_plugin_stamp_cache();
         self.engine.db.clear_remote_host_failed_build(host_name)?;
         if let Some(rec) = self.engine.db.get_remote_host(host_name)?
             && !rec.enabled
@@ -891,6 +1270,7 @@ impl Hub {
     }
 
     pub fn update_all_enabled_hosts(self: &Arc<Self>, force: bool) -> Vec<String> {
+        crate::remote_install::invalidate_plugin_stamp_cache();
         let snap = self.build_bots_snapshot();
         let mut started = Vec::new();
         for h in snap.hosts {
@@ -942,14 +1322,20 @@ impl Hub {
                         ) {
                             return false;
                         }
+                        let target_key = crate::remote_install::combined_target_key();
                         if rec.install_state == RemoteInstallState::Error
-                            && rec.last_failed_build_id.as_deref()
-                                == Some(crate::version::BUILD_ID)
+                            && rec.last_failed_build_id.as_deref() == Some(target_key.as_str())
                         {
                             return false;
                         }
-                        let outdated =
-                            rec.installed_build_id.as_deref() != Some(crate::version::BUILD_ID);
+                        let local_pver = crate::remote_install::local_plugin_stamp_cached();
+                        let plugin_outdated = local_pver.is_some()
+                            && rec.has_tern.unwrap_or(true)
+                            && !rec.plugin_linked
+                            && rec.installed_plugin_version.as_deref() != local_pver.as_deref();
+                        let outdated = rec.installed_build_id.as_deref()
+                            != Some(crate::version::BUILD_ID)
+                            || plugin_outdated;
                         let unsynced = cache
                             .get(&h.name)
                             .map(|c| c.synced_at == 0 || !c.online)
@@ -978,7 +1364,11 @@ impl Hub {
                     match event.as_str() {
                         "agent_state" => {
                             if let Some(st) = state {
-                                let mapped = if st == "working" { "working" } else { "open" };
+                                let mapped = match st.as_str() {
+                                    "working" => "working",
+                                    "waiting_input" => "waiting",
+                                    _ => "open",
+                                };
                                 let _ = self.engine.db.update_chat_status_by_pane(pid, mapped);
                             }
                         }
@@ -1028,6 +1418,55 @@ impl Hub {
                     }
                 }
             }
+            BridgeToHub::BotUpdateSettings {
+                bot_ref,
+                agent,
+                model,
+                effort,
+                automation_config,
+            } => {
+                if let Ok(br) = tern_bot_proto::BotRef::parse(&bot_ref) {
+                    let mut params = json!({ "slug": br.slug });
+                    if let Some(a) = agent {
+                        params["agent"] = json!(a);
+                    }
+                    if let Some(m) = model {
+                        params["model"] = json!(m);
+                    }
+                    if let Some(e) = effort {
+                        params["effort"] = json!(e);
+                    }
+                    if let Some(ac) = automation_config {
+                        params["automation_config"] = serde_json::to_value(ac).unwrap_or(Value::Null);
+                    }
+                    match self.route_rpc(&br.host, "bots.update", params) {
+                        Ok(_) => {
+                            if !self.is_local_target(&br.host) {
+                                let _ = self.sync_remote_host(&br.host);
+                            }
+                            self.broadcast_snapshot();
+                        }
+                        Err(err) => self.broadcast(HubToBridge::Notice {
+                            level: "error".into(),
+                            title: "Không lưu được cấu hình Bot".into(),
+                            detail: Some(err),
+                        }),
+                    }
+                }
+            }
+            BridgeToHub::BotAutoDefaultsUpdate { config } => {
+                match self.engine.db.set_automation_defaults(&config) {
+                    Ok(_) => self.broadcast_snapshot(),
+                    Err(err) => self.broadcast(HubToBridge::Notice {
+                        level: "error".into(),
+                        title: "Không lưu được cấu hình mặc định".into(),
+                        detail: Some(err),
+                    }),
+                }
+            }
+            BridgeToHub::BotRefreshCatalog => {
+                self.refresh_catalog_async();
+            }
             BridgeToHub::BotTogglePause { bot_ref, paused } => {
                 if let Ok(br) = tern_bot_proto::BotRef::parse(&bot_ref) {
                     let _ = self.route_rpc(
@@ -1062,34 +1501,12 @@ impl Hub {
                             .map_err(|e| format!("decode open chat: {e}"))
                     }) {
                         Ok(prep) => {
-                            let chat_id_opened = prep.chat.id.clone();
-                            let session_name = match &prep.op {
-                                UiCommandOp::OpenBotChat { session_name, .. } => session_name.clone(),
-                                _ => format!("bot:{}", br.slug),
-                            };
-                            match self.execute_ui_command(prep.op, Duration::from_secs(12)) {
-                                Ok(ack) => {
-                                    let _ = self.route_rpc(
-                                        &br.host,
-                                        "bots.bind_chat_pane",
-                                        json!({
-                                            "chat_id": chat_id_opened,
-                                            "pane_id": ack.pane_id,
-                                            "session_name": session_name,
-                                        }),
-                                    );
-                                    if !self.is_local_target(&br.host) {
-                                        let _ = self.sync_remote_host(&br.host);
-                                    }
-                                    self.broadcast_snapshot();
-                                }
-                                Err(err) => {
-                                    self.broadcast(HubToBridge::Notice {
-                                        level: "error".into(),
-                                        title: "Không mở được chat Bot".into(),
-                                        detail: Some(err),
-                                    });
-                                }
+                            if let Err(err) = self.dispatch_prepared_chat(&br.host, prep) {
+                                self.broadcast(HubToBridge::Notice {
+                                    level: "error".into(),
+                                    title: "Không mở được chat Bot".into(),
+                                    detail: Some(err),
+                                });
                             }
                         }
                         Err(err) => {
@@ -1134,7 +1551,8 @@ impl Hub {
                         }),
                     );
                     match res {
-                        Ok(_) => {
+                        Ok(val) => {
+                            self.deliver_item_answer_to_harness(&br.host, &val);
                             if !self.is_local_target(&br.host) {
                                 let _ = self.sync_remote_host(&br.host);
                             }
@@ -1148,6 +1566,32 @@ impl Hub {
                             });
                         }
                     }
+                }
+            }
+            BridgeToHub::BotReplyPane {
+                host: _,
+                pane_id,
+                text,
+                use_agent_ask,
+            } => {
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    return;
+                }
+                match self.execute_ui_command(
+                    UiCommandOp::SendToPane {
+                        pane_id,
+                        text: trimmed.to_string(),
+                        use_agent_ask,
+                    },
+                    Duration::from_secs(10),
+                ) {
+                    Ok(_) => self.broadcast_snapshot(),
+                    Err(err) => self.broadcast(HubToBridge::Notice {
+                        level: "error".into(),
+                        title: "Không gửi được phản hồi vào pane".into(),
+                        detail: Some(err),
+                    }),
                 }
             }
             BridgeToHub::BotDelete {
@@ -1314,6 +1758,7 @@ impl Hub {
                 trigger_spec,
                 prompt,
                 target_chat_mode,
+                exec_config,
             } => {
                 if let Ok(br) = tern_bot_proto::BotRef::parse(&bot_ref) {
                     let res = self.route_rpc(
@@ -1326,6 +1771,7 @@ impl Hub {
                             "trigger_spec": trigger_spec,
                             "prompt": prompt,
                             "target_chat_mode": target_chat_mode,
+                            "exec_config": exec_config,
                         }),
                     );
                     match res {
@@ -1352,6 +1798,7 @@ impl Hub {
                 prompt,
                 target_chat_mode,
                 enabled,
+                exec_config,
             } => {
                 if let Ok(br) = tern_bot_proto::BotRef::parse(&bot_ref) {
                     let mut params = json!({
@@ -1366,6 +1813,9 @@ impl Hub {
                     }
                     if let Some(en) = enabled {
                         params["enabled"] = json!(en);
+                    }
+                    if let Some(ec) = exec_config {
+                        params["exec_config"] = serde_json::to_value(ec).unwrap_or(Value::Null);
                     }
                     match self.route_rpc(&br.host, "auto.update", params) {
                         Ok(_) => {
@@ -1666,12 +2116,22 @@ impl Hub {
             "dsp_{}",
             &uuid::Uuid::new_v4().simple().to_string()[..12]
         );
-        let agent = params
-            .get("agent")
+        let execution_mode = params
+            .get("mode")
             .and_then(Value::as_str)
-            .or(task.agent.as_deref())
-            .unwrap_or("omp")
+            .unwrap_or("tern_pane")
             .to_string();
+        let explicit_agent = params.get("agent").and_then(Value::as_str);
+        let explicit_model = params
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let explicit_effort = params
+            .get("effort")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let wt_mode = params
             .get("worktree")
             .and_then(Value::as_str)
@@ -1695,14 +2155,14 @@ impl Hub {
             None => None,
         };
         // A retry keeps working in the workspace of the dispatch it retries, as local starts do.
-        let (work_cwd, wt_path, branch) = if let Some(prev) = reuse_prev {
-            if params.get("model").and_then(Value::as_str).is_some() {
-                return Err("cannot_override_model_on_reused_terminal: omit --model when reusing dispatch".into());
+        let (work_cwd, wt_path, branch) = if let Some(prev) = &reuse_prev {
+            if explicit_model.is_some() || explicit_effort.is_some() {
+                return Err("cannot_override_model_on_reused_terminal: omit --model/--effort when reusing dispatch".into());
             }
             (
                 prev.worktree_path.clone().unwrap_or(base_cwd),
-                prev.worktree_path,
-                prev.git_branch,
+                prev.worktree_path.clone(),
+                prev.git_branch.clone(),
             )
         } else if wt_mode == "new" {
             let wt_res = self.route_rpc(
@@ -1721,6 +2181,36 @@ impl Hub {
             (wtp.clone().unwrap_or(base_cwd), wtp, br)
         } else {
             (base_cwd, None, None)
+        };
+
+        let (agent, model, effort) = if let Some(prev) = &reuse_prev {
+            (prev.agent.clone(), prev.model.clone(), prev.effort.clone())
+        } else if let Some(bot) = self
+            .engine
+            .db
+            .list_bot_records()
+            .ok()
+            .and_then(|v| v.into_iter().find(|b| b.id == run.bot_id))
+        {
+            self.engine.resolve_worker_exec_profile(
+                &run,
+                &bot,
+                task.agent.as_deref(),
+                explicit_agent,
+                explicit_model,
+                explicit_effort,
+            )?
+        } else {
+            let a = explicit_agent
+                .or(task.agent.as_deref())
+                .or(run.worker_agent.as_deref())
+                .unwrap_or("omp")
+                .to_string();
+            (
+                a,
+                explicit_model.map(ToString::to_string),
+                explicit_effort.map(ToString::to_string),
+            )
         };
 
         let prompt_res = self
@@ -1756,11 +2246,6 @@ impl Hub {
             });
 
         let sess_name = format!("orch:{}", run.id);
-        let execution_mode = params
-            .get("mode")
-            .and_then(Value::as_str)
-            .unwrap_or("tern_pane")
-            .to_string();
         let dispatch = self.engine.db.create_dispatch(NewDispatchInput {
             id: dispatch_id.clone(),
             run_id: run.id.clone(),
@@ -1773,26 +2258,50 @@ impl Hub {
             ownership: "remote".into(),
             remote_dispatch_id: None,
             agent: agent.clone(),
+            model: model.clone(),
+            effort: effort.clone(),
             execution_mode: execution_mode.clone(),
             tern_session_name: Some(sess_name.clone()),
             tern_pane_id: None,
             worktree_path: wt_path,
             git_branch: branch,
-            prompt_file,
+            prompt_file: prompt_file.clone(),
         })?;
 
         if !no_wait_ui && self.has_bridge_subscriber() {
+            let launch = crate::adapters::build_worker_launch_spec(
+                &agent,
+                model.as_deref(),
+                effort.as_deref(),
+                None,
+                Path::new(&work_cwd),
+                Path::new(prompt_file.as_deref().unwrap_or("")),
+                &self.engine.paths.root,
+                &run.id,
+                &task.id,
+                &dispatch_id,
+                &execution_mode,
+                Some(initial_prompt.clone()),
+            );
+            let worker_tab_title = if task.title.trim().is_empty() {
+                format!("Worker: {}", dispatch_id)
+            } else {
+                format!("Worker: {}", task.title.trim())
+            };
+            let mut remote_env = launch.env;
+            remote_env.remove("TERN_BOT_DATA_DIR");
             let ack = match self.execute_ui_command(
                 UiCommandOp::SpawnWorkerPane {
                     host: target_host,
                     session_name: sess_name.clone(),
                     cwd: work_cwd,
-                    program: agent.clone(),
-                    args: vec![],
-                    env: HashMap::new(),
-                    use_tern_native_agent: agent == "omp" && execution_mode != "headless",
-                    initial_prompt: Some(initial_prompt),
+                    program: launch.program,
+                    args: launch.args,
+                    env: remote_env,
+                    use_tern_native_agent: launch.use_tern_native_agent,
+                    initial_prompt: launch.initial_prompt,
                     focus: params.get("focus").and_then(Value::as_bool).unwrap_or(false),
+                    tab_title: Some(worker_tab_title),
                 },
                 Duration::from_secs(18),
             ) {
@@ -1950,6 +2459,19 @@ impl Hub {
             "hub.snapshot" => {
                 let snap = self.build_bots_snapshot();
                 RpcResponse::ok(id, serde_json::to_value(snap).unwrap_or_default())
+            }
+            "hub.models" => {
+                let refresh = req
+                    .params
+                    .get("refresh")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let catalog = if refresh {
+                    self.refresh_catalog_sync()
+                } else {
+                    self.catalog_cache.read().unwrap().clone()
+                };
+                RpcResponse::ok(id, json!({ "catalog": catalog }))
             }
             "hub.fleet" => {
                 let fleet = self.fleet_snapshot();
@@ -2174,6 +2696,7 @@ impl Hub {
                     id,
                     json!({
                         "local_build_id": snap.local_build_id,
+                        "local_plugin_version": snap.local_plugin_version,
                         "hosts": snap.hosts,
                     }),
                 )
@@ -2236,6 +2759,9 @@ impl Hub {
                     .unwrap_or(Value::Object(Default::default()));
                 match self.route_rpc(host, inner_method, inner_params) {
                     Ok(v) => {
+                        if inner_method == "items.answer" {
+                            self.deliver_item_answer_to_harness(host, &v);
+                        }
                         let mutating = matches!(
                             inner_method,
                             "bots.create"
@@ -2259,6 +2785,8 @@ impl Hub {
                                 | "auto.update"
                                 | "auto.toggle"
                                 | "auto.delete"
+                                | "auto.defaults_set"
+                                | "auto.report"
                                 | "groups.create"
                                 | "groups.add_member"
                                 | "groups.remove_member"
@@ -2296,4 +2824,31 @@ impl Hub {
             }
         }
     }
+}
+
+fn is_pane_working(p: &FleetPane) -> bool {
+    p.busy
+        || p.agent_state.as_deref() == Some("working")
+        || p.status.as_deref() == Some("working")
+}
+
+fn is_pane_waiting(p: &FleetPane) -> bool {
+    !is_pane_working(p)
+        && (p.status.as_deref() == Some("waiting")
+            || p.plan_pending
+            || (p.status.is_none() && p.agent_state.as_deref() == Some("waiting_input")))
+}
+
+fn effective_waiting_kind(p: &FleetPane) -> String {
+    p.waiting_kind
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| {
+            if p.plan_pending {
+                "plan".into()
+            } else {
+                "input".into()
+            }
+        })
 }

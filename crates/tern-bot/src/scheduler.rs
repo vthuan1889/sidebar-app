@@ -5,8 +5,9 @@ use std::time::Duration;
 
 use chrono::Local;
 use serde_json::Value;
-use tern_bot_proto::AutomationSummary;
+use tern_bot_proto::{AutomationSummary, resolve_automation_exec_config};
 
+use crate::adapters::LaunchOverrides;
 use crate::cron::{next_cron_run_ms, parse_duration_ms};
 use crate::db::Db;
 use crate::db::bots::BotRecord;
@@ -250,8 +251,13 @@ fn run_automation(
         return Ok("skipped_paused".into());
     }
 
+    let init_chat_id = if auto.target_chat_mode == "new" {
+        None
+    } else {
+        rec.home_chat_id.as_deref()
+    };
     let Some(run_rec) =
-        db.insert_automation_run(&auto.id, "running", rec.home_chat_id.as_deref(), None)?
+        db.insert_automation_run(&auto.id, "running", init_chat_id, None)?
     else {
         return if scheduled {
             Ok("skipped_running".into())
@@ -270,7 +276,7 @@ fn run_automation(
     let exec_res = if looked_recently {
         Ok(("skipped".into(), "skipped: looked within the last hour".into()))
     } else {
-        run_body(hub, state, auto, &rec)
+        run_body(hub, state, auto, &rec, &run_rec.id)
     };
 
     match auto.trigger_kind.as_str() {
@@ -311,6 +317,7 @@ fn run_body(
     state: &Mutex<SchedulerState>,
     auto: &AutomationSummary,
     rec: &BotRecord,
+    arun_id: &str,
 ) -> Result<(String, String), String> {
     match auto.trigger_kind.as_str() {
         "memory_upkeep" => {
@@ -324,6 +331,11 @@ fn run_body(
             if unchanged {
                 return Ok(("quiet".into(), BOT_QUIET_MARKER.into()));
             }
+            let prompt_body = if auto.prompt.trim().is_empty() {
+                digest.clone()
+            } else {
+                format!("{digest}\nPrompt: {}", auto.prompt)
+            };
             hub.engine.db.send_mail(NewMailInput {
                 from_addr: format!("auto:{}", auto.id),
                 to_addr: format!("bot:{}", auto.bot_ref),
@@ -333,11 +345,12 @@ fn run_body(
                 item_id: auto.linked_item_id,
                 msg_type: "automation".into(),
                 subject: format!("Look-Around: {}", auto.name),
-                body: format!("{digest}\nPrompt: {}", auto.prompt),
+                body: prompt_body.clone(),
                 payload_json: None,
                 reply_to_id: None,
             })?;
             state.lock().unwrap().look_around_fps.insert(auto.id.clone(), fp);
+            dispatch_automation_execution(hub, auto, rec, arun_id, &prompt_body)?;
             Ok(("succeeded".into(), digest))
         }
         _ => {
@@ -359,10 +372,148 @@ fn run_body(
                 payload_json: None,
                 reply_to_id: None,
             })?;
-            nudge_home_pane(hub, rec, auto.target_chat_mode == "new", &auto.name, &body);
+            dispatch_automation_execution(hub, auto, rec, arun_id, &body)?;
             Ok(("succeeded".into(), body))
         }
     }
+}
+
+fn dispatch_automation_execution(
+    hub: &Arc<Hub>,
+    auto: &AutomationSummary,
+    rec: &BotRecord,
+    arun_id: &str,
+    body: &str,
+) -> Result<(), String> {
+    let db = &hub.engine.db;
+    let defaults = db.get_automation_defaults()?;
+    let resolved = resolve_automation_exec_config(
+        &defaults,
+        &rec.base_profile(),
+        &rec.automation_config,
+        &auto.exec_config,
+    );
+
+    if auto.target_chat_mode == "new" {
+        let time_tag = Local::now().format("%H:%M");
+        let chat_title = format!("Auto: {} ({time_tag})", auto.name);
+        let run_cwd = rec
+            .default_cwd
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                hub.engine
+                    .paths
+                    .bot_home(&rec.slug)
+                    .to_string_lossy()
+                    .to_string()
+            });
+        let orch_run = if resolved.swarm_enabled {
+            Some(db.create_run_with_worker_profile(
+                &rec.id,
+                None,
+                &auto.name,
+                &run_cwd,
+                Some(&resolved.worker.agent),
+                resolved.worker.model.as_deref(),
+                resolved.worker.effort.as_deref(),
+            )?)
+        } else {
+            None
+        };
+        let orch_run_id = orch_run.as_ref().map(|r| r.id.clone());
+
+        let chat = db.create_chat(
+            &rec.id,
+            "automation",
+            &chat_title,
+            &resolved.coordinator.agent,
+            Some(format!("bot:{}", rec.slug)),
+        )?;
+        if let Some(rid) = &orch_run_id {
+            let _ = db.set_run_origin_chat(rid, &chat.id);
+        }
+        db.update_automation_run_links(arun_id, Some(&chat.id), orch_run_id.as_deref())?;
+
+        let omp_overlay = if resolved.coordinator.agent.eq_ignore_ascii_case("omp")
+            && resolved.worker.agent.eq_ignore_ascii_case("omp")
+        {
+            hub.engine.write_omp_swarm_config_overlay(
+                &rec.slug,
+                arun_id,
+                resolved.worker.model.as_deref(),
+                resolved.worker.effort.as_deref(),
+            )?
+        } else {
+            None
+        };
+
+        let (_, initial_prompt) = hub.engine.write_automation_prompt_file(
+            rec,
+            auto,
+            arun_id,
+            &chat.id,
+            orch_run_id.as_deref(),
+            &resolved,
+            body,
+        )?;
+
+        let overrides = LaunchOverrides {
+            agent: Some(resolved.coordinator.agent.clone()),
+            model: resolved.coordinator.model.clone(),
+            effort: resolved.coordinator.effort.clone(),
+            omp_config_file: omp_overlay,
+            skip_permissions: true,
+        };
+        let prep = hub.engine.prepare_open_chat_with_options(
+            &rec.slug,
+            Some(&chat.id),
+            false,
+            "automation",
+            Some(&chat_title),
+            Some(initial_prompt),
+            false,
+            overrides,
+            Some(chat_title.clone()),
+        )?;
+
+        if hub.has_bridge_subscriber() {
+            let host = if rec.host_name == "local" {
+                hub.engine.local_host_name()
+            } else {
+                rec.host_name.clone()
+            };
+            hub.dispatch_prepared_chat(&host, prep)?;
+        }
+        return Ok(());
+    }
+
+    // Legacy "home" mode: nudge existing Home Chat pane (or open it if not running yet).
+    if hub.has_bridge_subscriber()
+        && let Ok(prep) = hub.engine.prepare_open_chat_with_options(
+            &rec.slug,
+            rec.home_chat_id.as_deref(),
+            false,
+            "home",
+            Some(&auto.name),
+            Some(body.to_string()),
+            false,
+            LaunchOverrides::default(),
+            None,
+        )
+    {
+        if let Some(pid) = prep.chat.tern_pane_id {
+            let _ = hub.push_bot_turn(&rec.slug, &prep.chat.id, pid, body, true, Duration::from_secs(6));
+        } else {
+            let host = if rec.host_name == "local" {
+                hub.engine.local_host_name()
+            } else {
+                rec.host_name.clone()
+            };
+            let _ = hub.dispatch_prepared_chat(&host, prep);
+        }
+    }
+    Ok(())
 }
 
 /// If the bot's chat pane is open in a Tern window, types the message into it too.
@@ -378,7 +529,7 @@ fn nudge_home_pane(hub: &Hub, rec: &BotRecord, new_chat: bool, title: &str, body
         )
         && let Some(pid) = prep.chat.tern_pane_id
     {
-        hub.push_bot_turn(&rec.slug, &prep.chat.id, pid, body, Duration::from_secs(6));
+        let _ = hub.push_bot_turn(&rec.slug, &prep.chat.id, pid, body, true, Duration::from_secs(6));
     }
 }
 

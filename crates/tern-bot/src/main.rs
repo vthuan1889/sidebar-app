@@ -107,6 +107,22 @@ enum Commands {
         purpose: Option<String>,
         #[arg(long)]
         role: Option<String>,
+        #[arg(long)]
+        auto_coord_agent: Option<String>,
+        #[arg(long)]
+        auto_coord_model: Option<String>,
+        #[arg(long)]
+        auto_coord_effort: Option<String>,
+        #[arg(long)]
+        auto_worker_agent: Option<String>,
+        #[arg(long)]
+        auto_worker_model: Option<String>,
+        #[arg(long)]
+        auto_worker_effort: Option<String>,
+        #[arg(long)]
+        auto_swarm: Option<bool>,
+        #[arg(long)]
+        clear_auto_override: bool,
     },
     /// Pause a bot
     Pause { bot: String },
@@ -188,8 +204,15 @@ enum Commands {
         #[command(subcommand)]
         sub: HostCommands,
     },
+    /// Discover available AI agents, models, and effort options
+    Models {
+        #[arg(long)]
+        refresh: bool,
+    },
     /// Print deterministic source BUILD_ID
     BuildId,
+    /// Print deterministic sidebar-app plugin stamp (<version>+<hash>)
+    PluginStamp,
 }
 
 #[derive(Subcommand)]
@@ -345,6 +368,8 @@ enum WorkerCommands {
         agent: Option<String>,
         #[arg(long)]
         model: Option<String>,
+        #[arg(long)]
+        effort: Option<String>,
         #[arg(long, value_parser = non_blank_value)]
         repo: Option<String>,
         #[arg(long, value_parser = non_blank_value)]
@@ -466,6 +491,47 @@ enum MailCommands {
     },
 }
 
+#[derive(clap::Args, Debug, Clone, Default)]
+struct AutoExecArgs {
+    #[arg(long)]
+    coord_agent: Option<String>,
+    #[arg(long)]
+    coord_model: Option<String>,
+    #[arg(long)]
+    coord_effort: Option<String>,
+    #[arg(long)]
+    worker_agent: Option<String>,
+    #[arg(long)]
+    worker_model: Option<String>,
+    #[arg(long)]
+    worker_effort: Option<String>,
+    #[arg(long)]
+    swarm: Option<bool>,
+}
+
+impl AutoExecArgs {
+    fn has_any(&self) -> bool {
+        self.coord_agent.is_some()
+            || self.coord_model.is_some()
+            || self.coord_effort.is_some()
+            || self.worker_agent.is_some()
+            || self.worker_model.is_some()
+            || self.worker_effort.is_some()
+            || self.swarm.is_some()
+    }
+}
+
+#[derive(Subcommand)]
+enum AutoDefaultsCommands {
+    Show,
+    Set {
+        #[command(flatten)]
+        exec: AutoExecArgs,
+        #[arg(long)]
+        reset: bool,
+    },
+}
+
 #[derive(Subcommand)]
 enum AutoCommands {
     Add {
@@ -487,13 +553,15 @@ enum AutoCommands {
         memory_upkeep: bool,
         #[arg(long, default_value = "")]
         prompt: String,
-        #[arg(long, default_value = "home")]
+        #[arg(long, default_value = "new")]
         chat: String,
         #[arg(long)]
         expires_in: Option<String>,
         /// Work Item this automation wakes the bot for (keeps the item open until it ends).
         #[arg(long)]
         item: Option<i64>,
+        #[command(flatten)]
+        exec: AutoExecArgs,
     },
     #[command(visible_alias = "update")]
     Edit {
@@ -524,6 +592,22 @@ enum AutoCommands {
         clear_expires: bool,
         #[arg(long)]
         item: Option<i64>,
+        #[command(flatten)]
+        exec: AutoExecArgs,
+        #[arg(long)]
+        clear_exec_override: bool,
+    },
+    Defaults {
+        #[command(subcommand)]
+        sub: AutoDefaultsCommands,
+    },
+    Report {
+        #[arg(long)]
+        run: String,
+        #[arg(long, default_value = "succeeded")]
+        status: String,
+        #[arg(long, default_value = "")]
+        summary: String,
     },
     List {
         #[arg(long)]
@@ -757,6 +841,37 @@ fn main() {
         }
         std::process::exit(exit_code);
     }
+}
+
+fn env_chat_and_pane() -> (Option<String>, Option<u64>) {
+    let chat_id = std::env::var("TERN_BOT_CHAT_ID")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let pane_id = std::env::var("TERN_PANE")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok());
+    (chat_id, pane_id)
+}
+
+fn resolve_dispatch_id_from_env(paths: &Paths, explicit: Option<String>) -> Option<String> {
+    if let Some(d) = explicit.filter(|s| !s.trim().is_empty()) {
+        return Some(d);
+    }
+    if let Ok(d) = std::env::var("TERN_BOT_DISPATCH_ID")
+        && !d.trim().is_empty()
+    {
+        return Some(d);
+    }
+    let pid = std::env::var("TERN_PANE")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())?;
+    let res = call_host_or_local(paths, "local", "workers.resolve_pane", json!({ "pane_id": pid })).ok()?;
+    res.get("dispatch")
+        .and_then(|d| d.get("id"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(ToString::to_string)
 }
 
 fn call_host_or_local(
@@ -1004,6 +1119,14 @@ fn run(cli: Cli) -> Result<(), String> {
             effort,
             purpose,
             role,
+            auto_coord_agent,
+            auto_coord_model,
+            auto_coord_effort,
+            auto_worker_agent,
+            auto_worker_model,
+            auto_worker_effort,
+            auto_swarm,
+            clear_auto_override,
         } => {
             let br = BotRef::parse(&bot)?;
             let mut params = serde_json::Map::new();
@@ -1022,6 +1145,31 @@ fn run(cli: Cli) -> Result<(), String> {
             }
             if let Some(r) = role {
                 params.insert("role".into(), json!(r));
+            }
+            let auto_exec = AutoExecArgs {
+                coord_agent: auto_coord_agent,
+                coord_model: auto_coord_model,
+                coord_effort: auto_coord_effort,
+                worker_agent: auto_worker_agent,
+                worker_model: auto_worker_model,
+                worker_effort: auto_worker_effort,
+                swarm: auto_swarm,
+            };
+            if clear_auto_override {
+                params.insert("automation_config".into(), Value::Null);
+            } else if auto_exec.has_any() {
+                let existing = call_host_or_local(
+                    &paths,
+                    &br.host,
+                    "bots.show",
+                    json!({ "slug": br.slug }),
+                )?;
+                let base = serde_json::from_value::<tern_bot_proto::AutomationExecConfig>(
+                    existing["bot"]["automation_config"].clone(),
+                )
+                .unwrap_or_default();
+                let merged = merge_auto_exec_config(base, &auto_exec);
+                params.insert("automation_config".into(), json!(merged));
             }
             let res =
                 call_host_or_local(&paths, &br.host, "bots.update", Value::Object(params))?;
@@ -1282,6 +1430,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 status,
             } => {
                 let br = BotRef::parse(&bot)?;
+                let (origin_chat_id, pane_id) = env_chat_and_pane();
                 let res = call_host_or_local(
                     &paths,
                     &br.host,
@@ -1292,6 +1441,8 @@ fn run(cli: Cli) -> Result<(), String> {
                         "description": description,
                         "done_means": done_means,
                         "status": status,
+                        "origin_chat_id": origin_chat_id,
+                        "pane_id": pane_id,
                     }),
                 )?;
                 let out = json!({ "ok": true, "item": res["item"] });
@@ -1371,6 +1522,7 @@ fn run(cli: Cli) -> Result<(), String> {
                         }
                     })
                     .collect();
+                let (origin_chat_id, pane_id) = env_chat_and_pane();
                 let res = call_host_or_local(
                     &paths,
                     &host,
@@ -1390,6 +1542,8 @@ fn run(cli: Cli) -> Result<(), String> {
                         "multi": multi,
                         "force": force,
                         "reason": reason,
+                        "origin_chat_id": origin_chat_id,
+                        "pane_id": pane_id,
                     }),
                 )?;
                 let out = json!({ "ok": true, "item": res["item"] });
@@ -1627,6 +1781,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 host,
                 agent,
                 model,
+                effort,
                 repo,
                 worktree,
                 mode,
@@ -1648,6 +1803,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     "host": host,
                     "agent": agent,
                     "model": model,
+                    "effort": effort,
                     "repo_path": repo,
                     "worktree": worktree,
                     "mode": mode,
@@ -1851,7 +2007,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 resume,
                 escalate_item,
             } => {
-                let did = dispatch_id.or_else(|| std::env::var("TERN_BOT_DISPATCH_ID").ok());
+                let did = resolve_dispatch_id_from_env(&paths, dispatch_id);
                 let from_addr = from
                     .or_else(|| did.as_ref().map(|d| format!("dispatch:{d}")))
                     .unwrap_or_else(|| "worker".into());
@@ -1971,8 +2127,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 body,
                 files,
             } => {
-                let did = dispatch_id
-                    .or_else(|| std::env::var("TERN_BOT_DISPATCH_ID").ok())
+                let did = resolve_dispatch_id_from_env(&paths, dispatch_id)
                     .ok_or_else(|| "invalid_params: missing --dispatch-id".to_string())?;
                 let files_vec: Option<Vec<String>> = files.map(|f| {
                     f.split(',')
@@ -2017,6 +2172,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 chat,
                 expires_in,
                 item,
+                exec,
             } => {
                 let br = BotRef::parse(&bot)?;
                 let (trigger_kind, trigger_spec) = if memory_upkeep {
@@ -2034,20 +2190,24 @@ fn run(cli: Cli) -> Result<(), String> {
                 } else {
                     return Err("invalid_params: specify --cron, --every, --in, --event, --look-around, or --memory-upkeep".into());
                 };
+                let mut payload = json!({
+                    "slug": br.slug,
+                    "name": name,
+                    "trigger_kind": trigger_kind,
+                    "trigger_spec": trigger_spec,
+                    "prompt": prompt,
+                    "target_chat_mode": chat,
+                    "expires_in": expires_in,
+                    "linked_item_id": item,
+                });
+                if exec.has_any() {
+                    payload["exec_config"] = json!(merge_auto_exec_config(Default::default(), &exec));
+                }
                 let res = call_host_or_local(
                     &paths,
                     &br.host,
                     "auto.create",
-                    json!({
-                        "slug": br.slug,
-                        "name": name,
-                        "trigger_kind": trigger_kind,
-                        "trigger_spec": trigger_spec,
-                        "prompt": prompt,
-                        "target_chat_mode": chat,
-                        "expires_in": expires_in,
-                        "linked_item_id": item,
-                    }),
+                    payload,
                 )?;
                 let out = json!({ "ok": true, "automation": res["automation"] });
                 print_val(&out, cli.json, || {
@@ -2074,6 +2234,8 @@ fn run(cli: Cli) -> Result<(), String> {
                 expires_in,
                 clear_expires,
                 item,
+                exec,
+                clear_exec_override,
             } => {
                 let host = if let Some(b) = bot {
                     BotRef::parse(&b)?.host
@@ -2123,9 +2285,70 @@ fn run(cli: Cli) -> Result<(), String> {
                 if let Some(it) = item {
                     params["linked_item_id"] = json!(it);
                 }
+                if clear_exec_override {
+                    params["exec_config"] = Value::Null;
+                } else if exec.has_any() {
+                    let cur = call_host_or_local(&paths, &host, "auto.list", json!({}))?;
+                    let base = cur["automations"]
+                        .as_array()
+                        .and_then(|arr| arr.iter().find(|a| a["id"].as_str() == Some(id.as_str())))
+                        .and_then(|a| serde_json::from_value::<tern_bot_proto::AutomationExecConfig>(a["exec_config"].clone()).ok())
+                        .unwrap_or_default();
+                    params["exec_config"] = json!(merge_auto_exec_config(base, &exec));
+                }
                 let res = call_host_or_local(&paths, &host, "auto.update", params)?;
                 let out = json!({ "ok": true, "automation": res["automation"] });
                 print_val(&out, cli.json, || format!("Updated automation {id}"));
+                Ok(())
+            }
+            AutoCommands::Defaults { sub } => match sub {
+                AutoDefaultsCommands::Show => {
+                    let res = call_host_or_local(&paths, "local", "auto.defaults_get", json!({}))?;
+                    let out = json!({ "ok": true, "defaults": res["defaults"] });
+                    print_val(&out, cli.json, || {
+                        serde_json::to_string_pretty(&out["defaults"]).unwrap_or_default()
+                    });
+                    Ok(())
+                }
+                AutoDefaultsCommands::Set { exec, reset } => {
+                    let next_cfg = if reset {
+                        tern_bot_proto::AutomationExecConfig::default()
+                    } else {
+                        let cur = call_host_or_local(&paths, "local", "auto.defaults_get", json!({}))?;
+                        let base = serde_json::from_value::<tern_bot_proto::AutomationExecConfig>(
+                            cur["defaults"].clone(),
+                        )
+                        .unwrap_or_default();
+                        merge_auto_exec_config(base, &exec)
+                    };
+                    let res = call_host_or_local(
+                        &paths,
+                        "local",
+                        "auto.defaults_set",
+                        json!({ "config": next_cfg }),
+                    )?;
+                    let out = json!({ "ok": true, "defaults": res["defaults"] });
+                    print_val(&out, cli.json, || {
+                        serde_json::to_string_pretty(&out["defaults"]).unwrap_or_default()
+                    });
+                    Ok(())
+                }
+            },
+            AutoCommands::Report { run, status, summary } => {
+                let res = call_host_or_local(
+                    &paths,
+                    "local",
+                    "auto.report",
+                    json!({ "run_id": run, "status": status, "summary": summary }),
+                )?;
+                let out = json!({ "ok": true, "run": res["run"] });
+                print_val(&out, cli.json, || {
+                    format!(
+                        "Reported automation run {} as {}",
+                        out["run"]["id"].as_str().unwrap_or(""),
+                        out["run"]["status"].as_str().unwrap_or("")
+                    )
+                });
                 Ok(())
             }
             AutoCommands::List { bot } => {
@@ -2478,6 +2701,19 @@ fn run(cli: Cli) -> Result<(), String> {
                 Ok(())
             }
         },
+        Commands::Models { refresh } => {
+            let catalog = if read_daemon_endpoint(&paths).is_some() {
+                let res = call_daemon_rpc(&paths, "hub.models", json!({ "refresh": refresh }))?;
+                res["catalog"].clone()
+            } else {
+                json!(tern_bot::catalog::discover_agent_catalog())
+            };
+            let out = json!({ "ok": true, "catalog": catalog });
+            print_val(&out, cli.json, || {
+                serde_json::to_string_pretty(&out["catalog"]).unwrap_or_default()
+            });
+            Ok(())
+        }
         Commands::BuildId => {
             let out = json!({
                 "ok": true,
@@ -2489,6 +2725,19 @@ fn run(cli: Cli) -> Result<(), String> {
             print_val(&out, cli.json, || tern_bot::version::BUILD_ID.to_string());
             Ok(())
         }
+        Commands::PluginStamp => {
+            tern_bot::remote_install::invalidate_plugin_stamp_cache();
+            let stamp = tern_bot::remote_install::local_plugin_stamp_cached()
+                .ok_or_else(|| "sidebar-app plugin directory not found".to_string())?;
+            let out = json!({
+                "ok": true,
+                "plugin_id": tern_bot::remote_install::PLUGIN_ID,
+                "version": tern_bot::remote_install::plugin_semver(&stamp),
+                "stamp": stamp,
+            });
+            print_val(&out, cli.json, || stamp.clone());
+            Ok(())
+        }
         Commands::Host { sub } => match sub {
             HostCommands::Ls => {
                 let res = call_daemon_rpc(&paths, "hosts.list", json!({}))
@@ -2496,12 +2745,14 @@ fn run(cli: Cli) -> Result<(), String> {
                         let eng = LocalEngine::open(paths.clone())?;
                         Ok(json!({
                             "local_build_id": tern_bot::version::BUILD_ID,
+                            "local_plugin_version": tern_bot::remote_install::local_plugin_stamp_cached(),
                             "hosts": eng.db.list_remote_hosts()?,
                         }))
                     })?;
                 let out = json!({
                     "ok": true,
                     "local_build_id": res["local_build_id"],
+                    "local_plugin_version": res["local_plugin_version"],
                     "hosts": res["hosts"],
                 });
                 print_val(&out, cli.json, || {
@@ -2553,6 +2804,59 @@ fn run(cli: Cli) -> Result<(), String> {
             }
         },
     }
+}
+
+fn merge_auto_exec_config(
+    mut cfg: tern_bot_proto::AutomationExecConfig,
+    args: &AutoExecArgs,
+) -> tern_bot_proto::AutomationExecConfig {
+    let merge_profile = |p: &mut tern_bot_proto::AgentModelProfile,
+                             agent: &Option<String>,
+                             model: &Option<String>,
+                             effort: &Option<String>| {
+        if let Some(a) = agent {
+            let next_a = if a.is_empty() || a == "inherit" {
+                None
+            } else {
+                Some(a.clone())
+            };
+            if p.agent != next_a {
+                p.model = None;
+                p.effort = None;
+            }
+            p.agent = next_a;
+        }
+        if let Some(m) = model {
+            p.model = if m.is_empty() || m == "inherit" {
+                None
+            } else {
+                Some(m.clone())
+            };
+        }
+        if let Some(e) = effort {
+            p.effort = if e.is_empty() || e == "inherit" {
+                None
+            } else {
+                Some(e.clone())
+            };
+        }
+    };
+    merge_profile(
+        &mut cfg.coordinator,
+        &args.coord_agent,
+        &args.coord_model,
+        &args.coord_effort,
+    );
+    merge_profile(
+        &mut cfg.worker,
+        &args.worker_agent,
+        &args.worker_model,
+        &args.worker_effort,
+    );
+    if let Some(sw) = args.swarm {
+        cfg.swarm_enabled = Some(sw);
+    }
+    cfg
 }
 
 fn print_val<F: FnOnce() -> String>(val: &Value, json_mode: bool, text_fn: F) {

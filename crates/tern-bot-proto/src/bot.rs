@@ -293,6 +293,10 @@ pub struct HostBotStatus {
     pub installed_build_id: Option<String>,
     #[serde(default)]
     pub update_available: bool,
+    #[serde(default)]
+    pub installed_plugin_version: Option<String>,
+    #[serde(default)]
+    pub plugin_update_available: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -349,6 +353,8 @@ pub struct BotSummary {
     pub model: Option<String>,
     #[serde(default)]
     pub effort: Option<String>,
+    #[serde(default)]
+    pub automation_config: crate::AutomationExecConfig,
     #[serde(default)]
     pub role: BotRole,
     #[serde(default)]

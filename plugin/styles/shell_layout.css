@@ -1,0 +1,119 @@
+/* Global mount shell rules for sidebar-app's window-owned UI mounts.
+   Tern's built-in plugin-mount.css only sizes mounts inside .tn-body;
+   here we grant full flex sizing inside #sidebar and centered modal framing
+   for overlay.modal without touching unrelated plugins. */
+
+#sidebar > .plugin-mount[data-plugin="sidebar-app"][data-mount="sidebar"] {
+	display: flex;
+	flex-direction: column;
+	flex: 1 1 auto;
+	width: 100%;
+	height: 100%;
+	min-width: 0;
+	min-height: 0;
+	overflow: visible;
+}
+
+#sidebar > .plugin-mount[data-plugin="sidebar-app"][data-mount="sidebar"] > .plugin-ui {
+	display: flex;
+	flex-direction: column;
+	flex: 1 1 auto;
+	width: 100%;
+	height: 100%;
+	min-width: 0;
+	min-height: 0;
+	overflow: visible;
+}
+
+.plugin-mount[data-plugin="sidebar-app"][data-slot="overlay.modal"] {
+	position: fixed;
+	inset: 0;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	padding: 20px;
+	background: var(--modal-dim, rgb(0 0 0 / 34%));
+	z-index: 90;
+}
+
+.plugin-mount[data-plugin="sidebar-app"][data-slot="overlay.modal"] > .plugin-ui {
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	width: 100%;
+	height: 100%;
+	min-width: 0;
+	min-height: 0;
+}
+
+/* Detached Pop-out Kanban OS window: expand #sidebar full-bleed strictly in
+   the pop-out window via :has(), sitting at z-index 65 (above #panel/10,
+   #tn-band/11, #tabbar/30, #widgetbar/30, and strictly below .csd-ctl/70). */
+html #sidebar:has(> .plugin-mount[data-plugin="sidebar-app"][data-ui="popout"][data-mount="popout"]),
+html #sidebar:has(> .plugin-mount[data-plugin="sidebar-app"][data-ui="popout"][data-mount="popout"]):hover,
+html #sidebar:has(> .plugin-mount[data-plugin="sidebar-app"][data-ui="popout"][data-mount="popout"]):focus-within {
+	position: fixed !important;
+	top: 0 !important;
+	right: 0 !important;
+	bottom: 0 !important;
+	left: 0 !important;
+	width: auto !important;
+	height: auto !important;
+	max-width: none !important;
+	max-height: none !important;
+	padding: 0 !important;
+	margin: 0 !important;
+	border: 0 !important;
+	border-radius: 0 !important;
+	z-index: 65 !important;
+	display: flex !important;
+	flex-direction: column !important;
+	background: var(--bg-2) !important;
+	backdrop-filter: none !important;
+	box-shadow: none !important;
+	transform: none !important;
+	transition: none !important;
+	opacity: 1 !important;
+	pointer-events: auto !important;
+	overflow: hidden !important;
+}
+
+html #sidebar:has(> .plugin-mount[data-plugin="sidebar-app"][data-ui="popout"][data-mount="popout"])::after {
+	display: none !important;
+}
+
+html #sidebar:has(> .plugin-mount[data-plugin="sidebar-app"][data-ui="popout"][data-mount="popout"]) > .tn-vt,
+html #sidebar:has(> .plugin-mount[data-plugin="sidebar-app"][data-ui="popout"][data-mount="popout"]) > .tn-vt-ghosts,
+html #sidebar:has(> .plugin-mount[data-plugin="sidebar-app"][data-ui="popout"][data-mount="popout"]) > .tn-vt-find,
+html #sidebar:has(> .plugin-mount[data-plugin="sidebar-app"][data-ui="popout"][data-mount="popout"]) > .tn-ib-foot,
+html #sidebar:has(> .plugin-mount[data-plugin="sidebar-app"][data-ui="popout"][data-mount="popout"]) > .tn-vt-grip,
+html #sidebar:has(> .plugin-mount[data-plugin="sidebar-app"][data-ui="popout"][data-mount="popout"]) > .tn-up,
+html #sidebar:has(> .plugin-mount[data-plugin="sidebar-app"][data-ui="popout"][data-mount="popout"]) > .tn-kick {
+	display: none !important;
+}
+
+#sidebar > .plugin-mount[data-plugin="sidebar-app"][data-mount="popout"],
+#sidebar > .plugin-mount[data-plugin="sidebar-app"][data-mount="popout"] > .plugin-ui {
+	display: flex !important;
+	flex-direction: column !important;
+	flex: 1 1 auto !important;
+	width: 100% !important;
+	height: 100% !important;
+	min-width: 0 !important;
+	min-height: 0 !important;
+	padding: 0 !important;
+	margin: 0 !important;
+	opacity: 1 !important;
+	overflow: hidden !important;
+}
+
+/* Reserve header clearance for native Windows CSD controls (z-index: 70)
+   without relying on html.csd inside @scope. */
+html.csd #sidebar > .plugin-mount[data-plugin="sidebar-app"][data-mount="popout"] .ov-head {
+	padding-right: calc(116px / var(--tn-zoom, 1));
+}
+
+html.csd:is(.lay-rail, .lay-float.tabs-v) #sidebar > .plugin-mount[data-plugin="sidebar-app"][data-mount="popout"] .ov-head {
+	padding-left: calc(116px / var(--tn-zoom, 1));
+	padding-right: 12px;
+}

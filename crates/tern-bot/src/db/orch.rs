@@ -34,6 +34,8 @@ pub struct NewDispatchInput {
     pub ownership: String,
     pub remote_dispatch_id: Option<String>,
     pub agent: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
     pub execution_mode: String,
     pub tern_session_name: Option<String>,
     pub tern_pane_id: Option<u64>,
@@ -63,6 +65,20 @@ impl Db {
         objective: &str,
         cwd: &str,
     ) -> Result<RunSummary, String> {
+        self.create_run_with_worker_profile(bot_id, origin_chat_id, objective, cwd, None, None, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_run_with_worker_profile(
+        &self,
+        bot_id: &str,
+        origin_chat_id: Option<&str>,
+        objective: &str,
+        cwd: &str,
+        worker_agent: Option<&str>,
+        worker_model: Option<&str>,
+        worker_effort: Option<&str>,
+    ) -> Result<RunSummary, String> {
         let trimmed = objective.trim();
         if trimmed.is_empty() {
             return Err("invalid_params: objective cannot be empty".into());
@@ -72,14 +88,36 @@ impl Db {
         {
             let conn = self.conn();
             conn.execute(
-                "INSERT INTO runs (id, bot_id, origin_chat_id, objective, cwd, status, created_at)
-                 VALUES (?1,?2,?3,?4,?5,'active',?6)",
-                params![id, bot_id, origin_chat_id, trimmed, cwd, now],
+                "INSERT INTO runs (
+                    id, bot_id, origin_chat_id, objective, cwd, status,
+                    worker_agent, worker_model, worker_effort, created_at
+                 ) VALUES (?1,?2,?3,?4,?5,'active',?6,?7,?8,?9)",
+                params![
+                    id,
+                    bot_id,
+                    origin_chat_id,
+                    trimmed,
+                    cwd,
+                    worker_agent,
+                    worker_model,
+                    worker_effort,
+                    now
+                ],
             )
             .map_err(|e| format!("insert run failed: {e}"))?;
         }
         self.get_run_detail(&id)?
             .ok_or_else(|| "run_missing_after_create".into())
+    }
+
+    pub fn set_run_origin_chat(&self, run_id: &str, chat_id: &str) -> Result<(), String> {
+        let conn = self.conn();
+        conn.execute(
+            "UPDATE runs SET origin_chat_id = ?1 WHERE id = ?2",
+            params![chat_id, run_id],
+        )
+        .map_err(|e| format!("update run origin_chat_id failed: {e}"))?;
+        Ok(())
     }
 
     pub fn list_runs(
@@ -128,7 +166,8 @@ impl Db {
             let conn = self.conn();
             let opt = conn
                 .query_row(
-                    "SELECT r.id, r.bot_id, b.host_name || '/' || b.slug, r.objective, r.cwd, r.status, r.created_at, r.settled_at
+                    "SELECT r.id, r.bot_id, b.host_name || '/' || b.slug, r.objective, r.cwd, r.status,
+                            r.worker_agent, r.worker_model, r.worker_effort, r.created_at, r.settled_at
                      FROM runs r JOIN bots b ON b.id = r.bot_id
                      WHERE r.id = ?1",
                     [run_id],
@@ -140,8 +179,11 @@ impl Db {
                             objective: r.get(3)?,
                             cwd: r.get(4)?,
                             status: r.get(5)?,
-                            created_at: r.get(6)?,
-                            settled_at: r.get(7)?,
+                            worker_agent: r.get(6)?,
+                            worker_model: r.get(7)?,
+                            worker_effort: r.get(8)?,
+                            created_at: r.get(9)?,
+                            settled_at: r.get(10)?,
                             tasks: Vec::new(),
                             dispatches: Vec::new(),
                         })
@@ -461,9 +503,9 @@ impl Db {
             conn.execute(
                 "INSERT INTO dispatches (
                     id, run_id, task_id, creator_dispatch_id, target_host, ownership,
-                    remote_dispatch_id, agent, execution_mode, tern_session_name, tern_pane_id,
+                    remote_dispatch_id, agent, model, effort, execution_mode, tern_session_name, tern_pane_id,
                     worktree_path, git_branch, status, prompt_file, started_at
-                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
+                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
                 params![
                     input.id,
                     input.run_id,
@@ -473,6 +515,8 @@ impl Db {
                     input.ownership,
                     input.remote_dispatch_id,
                     input.agent,
+                    input.model,
+                    input.effort,
                     input.execution_mode,
                     input.tern_session_name,
                     input.tern_pane_id.map(|v| v as i64),
@@ -565,7 +609,7 @@ impl Db {
             "SELECT d.id, d.run_id, d.task_id, t.title, d.creator_dispatch_id, d.target_host,
                     d.ownership, d.remote_dispatch_id, d.agent, d.execution_mode,
                     d.tern_session_name, d.tern_pane_id, d.worktree_path, d.git_branch,
-                    d.status, d.progress_note, d.started_at, d.settled_at
+                    d.status, d.progress_note, d.started_at, d.settled_at, d.model, d.effort
              FROM dispatches d
              JOIN tasks t ON t.id = d.task_id
              WHERE d.id = ?1",
@@ -574,6 +618,26 @@ impl Db {
         )
         .optional()
         .map_err(|e| format!("query dispatch failed: {e}"))
+    }
+
+    pub fn get_active_dispatch_by_pane(&self, pane_id: u64) -> Result<Option<DispatchSummary>, String> {
+        let conn = self.conn();
+        conn.query_row(
+            "SELECT d.id, d.run_id, d.task_id, t.title, d.creator_dispatch_id, d.target_host,
+                    d.ownership, d.remote_dispatch_id, d.agent, d.execution_mode,
+                    d.tern_session_name, d.tern_pane_id, d.worktree_path, d.git_branch,
+                    d.status, d.progress_note, d.started_at, d.settled_at, d.model, d.effort
+             FROM dispatches d
+             JOIN tasks t ON t.id = d.task_id
+             WHERE d.tern_pane_id = ?1
+               AND d.status IN ('spawning', 'running', 'waiting_reply')
+             ORDER BY d.started_at DESC
+             LIMIT 1",
+            [pane_id as i64],
+            row_to_dispatch_summary,
+        )
+        .optional()
+        .map_err(|e| format!("query active dispatch by pane failed: {e}"))
     }
 
     pub fn list_dispatches(
@@ -586,7 +650,7 @@ impl Db {
             "SELECT d.id, d.run_id, d.task_id, t.title, d.creator_dispatch_id, d.target_host,
                     d.ownership, d.remote_dispatch_id, d.agent, d.execution_mode,
                     d.tern_session_name, d.tern_pane_id, d.worktree_path, d.git_branch,
-                    d.status, d.progress_note, d.started_at, d.settled_at
+                    d.status, d.progress_note, d.started_at, d.settled_at, d.model, d.effort
              FROM dispatches d
              JOIN tasks t ON t.id = d.task_id
              WHERE 1=1",
@@ -807,6 +871,8 @@ fn row_to_dispatch_summary(r: &rusqlite::Row<'_>) -> rusqlite::Result<DispatchSu
         ownership: r.get(6)?,
         remote_dispatch_id: r.get(7)?,
         agent: r.get(8)?,
+        model: r.get(18)?,
+        effort: r.get(19)?,
         execution_mode: r.get(9)?,
         tern_session_name: r.get(10)?,
         tern_pane_id: pane_i.and_then(|v| u64::try_from(v).ok()),

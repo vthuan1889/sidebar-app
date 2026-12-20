@@ -999,3 +999,375 @@ fn automation_update_and_remote_sync() {
     let _ = std::fs::remove_dir_all(&local_paths.root);
     let _ = std::fs::remove_dir_all(&remote_paths.root);
 }
+
+#[test]
+fn automation_exec_profiles_defaults_bot_override_and_report() {
+    let paths = temp_paths("auto_cfg_report");
+    {
+        let eng = LocalEngine::open(paths.clone()).unwrap();
+
+        let defs = eng.handle_rpc(tern_bot_proto::RpcRequest {
+            id: "1".into(),
+            method: "auto.defaults_get".into(),
+            params: json!({}),
+        });
+        assert!(defs.ok, "defaults_get failed: {:?}", defs.error);
+        let d0: tern_bot_proto::AutomationExecConfig =
+            serde_json::from_value(defs.result.unwrap()["defaults"].clone()).unwrap();
+        assert_eq!(d0.coordinator.agent.as_deref(), Some("omp"));
+        assert_eq!(d0.worker.agent.as_deref(), Some("omp"));
+        assert_eq!(d0.swarm_enabled, Some(true));
+
+        let updated = eng.handle_rpc(tern_bot_proto::RpcRequest {
+            id: "2".into(),
+            method: "auto.defaults_set".into(),
+            params: json!({
+                "config": {
+                    "coordinator": { "agent": "agy", "model": "gemini-2.5-pro", "effort": "high" },
+                    "worker": { "agent": "omp", "model": "claude-sonnet-4-6", "effort": "medium" },
+                    "swarm_enabled": true
+                }
+            }),
+        });
+        assert!(updated.ok, "defaults_set failed: {:?}", updated.error);
+
+        let bot = eng.create_bot(tern_bot_proto::CreateBotInput {
+            name: "Alpha".into(),
+            slug: Some("alpha".into()),
+            host: "local".into(),
+            agent: Some("omp".into()),
+            model: Some("gpt-5.4".into()),
+            effort: Some("high".into()),
+            role: Some(tern_bot_proto::BotRole::Orchestrator),
+            purpose: "test".into(),
+            template: None,
+            default_cwd: None,
+        });
+        assert!(bot.is_ok());
+
+        // Cross-agent change resets incompatible model & effort when omitted.
+        let switched = eng.handle_rpc(tern_bot_proto::RpcRequest {
+            id: "3".into(),
+            method: "bots.update".into(),
+            params: json!({
+                "slug": "alpha",
+                "agent": "claude",
+                "automation_config": {
+                    "coordinator": { "agent": "omp", "model": "gpt-5.4", "effort": "xhigh" },
+                    "worker": { "agent": "agy", "model": "gemini-2.5-flash", "effort": "low" },
+                    "swarm_enabled": false
+                }
+            }),
+        });
+        assert!(switched.ok, "bots.update failed: {:?}", switched.error);
+        let b1: tern_bot_proto::BotSummary =
+            serde_json::from_value(switched.result.unwrap()["bot"].clone()).unwrap();
+        assert_eq!(b1.agent, "claude");
+        assert_eq!(b1.model, None);
+        assert_eq!(b1.effort, None);
+        assert_eq!(b1.automation_config.coordinator.agent.as_deref(), Some("omp"));
+        assert_eq!(b1.automation_config.swarm_enabled, Some(false));
+
+        // Passing automation_config: null clears the per-bot override cleanly.
+        let cleared = eng.handle_rpc(tern_bot_proto::RpcRequest {
+            id: "4".into(),
+            method: "bots.update".into(),
+            params: json!({ "slug": "alpha", "automation_config": null }),
+        });
+        assert!(cleared.ok, "bots.update clear failed: {:?}", cleared.error);
+        let b2: tern_bot_proto::BotSummary =
+            serde_json::from_value(cleared.result.unwrap()["bot"].clone()).unwrap();
+        assert_eq!(b2.automation_config, tern_bot_proto::AutomationExecConfig::default());
+
+        // Create automation (defaults target_chat_mode to "new") and verify auto.report updates run.
+        let created = eng.handle_rpc(tern_bot_proto::RpcRequest {
+            id: "5".into(),
+            method: "auto.create".into(),
+            params: json!({
+                "slug": "alpha",
+                "name": "Morning Audit",
+                "trigger_kind": "cron",
+                "trigger_spec": { "expr": "0 9 * * *" },
+                "prompt": "Audit repo"
+            }),
+        });
+        assert!(created.ok, "auto.create failed: {:?}", created.error);
+        let auto: tern_bot_proto::AutomationSummary =
+            serde_json::from_value(created.result.unwrap()["automation"].clone()).unwrap();
+        assert_eq!(auto.target_chat_mode, "new");
+
+        let run = eng
+            .db
+            .insert_automation_run(&auto.id, "running", Some("chat_custom"), None)
+            .unwrap()
+            .unwrap();
+        eng.db
+            .update_automation_run_links(&run.id, None, Some("run_custom"))
+            .unwrap();
+        let rep = eng.handle_rpc(tern_bot_proto::RpcRequest {
+            id: "6".into(),
+            method: "auto.report".into(),
+            params: json!({
+                "run_id": run.id,
+                "status": "succeeded",
+                "summary": "Swarm completed 3 subtasks cleanly"
+            }),
+        });
+        assert!(rep.ok, "auto.report failed: {:?}", rep.error);
+        let rep_run: tern_bot_proto::AutomationRunSummary =
+            serde_json::from_value(rep.result.unwrap()["run"].clone()).unwrap();
+        assert_eq!(rep_run.status, "succeeded");
+        assert_eq!(
+            rep_run.summary.as_deref(),
+            Some("Swarm completed 3 subtasks cleanly")
+        );
+        assert_eq!(rep_run.orch_run_id.as_deref(), Some("run_custom"));
+    }
+
+    // Reopen fresh engine and verify defaults survived restart.
+    let eng2 = LocalEngine::open(paths).unwrap();
+    let defs2 = eng2.handle_rpc(tern_bot_proto::RpcRequest {
+        id: "7".into(),
+        method: "auto.defaults_get".into(),
+        params: json!({}),
+    });
+    let d2: tern_bot_proto::AutomationExecConfig =
+        serde_json::from_value(defs2.result.unwrap()["defaults"].clone()).unwrap();
+    assert_eq!(d2.coordinator.agent.as_deref(), Some("agy"));
+    assert_eq!(
+        d2.worker.model.as_deref(),
+        Some("claude-sonnet-4-6")
+    );
+}
+
+#[test]
+fn automation_new_chat_swarm_worker_inheritance_and_omp_overlay() {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tern_bot_proto::{BridgeToHub, HubToBridge, UiCommandAck, UiCommandOp};
+
+    let paths = temp_paths("auto_swarm_dispatch");
+    let eng = Arc::new(LocalEngine::open(paths.clone()).unwrap());
+    let hub = Arc::new(Hub::new(eng));
+
+    let bot_rec = hub
+        .engine
+        .create_bot(tern_bot_proto::CreateBotInput {
+            name: "Lead".into(),
+            slug: Some("lead".into()),
+            host: "local".into(),
+            agent: Some("omp".into()),
+            model: Some("gpt-5.4".into()),
+            effort: Some("high".into()),
+            role: Some(tern_bot_proto::BotRole::Orchestrator),
+            purpose: "Orchestrate checks".into(),
+            template: None,
+            default_cwd: Some(paths.root.to_string_lossy().to_string()),
+        })
+        .unwrap();
+
+    // Global default: cross-agent agy Coordinator -> omp Swarm Worker.
+    hub.engine
+        .db
+        .set_automation_defaults(&tern_bot_proto::AutomationExecConfig {
+            coordinator: tern_bot_proto::AgentModelProfile {
+                agent: Some("agy".into()),
+                model: Some("gemini-2.5-pro".into()),
+                effort: Some("high".into()),
+            },
+            worker: tern_bot_proto::AgentModelProfile {
+                agent: Some("omp".into()),
+                model: Some("claude-sonnet-4-6".into()),
+                effort: Some("medium".into()),
+            },
+            swarm_enabled: Some(true),
+        })
+        .unwrap();
+
+    let rx = hub.add_subscriber();
+    let captured_ops: Arc<Mutex<Vec<UiCommandOp>>> = Arc::new(Mutex::new(Vec::new()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let hub_ack = Arc::clone(&hub);
+    let ops_ref = Arc::clone(&captured_ops);
+    let stop_ref = Arc::clone(&stop);
+    let next_pane = Arc::new(std::sync::atomic::AtomicU64::new(8100));
+    let pane_ref = Arc::clone(&next_pane);
+
+    let responder = std::thread::spawn(move || {
+        while !stop_ref.load(Ordering::Relaxed) {
+            match rx.recv_timeout(std::time::Duration::from_millis(25)) {
+                Ok(HubToBridge::UiCommand(cmd)) => {
+                    ops_ref.lock().unwrap().push(cmd.op.clone());
+                    let pid = pane_ref.fetch_add(1, Ordering::Relaxed);
+                    hub_ack.handle_bridge_msg(BridgeToHub::UiCommandAck(UiCommandAck {
+                        id: cmd.id,
+                        ok: true,
+                        pane_id: Some(pid),
+                        session_id: Some(99),
+                        output: None,
+                        error: None,
+                    }));
+                }
+                Ok(_) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+    });
+
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    // Case 1: Automation inheriting global cross-agent (agy coord -> omp worker).
+    let auto1 = hub
+        .engine
+        .db
+        .create_automation(tern_bot::db::automations::NewAutomationInput {
+            bot_id: bot_rec.id.clone(),
+            name: "Daily PR Sweep".into(),
+            trigger_kind: "cron".into(),
+            trigger_spec: json!({ "expr": "0 9 * * *" }),
+            target_chat_mode: "new".into(),
+            prompt: "Review open PRs with workers".into(),
+            linked_item_id: None,
+            exec_config: Default::default(),
+            next_run_at: Some(now_ms + 60_000),
+            expires_at: None,
+        })
+        .unwrap();
+
+    tern_bot::scheduler::execute_automation_now(&hub, &hub.scheduler_state, &auto1).unwrap();
+
+    let updated1 = hub.engine.db.get_automation(&auto1.id).unwrap().unwrap();
+    let chat_id1 = updated1.last_chat_id.expect("should create automation chat");
+    let orch_run_id1 = updated1.last_orch_run_id.expect("should pre-create swarm run");
+    assert_ne!(
+        Some(chat_id1.as_str()),
+        bot_rec.home_chat_id.as_deref(),
+        "Home Chat must stay untouched and separate from automation chat"
+    );
+
+    let chat1 = hub.engine.db.get_chat(&chat_id1).unwrap().unwrap();
+    assert_eq!(chat1.kind, "automation");
+    assert_eq!(chat1.agent, "agy");
+    assert_eq!(chat1.tern_pane_id, Some(8100));
+    assert!(chat1.title.starts_with("Auto: Daily PR Sweep"));
+
+    let run1 = hub.engine.db.get_run_detail(&orch_run_id1).unwrap().unwrap();
+    assert_eq!(run1.worker_agent.as_deref(), Some("omp"));
+    assert_eq!(run1.worker_model.as_deref(), Some("claude-sonnet-4-6"));
+    assert_eq!(run1.worker_effort.as_deref(), Some("medium"));
+
+    // Worker started against that run automatically inherits (omp, claude-sonnet-4-6, medium).
+    let work_res = hub
+        .start_worker(&json!({
+            "run_id": orch_run_id1,
+            "title": "Check diff",
+            "spec": "Inspect changed files",
+            "worktree": "keep",
+            "focus": false,
+        }))
+        .unwrap();
+    let disp_id = work_res["dispatch"]["id"].as_str().unwrap().to_string();
+    let disp = hub.engine.db.get_dispatch(&disp_id).unwrap().unwrap();
+    assert_eq!(disp.agent, "omp");
+    assert_eq!(disp.model.as_deref(), Some("claude-sonnet-4-6"));
+    assert_eq!(disp.effort.as_deref(), Some("medium"));
+
+    // Case 2: Automation overriding Coordinator & Worker both to omp -> generates YAML overlay.
+    let auto2 = hub
+        .engine
+        .db
+        .create_automation(tern_bot::db::automations::NewAutomationInput {
+            bot_id: bot_rec.id.clone(),
+            name: "Deep Refactor".into(),
+            trigger_kind: "cron".into(),
+            trigger_spec: json!({ "expr": "30 2 * * *" }),
+            target_chat_mode: "new".into(),
+            prompt: "Run deep refactor".into(),
+            linked_item_id: None,
+            exec_config: tern_bot_proto::AutomationExecConfig {
+                coordinator: tern_bot_proto::AgentModelProfile {
+                    agent: Some("omp".into()),
+                    model: Some("gpt-5.4".into()),
+                    effort: Some("high".into()),
+                },
+                worker: tern_bot_proto::AgentModelProfile {
+                    agent: Some("omp".into()),
+                    model: Some("claude-haiku-4-5".into()),
+                    effort: Some("low".into()),
+                },
+                swarm_enabled: Some(true),
+            },
+            next_run_at: Some(now_ms + 60_000),
+            expires_at: None,
+        })
+        .unwrap();
+
+    tern_bot::scheduler::execute_automation_now(&hub, &hub.scheduler_state, &auto2).unwrap();
+
+    stop.store(true, Ordering::Relaxed);
+    responder.join().unwrap();
+
+    let ops = captured_ops.lock().unwrap();
+    assert_eq!(ops.len(), 3, "expected OpenBotChat(agy), SpawnWorkerPane(omp), OpenBotChat(omp)");
+
+    match &ops[0] {
+        UiCommandOp::OpenBotChat {
+            chat_id,
+            program,
+            args,
+            focus,
+            tab_title,
+            ..
+        } => {
+            assert_eq!(chat_id, &chat_id1);
+            assert_eq!(program, "agy");
+            assert!(!focus);
+            assert!(tab_title.as_deref().unwrap_or("").starts_with("Auto: Daily PR Sweep"));
+            assert!(args.windows(2).any(|w| w == ["--model", "gemini-2.5-pro"]));
+            assert!(args.windows(2).any(|w| w == ["--effort", "high"]));
+            assert!(args.contains(&"--dangerously-skip-permissions".to_string()));
+            assert!(args.iter().any(|a| a == "-i"));
+        }
+        other => panic!("unexpected op[0]: {other:?}"),
+    }
+
+    match &ops[1] {
+        UiCommandOp::SpawnWorkerPane {
+            program,
+            args,
+            focus,
+            ..
+        } => {
+            assert_eq!(program, "omp");
+            assert!(!focus);
+            assert!(args.windows(2).any(|w| w == ["--model", "claude-sonnet-4-6"]));
+            assert!(args.contains(&"--thinking=medium".to_string()));
+        }
+        other => panic!("unexpected op[1]: {other:?}"),
+    }
+
+    match &ops[2] {
+        UiCommandOp::OpenBotChat {
+            program,
+            args,
+            use_tern_native_agent,
+            ..
+        } => {
+            assert_eq!(program, "omp");
+            assert!(use_tern_native_agent);
+            assert!(args.windows(2).any(|w| w == ["--model", "gpt-5.4"]));
+            assert!(args.contains(&"--thinking=high".to_string()));
+            let cfg_idx = args
+                .iter()
+                .position(|a| a == "--config")
+                .expect("omp->omp automation should pass --config overlay");
+            let overlay_path = std::path::PathBuf::from(&args[cfg_idx + 1]);
+            let yml = std::fs::read_to_string(&overlay_path).unwrap();
+            assert!(yml.contains("claude-haiku-4-5"), "overlay yaml: {yml}");
+        }
+        other => panic!("unexpected op[2]: {other:?}"),
+    }
+}

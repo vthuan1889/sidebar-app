@@ -1,5 +1,6 @@
 pub mod adapters;
 pub mod bridge;
+pub mod catalog;
 pub mod connectors;
 pub mod cron;
 pub mod daemon;

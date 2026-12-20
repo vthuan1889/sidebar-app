@@ -37,6 +37,7 @@ pub struct NewItemInput {
 pub struct UpdateItemInput {
     pub item_id: i64,
     pub expected_version: Option<i64>,
+    pub origin_chat_id: Option<String>,
     pub title: Option<String>,
     pub description: Option<String>,
     pub done_means: Option<String>,
@@ -118,27 +119,27 @@ impl Db {
         let sql = match (bot_slug.is_some(), include_closed) {
             (true, true) => {
                 "SELECT w.id, w.uid, b.host_name || '/' || b.slug, b.name, b.host_name,
-                        w.title, w.description, w.done_means, w.status, w.wait_note, w.version, w.updated_at
+                        w.title, w.description, w.done_means, w.status, w.wait_note, w.version, w.updated_at, w.origin_chat_id
                  FROM work_items w JOIN bots b ON b.id = w.owner_bot_id
                  WHERE b.slug = ?1
                  ORDER BY CASE WHEN w.status='needs_you' THEN 0 ELSE 1 END, w.updated_at DESC"
             }
             (true, false) => {
                 "SELECT w.id, w.uid, b.host_name || '/' || b.slug, b.name, b.host_name,
-                        w.title, w.description, w.done_means, w.status, w.wait_note, w.version, w.updated_at
+                        w.title, w.description, w.done_means, w.status, w.wait_note, w.version, w.updated_at, w.origin_chat_id
                  FROM work_items w JOIN bots b ON b.id = w.owner_bot_id
                  WHERE b.slug = ?1 AND w.status NOT IN ('done','canceled')
                  ORDER BY CASE WHEN w.status='needs_you' THEN 0 ELSE 1 END, w.updated_at DESC"
             }
             (false, true) => {
                 "SELECT w.id, w.uid, b.host_name || '/' || b.slug, b.name, b.host_name,
-                        w.title, w.description, w.done_means, w.status, w.wait_note, w.version, w.updated_at
+                        w.title, w.description, w.done_means, w.status, w.wait_note, w.version, w.updated_at, w.origin_chat_id
                  FROM work_items w JOIN bots b ON b.id = w.owner_bot_id
                  ORDER BY CASE WHEN w.status='needs_you' THEN 0 ELSE 1 END, w.updated_at DESC"
             }
             (false, false) => {
                 "SELECT w.id, w.uid, b.host_name || '/' || b.slug, b.name, b.host_name,
-                        w.title, w.description, w.done_means, w.status, w.wait_note, w.version, w.updated_at
+                        w.title, w.description, w.done_means, w.status, w.wait_note, w.version, w.updated_at, w.origin_chat_id
                  FROM work_items w JOIN bots b ON b.id = w.owner_bot_id
                  WHERE w.status NOT IN ('done','canceled')
                  ORDER BY CASE WHEN w.status='needs_you' THEN 0 ELSE 1 END, w.updated_at DESC"
@@ -153,6 +154,7 @@ impl Db {
                 bot_ref: r.get(2)?,
                 bot_name: r.get(3)?,
                 host_name: r.get(4)?,
+                origin_chat_id: r.get(12)?,
                 title: r.get(5)?,
                 description: r.get(6)?,
                 done_means: r.get(7)?,
@@ -194,7 +196,7 @@ impl Db {
             let conn = self.conn();
             conn.query_row(
                 "SELECT w.id, w.uid, b.host_name || '/' || b.slug, b.name, b.host_name,
-                        w.title, w.description, w.done_means, w.status, w.wait_note, w.version, w.updated_at
+                        w.title, w.description, w.done_means, w.status, w.wait_note, w.version, w.updated_at, w.origin_chat_id
                  FROM work_items w JOIN bots b ON b.id = w.owner_bot_id
                  WHERE w.id = ?1",
                 [item_id],
@@ -206,6 +208,7 @@ impl Db {
                         bot_ref: r.get(2)?,
                         bot_name: r.get(3)?,
                         host_name: r.get(4)?,
+                        origin_chat_id: r.get(12)?,
                         title: r.get(5)?,
                         description: r.get(6)?,
                         done_means: r.get(7)?,
@@ -255,6 +258,24 @@ impl Db {
             out.push(r.map_err(|e| format!("read link row: {e}"))?);
         }
         Ok(out)
+    }
+
+    pub fn add_item_link(
+        &self,
+        item_id: i64,
+        kind: &str,
+        ref_value: &str,
+        label: Option<&str>,
+    ) -> Result<(), String> {
+        let lid = format!("lnk_{}", uuid::Uuid::new_v4().simple());
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO item_links (id, item_id, kind, ref_value, meta_json, created_at)
+             VALUES (?1,?2,?3,?4,?5,?6)",
+            params![lid, item_id, kind, ref_value, label, now_unix_ms()],
+        )
+        .map_err(|e| format!("insert item_link failed: {e}"))?;
+        Ok(())
     }
 
     pub fn list_item_comments(&self, item_id: i64) -> Result<Vec<WorkItemComment>, String> {
@@ -355,7 +376,8 @@ impl Db {
             "UPDATE work_items
              SET title=?1, description=?2, done_means=?3, status=?4, wait_note=?5, version=version+1, updated_at=?6,
                  waiting_since = CASE WHEN ?4 <> 'waiting' THEN NULL WHEN ?8 OR waiting_since IS NULL THEN ?6 ELSE waiting_since END,
-                 check_back_at = CASE WHEN ?4 <> 'waiting' OR ?8 THEN NULL ELSE check_back_at END
+                 check_back_at = CASE WHEN ?4 <> 'waiting' OR ?8 THEN NULL ELSE check_back_at END,
+                 origin_chat_id = COALESCE(?9, origin_chat_id)
              WHERE id=?7",
             params![
                 next_title,
@@ -365,7 +387,8 @@ impl Db {
                 next_wait_note,
                 now,
                 inp.item_id,
-                inp.status == Some(WorkItemStatus::Waiting)
+                inp.status == Some(WorkItemStatus::Waiting),
+                inp.origin_chat_id
             ],
         )
         .map_err(|e| format!("update work_item failed: {e}"))?;

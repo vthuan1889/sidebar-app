@@ -1,6 +1,6 @@
 use rusqlite::{OptionalExtension, params};
 use serde_json::Value;
-use tern_bot_proto::{AutomationRunSummary, AutomationSummary};
+use tern_bot_proto::{AutomationExecConfig, AutomationRunSummary, AutomationSummary};
 
 use crate::paths::now_unix_ms;
 
@@ -17,6 +17,7 @@ pub struct NewAutomationInput {
     pub trigger_spec: Value,
     pub target_chat_mode: String,
     pub prompt: String,
+    pub exec_config: AutomationExecConfig,
     pub linked_item_id: Option<i64>,
     pub next_run_at: Option<i64>,
     pub expires_at: Option<i64>,
@@ -30,10 +31,28 @@ pub struct UpdateAutomationInput {
     pub trigger_spec: Value,
     pub target_chat_mode: String,
     pub prompt: String,
+    pub exec_config: AutomationExecConfig,
     pub linked_item_id: Option<i64>,
     pub next_run_at: Option<i64>,
     pub expires_at: Option<i64>,
     pub enabled: Option<bool>,
+}
+
+fn encode_exec_cfg(cfg: &AutomationExecConfig) -> Result<Option<String>, String> {
+    let norm = cfg.normalized();
+    if norm.is_empty() {
+        Ok(None)
+    } else {
+        serde_json::to_string(&norm)
+            .map(Some)
+            .map_err(|e| format!("encode exec_config failed: {e}"))
+    }
+}
+
+fn decode_exec_cfg(raw: Option<String>) -> AutomationExecConfig {
+    raw.and_then(|s| serde_json::from_str::<AutomationExecConfig>(&s).ok())
+        .map(|c| c.normalized())
+        .unwrap_or_default()
 }
 
 impl Db {
@@ -42,13 +61,14 @@ impl Db {
         let now = now_unix_ms();
         let spec_json = serde_json::to_string(&input.trigger_spec)
             .map_err(|e| format!("encode trigger spec failed: {e}"))?;
+        let exec_json = encode_exec_cfg(&input.exec_config)?;
         {
             let conn = self.conn();
             conn.execute(
                 "INSERT INTO automations (
                     id, bot_id, name, enabled, trigger_kind, trigger_spec_json,
-                    target_chat_mode, prompt, linked_item_id, next_run_at, expires_at, created_at
-                 ) VALUES (?1,?2,?3,1,?4,?5,?6,?7,?8,?9,?10,?11)",
+                    target_chat_mode, prompt, exec_config_json, linked_item_id, next_run_at, expires_at, created_at
+                 ) VALUES (?1,?2,?3,1,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
                 params![
                     id,
                     input.bot_id,
@@ -57,6 +77,7 @@ impl Db {
                     spec_json,
                     input.target_chat_mode,
                     input.prompt,
+                    exec_json,
                     input.linked_item_id,
                     input.next_run_at,
                     input.expires_at,
@@ -75,8 +96,11 @@ impl Db {
             "SELECT a.id, a.bot_id, b.host_name || '/' || b.slug, b.name, a.name, a.enabled,
                     a.trigger_kind, a.trigger_spec_json, a.target_chat_mode, a.prompt,
                     a.linked_item_id, a.next_run_at, a.expires_at, a.last_run_at,
-                    (SELECT status FROM automation_runs ar WHERE ar.automation_id=a.id ORDER BY ar.started_at DESC LIMIT 1),
-                    (SELECT summary FROM automation_runs ar WHERE ar.automation_id=a.id ORDER BY ar.started_at DESC LIMIT 1)
+                    (SELECT status FROM automation_runs ar WHERE ar.automation_id=a.id ORDER BY ar.started_at DESC, ar.rowid DESC LIMIT 1),
+                    (SELECT summary FROM automation_runs ar WHERE ar.automation_id=a.id ORDER BY ar.started_at DESC, ar.rowid DESC LIMIT 1),
+                    a.exec_config_json,
+                    (SELECT chat_id FROM automation_runs ar WHERE ar.automation_id=a.id ORDER BY ar.started_at DESC, ar.rowid DESC LIMIT 1),
+                    (SELECT orch_run_id FROM automation_runs ar WHERE ar.automation_id=a.id ORDER BY ar.started_at DESC, ar.rowid DESC LIMIT 1)
              FROM automations a JOIN bots b ON b.id = a.bot_id
              WHERE a.id = ?1",
             [id],
@@ -91,8 +115,11 @@ impl Db {
         let base = "SELECT a.id, a.bot_id, b.host_name || '/' || b.slug, b.name, a.name, a.enabled,
                            a.trigger_kind, a.trigger_spec_json, a.target_chat_mode, a.prompt,
                            a.linked_item_id, a.next_run_at, a.expires_at, a.last_run_at,
-                           (SELECT status FROM automation_runs ar WHERE ar.automation_id=a.id ORDER BY ar.started_at DESC LIMIT 1),
-                           (SELECT summary FROM automation_runs ar WHERE ar.automation_id=a.id ORDER BY ar.started_at DESC LIMIT 1)
+                           (SELECT status FROM automation_runs ar WHERE ar.automation_id=a.id ORDER BY ar.started_at DESC, ar.rowid DESC LIMIT 1),
+                           (SELECT summary FROM automation_runs ar WHERE ar.automation_id=a.id ORDER BY ar.started_at DESC, ar.rowid DESC LIMIT 1),
+                           a.exec_config_json,
+                           (SELECT chat_id FROM automation_runs ar WHERE ar.automation_id=a.id ORDER BY ar.started_at DESC, ar.rowid DESC LIMIT 1),
+                           (SELECT orch_run_id FROM automation_runs ar WHERE ar.automation_id=a.id ORDER BY ar.started_at DESC, ar.rowid DESC LIMIT 1)
                     FROM automations a JOIN bots b ON b.id = a.bot_id";
         let mut out = Vec::new();
         if let Some(slug) = bot_slug {
@@ -142,6 +169,7 @@ impl Db {
     ) -> Result<AutomationSummary, String> {
         let spec_json = serde_json::to_string(&input.trigger_spec)
             .map_err(|e| format!("encode trigger spec failed: {e}"))?;
+        let exec_json = encode_exec_cfg(&input.exec_config)?;
         let enabled_param = input.enabled.map(|b| if b { 1i64 } else { 0i64 });
         {
             let conn = self.conn();
@@ -153,17 +181,19 @@ impl Db {
                          trigger_spec_json = ?3,
                          target_chat_mode = ?4,
                          prompt = ?5,
-                         linked_item_id = ?6,
-                         next_run_at = ?7,
-                         expires_at = ?8,
-                         enabled = COALESCE(?9, enabled)
-                     WHERE id = ?10",
+                         exec_config_json = ?6,
+                         linked_item_id = ?7,
+                         next_run_at = ?8,
+                         expires_at = ?9,
+                         enabled = COALESCE(?10, enabled)
+                     WHERE id = ?11",
                     params![
                         input.name.trim(),
                         input.trigger_kind,
                         spec_json,
                         input.target_chat_mode,
                         input.prompt,
+                        exec_json,
                         input.linked_item_id,
                         input.next_run_at,
                         input.expires_at,
@@ -195,7 +225,7 @@ impl Db {
                 "SELECT a.id, a.bot_id, b.host_name || '/' || b.slug, b.name, a.name, a.enabled,
                         a.trigger_kind, a.trigger_spec_json, a.target_chat_mode, a.prompt,
                         a.linked_item_id, a.next_run_at, a.expires_at, a.last_run_at,
-                        NULL, NULL
+                        NULL, NULL, a.exec_config_json, NULL, NULL
                  FROM automations a JOIN bots b ON b.id = a.bot_id
                  WHERE a.enabled = 1
                    AND b.paused = 0
@@ -295,10 +325,73 @@ impl Db {
             automation_id: automation_id.to_string(),
             status: status.to_string(),
             chat_id: chat_id.map(ToString::to_string),
+            orch_run_id: None,
             summary: summary.map(ToString::to_string),
             started_at: now,
             ended_at,
         }))
+    }
+
+    pub fn update_automation_run_links(
+        &self,
+        run_id: &str,
+        chat_id: Option<&str>,
+        orch_run_id: Option<&str>,
+    ) -> Result<(), String> {
+        let conn = self.conn();
+        conn.execute(
+            "UPDATE automation_runs
+             SET chat_id = COALESCE(?1, chat_id),
+                 orch_run_id = COALESCE(?2, orch_run_id)
+             WHERE id = ?3",
+            params![chat_id, orch_run_id, run_id],
+        )
+        .map_err(|e| format!("update automation_run links failed: {e}"))?;
+        Ok(())
+    }
+
+    pub fn report_automation_run(
+        &self,
+        run_id: &str,
+        status: &str,
+        summary: &str,
+    ) -> Result<AutomationRunSummary, String> {
+        if !matches!(status, "succeeded" | "failed" | "quiet") {
+            return Err(format!("invalid_status: '{status}'"));
+        }
+        let now = now_unix_ms();
+        let conn = self.conn();
+        let updated = conn
+            .execute(
+                "UPDATE automation_runs
+                 SET status = ?1,
+                     summary = ?2,
+                     ended_at = COALESCE(ended_at, ?3)
+                 WHERE id = ?4",
+                params![status, summary, now, run_id],
+            )
+            .map_err(|e| format!("report automation_run failed: {e}"))?;
+        if updated == 0 {
+            return Err(format!("automation_run_not_found: '{run_id}'"));
+        }
+        conn.query_row(
+            "SELECT id, automation_id, status, chat_id, orch_run_id, summary, started_at, ended_at
+             FROM automation_runs WHERE id = ?1",
+            [run_id],
+            |r| {
+                Ok(AutomationRunSummary {
+                    id: r.get(0)?,
+                    automation_id: r.get(1)?,
+                    status: r.get(2)?,
+                    chat_id: r.get(3)?,
+                    orch_run_id: r.get(4)?,
+                    summary: r.get(5)?,
+                    started_at: r.get(6)?,
+                    ended_at: r.get(7)?,
+                })
+            },
+        )
+        .map_err(|e| format!("query reported automation_run failed: {e}"))
     }
 
     /// A `running` row that outlives its process can never finish; fails them all.
@@ -361,7 +454,7 @@ impl Db {
         let conn = self.conn();
         let mut stmt = conn
             .prepare(
-                "SELECT id, automation_id, status, chat_id, summary, started_at, ended_at
+                "SELECT id, automation_id, status, chat_id, orch_run_id, summary, started_at, ended_at
                  FROM automation_runs
                  WHERE automation_id = ?1
                  ORDER BY started_at DESC, rowid DESC LIMIT ?2",
@@ -374,9 +467,10 @@ impl Db {
                     automation_id: r.get(1)?,
                     status: r.get(2)?,
                     chat_id: r.get(3)?,
-                    summary: r.get(4)?,
-                    started_at: r.get(5)?,
-                    ended_at: r.get(6)?,
+                    orch_run_id: r.get(4)?,
+                    summary: r.get(5)?,
+                    started_at: r.get(6)?,
+                    ended_at: r.get(7)?,
                 })
             })
             .map_err(|e| format!("query automation runs failed: {e}"))?;
@@ -392,6 +486,7 @@ fn row_to_automation(r: &rusqlite::Row<'_>) -> rusqlite::Result<AutomationSummar
     let en: i64 = r.get(5)?;
     let spec_raw: String = r.get(7)?;
     let spec = serde_json::from_str(&spec_raw).unwrap_or(Value::Null);
+    let exec_raw: Option<String> = r.get(16)?;
     Ok(AutomationSummary {
         id: r.get(0)?,
         bot_id: r.get(1)?,
@@ -403,11 +498,14 @@ fn row_to_automation(r: &rusqlite::Row<'_>) -> rusqlite::Result<AutomationSummar
         trigger_spec: spec,
         target_chat_mode: r.get(8)?,
         prompt: r.get(9)?,
+        exec_config: decode_exec_cfg(exec_raw),
         linked_item_id: r.get(10)?,
         next_run_at: r.get(11)?,
         expires_at: r.get(12)?,
         last_run_at: r.get(13)?,
         last_status: r.get(14)?,
         last_summary: r.get(15)?,
+        last_chat_id: r.get(17)?,
+        last_orch_run_id: r.get(18)?,
     })
 }

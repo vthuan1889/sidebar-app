@@ -1,11 +1,50 @@
 schema = 1
 id = "sidebar-app"
-name = "Sidebar Kanban & Bots (Rune)"
-version = "0.1.0"
-description = "Standalone native Rune Kanban & multi-host Bots sidebar docked to Tern."
+name = "Sidebar Kanban (Native)"
+version = "0.2.0"
+description = "Native app-wide Kanban sidebar & Command Center built directly on Tern UI."
 icon = "kanban"
 host = "host.luau"
 window = "window.luau"
+styles = [
+  "styles/shell_layout.css",
+  "ui/sidebar.css",
+  "ui/overview.css",
+]
+
+[ui.sidebar]
+entry = "ui/sidebar.luau"
+modules = [
+  "ui/ui_shared.luau",
+  "ui/sb_toolbar.luau",
+  "ui/sb_attention.luau",
+  "ui/sb_kanban.luau",
+  "ui/sb_bots.luau",
+]
+
+[ui.overview]
+entry = "ui/overview.luau"
+modules = [
+  "ui/ui_shared.luau",
+  "ui/ov_kanban.luau",
+  "ui/ov_attention.luau",
+  "ui/ov_cron.luau",
+  "ui/ov_auto_ui.luau",
+  "ui/ov_bots.luau",
+  "ui/ov_automations.luau",
+]
+
+[ui.popout]
+entry = "ui/overview.luau"
+modules = [
+  "ui/ui_shared.luau",
+  "ui/ov_kanban.luau",
+  "ui/ov_attention.luau",
+  "ui/ov_cron.luau",
+  "ui/ov_auto_ui.luau",
+  "ui/ov_bots.luau",
+  "ui/ov_automations.luau",
+]
 
 [[lenses]]
 id = "bot-cli"

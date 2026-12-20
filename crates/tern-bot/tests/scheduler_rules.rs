@@ -206,6 +206,7 @@ fn expired_once_automation_is_disabled_not_retried() {
             target_chat_mode: "home".into(),
             prompt: String::new(),
             linked_item_id: None,
+            exec_config: Default::default(),
             next_run_at: Some(now_unix_ms() - 2 * MIN),
             expires_at: Some(now_unix_ms() - MIN),
         })

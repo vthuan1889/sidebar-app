@@ -105,17 +105,28 @@ local function render_card(kit: any, scope: any, list_node: any, sess: any)
 	elseif sess.dormant then
 		kit.el(head, "dm", "span", { class = "ov-host muted", text = "dormant" })
 	end
+	if sess.current then
+		kit.el(head, "cur", "span", { class = "ov-cur-tag", text = "Đang mở" })
+	end
 
 	local tabs = sess.tabs or {}
 	if #tabs > 0 then
 		local tbox = kit.el(card, "tabs", "div", { class = "ov-card-tabs" })
+		local shown_tabs: { any } = {}
+		local active_overflow: any = nil
 		for idx, tab in ipairs(tabs) do
-			if idx > 4 then
-				kit.el(tbox, "more", "div", { class = "ov-more", text = "+" .. tostring(#tabs - 4) .. " tab khác" })
-				break
+			if idx <= 4 then
+				table.insert(shown_tabs, tab)
+			elseif tab.active == true and not active_overflow then
+				active_overflow = tab
 			end
+		end
+		if active_overflow then
+			shown_tabs[4] = active_overflow
+		end
+		for idx, tab in ipairs(shown_tabs) do
 			local tr = kit.el(tbox, "t" .. tostring(tab.id), "button", {
-				class = "ov-tab " .. shared.status_class(tab.status),
+				class = "ov-tab" .. (if tab.active then " on" else "") .. " " .. shared.status_class(tab.status),
 				on = {
 					click = function(u)
 						shared.send(u, "focus_tab", { session_id = sess.id, tab_id = tab.id, close_overview = true })
@@ -127,6 +138,9 @@ local function render_card(kit: any, scope: any, list_node: any, sess: any)
 			if tab.status == "working" or tab.status == "waiting" or tab.status == "unread" then
 				kit.el(tr, "dot", "span", { class = "ov-dot " .. shared.status_class(tab.status) .. (if tab.status ~= "unread" then " pulse" else "") })
 			end
+		end
+		if #tabs > #shown_tabs then
+			kit.el(tbox, "more", "div", { class = "ov-more", text = "+" .. tostring(#tabs - #shown_tabs) .. " tab khác" })
 		end
 	elseif sess.last_cwd and sess.last_cwd ~= "" then
 		kit.el(card, "cwd", "div", { class = "ov-card-cwd", text = shared.short_cwd(sess.last_cwd) })

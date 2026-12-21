@@ -347,6 +347,11 @@ function M.focus_session_tab_pane(
 			end
 		end
 		on_done(tcx)
+		tern.timer(60, function(scx: WindowCx?)
+			if scx and not unloading then
+				pcall(on_done, scx)
+			end
+		end)
 	end)
 end
 

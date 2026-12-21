@@ -342,6 +342,16 @@ function M.collect(cx: WindowCx): { [string]: any }
 				then t.title
 				else nil
 
+			local tab_has_user_focus = false
+			if user_focused ~= nil then
+				for _, upid in ipairs(user_ids) do
+					if upid == user_focused then
+						tab_has_user_focus = true
+						break
+					end
+				end
+			end
+
 			for _, pid in ipairs(user_ids) do
 				local pinfo = pane_info_by_id[pid]
 				if pinfo then
@@ -390,7 +400,7 @@ function M.collect(cx: WindowCx): { [string]: any }
 						rem_pane = nil
 					end
 					local pfocused = (user_focused == pid)
-						or (is_visible_tab and (rem_pane == pid or rem_pane == nil))
+						or (is_visible_tab and not tab_has_user_focus and (rem_pane == pid or (rem_pane == nil and pid == user_ids[1])))
 					local pviewed = pfocused or is_visible_tab
 					local is_plan_pending = agy.is_plan_pending(pid) or agy_plan_waiting
 					local pwaiting = not pbusy

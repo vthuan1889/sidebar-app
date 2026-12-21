@@ -22,6 +22,15 @@ local function tab_waiting_info(tab: any): (string, string)
 	return "chờ", "Agent đang chờ trả lời"
 end
 
+local function find_active_tab(sess: any): any?
+	for _, t in ipairs(sess.tabs or {}) do
+		if t.active == true then
+			return t
+		end
+	end
+	return nil
+end
+
 local function render_badges(kit: any, parent: any, counts: any, bv: any)
 	if not counts then
 		return
@@ -343,11 +352,17 @@ local function render_session_card(kit: any, scope: any, list_node: any, sess: a
 	})
 	if not has_tabs then
 		kit.el(cmain, "sp", "span", {
-			class = "sb-dot " .. (if sess.dormant then "st-none" else shared.status_class(sess.status)),
+			class = "sb-dot "
+				.. (if sess.dormant then "st-none"
+					elseif sess.current and (sess.status == nil or sess.status == "none" or sess.status == "read") then "cur"
+					else shared.status_class(sess.status)),
 		})
 	end
 
 	local title_wrap = kit.el(cmain, "tw", "div", { class = "sb-card-tw" })
+	if sess.current and has_tabs then
+		kit.el(title_wrap, "cdot", "span", { class = "sb-cur-dot", title = "Session đang hoạt động" })
+	end
 	kit.el(title_wrap, "nm", "span", { class = "sb-card-nm", text = sess.name or "" })
 	if sess.host_kind == "remote" then
 		kit.el(title_wrap, "host", "span", {
@@ -360,6 +375,9 @@ local function render_session_card(kit: any, scope: any, list_node: any, sess: a
 
 	-- Right summary & hover quick-actions
 	local meta = kit.el(cmain, "meta", "div", { class = "sb-card-meta" })
+	if sess.current then
+		kit.el(meta, "cur", "span", { class = "sb-cur-tag", text = "Đang mở", title = "Session đang hoạt động" })
+	end
 	if (sess.waiting_count or 0) > 0 then
 		kit.el(meta, "w", "span", { class = "sb-dot st-waiting pulse", title = "Có agent đang chờ" })
 	elseif (sess.working_count or 0) > 0 then
@@ -444,13 +462,41 @@ local function render_session_card(kit: any, scope: any, list_node: any, sess: a
 		})
 		local visible_tabs = 0
 		for _, tab in ipairs(sess.tabs) do
-			if show_cmd or not tab.cmd_only then
+			if show_cmd or not tab.cmd_only or tab.active then
 				visible_tabs += 1
 				render_tab_row(kit, scope, tabs_box, sess, tab)
 			end
 		end
 		if visible_tabs == 0 then
 			kit.el(tabs_box, "hidden", "div", { class = "sb-empty-sm", text = "Đã ẩn tab terminal" })
+		end
+	elseif has_tabs and sess.folded and sess.current then
+		local cur_tab = find_active_tab(sess)
+		if cur_tab then
+			local fbtn = kit.el(card, "cur_folded", "button", {
+				class = "sb-cur-folded",
+				title = "Tab đang mở · bấm để mở rộng",
+				on = {
+					click = function(u)
+						shared.send(u, "toggle_fold_session", { skey = skey })
+					end,
+				},
+			})
+			kit.el(fbtn, "ico", "span", { class = "sb-tab-ico", icon = shared.safe_icon(cur_tab.icon, "terminal") })
+			kit.el(fbtn, "t", "span", { class = "sb-tab-t", text = cur_tab.title or ("Tab " .. tostring(cur_tab.pos or 1)) })
+			if cur_tab.status == "waiting" then
+				local w_tag, w_tip = tab_waiting_info(cur_tab)
+				local st_pill = kit.el(fbtn, "st", "span", {
+					class = "sb-tab-st st-waiting",
+					title = w_tip,
+				})
+				kit.el(st_pill, "d", "span", { class = "sb-dot st-waiting pulse" })
+				kit.el(st_pill, "l", "span", { class = "sb-tab-st-l", text = w_tag })
+			elseif cur_tab.status == "working" then
+				kit.el(fbtn, "dot", "span", { class = "sb-dot st-working pulse", title = "Agent đang chạy" })
+			elseif cur_tab.status == "unread" then
+				kit.el(fbtn, "dot", "span", { class = "sb-dot st-unread", title = "Làm xong · chưa xem" })
+			end
 		end
 	end
 end
@@ -469,8 +515,27 @@ function M.render(kit: any, scope: any, parent: any, model: any, q_lower: string
 
 		if g.visible ~= false and not (hide_empty and total_vis == 0) then
 			shown_stages += 1
+			local stage_cur_sess: any = nil
+			local bot_has_cur = false
+			for _, s in ipairs(reg) do
+				if s.current then
+					stage_cur_sess = s
+					break
+				end
+			end
+			for _, s in ipairs(bots) do
+				if s.current then
+					bot_has_cur = true
+					if not stage_cur_sess then
+						stage_cur_sess = s
+					end
+					break
+				end
+			end
 			local sec = kit.el(board, "st_" .. g.id, "section", {
-				class = "sb-stage stage-" .. g.id .. (if g.folded then " folded" else ""),
+				class = "sb-stage stage-" .. g.id
+					.. (if g.folded then " folded" else "")
+					.. (if stage_cur_sess ~= nil then " has-cur" else ""),
 			})
 			local head = kit.el(sec, "h", "div", { class = "sb-stage-h" })
 			local toggle = kit.el(head, "tg", "button", {
@@ -487,6 +552,13 @@ function M.render(kit: any, scope: any, parent: any, model: any, q_lower: string
 			})
 			kit.el(toggle, "dot", "span", { class = "sb-stage-dot stage-" .. g.id })
 			kit.el(toggle, "lbl", "span", { class = "sb-stage-lbl", text = g.label })
+			if g.folded and stage_cur_sess ~= nil then
+				kit.el(toggle, "cur", "span", {
+					class = "sb-stage-cur",
+					text = stage_cur_sess.name or "",
+					title = "Session đang mở: " .. tostring(stage_cur_sess.name or ""),
+				})
+			end
 
 			local bwrap = kit.el(head, "b", "div", { class = "sb-badges" })
 			render_badges(kit, bwrap, g.counts, bv)
@@ -533,7 +605,7 @@ function M.render(kit: any, scope: any, parent: any, model: any, q_lower: string
 					if #bots > 0 then
 						local expanded = (g.bots_expanded == true) or (q_lower ~= "")
 						local pill = kit.el(list, "botpill", "button", {
-							class = "sb-bot-pill",
+							class = if bot_has_cur and not expanded then "sb-bot-pill has-cur" else "sb-bot-pill",
 							on = {
 								click = function(u)
 									shared.send(u, "toggle_group_bots", { stage = g.id })
@@ -548,6 +620,9 @@ function M.render(kit: any, scope: any, parent: any, model: any, q_lower: string
 							class = "sb-bot-pill-t",
 							text = tostring(#bots) .. " bot sessions",
 						})
+						if bot_has_cur and not expanded then
+							kit.el(pill, "cur", "span", { class = "sb-cur-tag", text = "Đang mở" })
+						end
 						if expanded then
 							for _, sess in ipairs(bots) do
 								render_session_card(kit, scope, list, sess, show_cmd)

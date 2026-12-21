@@ -828,6 +828,19 @@ local function schedule_plan_tick()
 		end
 		pcall(agy.refresh_plan_pending, cx)
 		pcall(agy.refresh, cx)
+		if last_snap then
+			local ok_cs, cur_s = pcall(function()
+				return cx.sessions:current()
+			end)
+			local cur_sid = if ok_cs and cur_s and type(cur_s.id) == "number" then cur_s.id else nil
+			local ok_f, cur_pid = pcall(function()
+				return cx.session:focused()
+			end)
+			local focus_pid = if ok_f then cur_pid else nil
+			if cur_sid ~= last_snap.focused_session or focus_pid ~= last_snap.focused_pane then
+				schedule_push(cx)
+			end
+		end
 		schedule_plan_tick()
 	end)
 end

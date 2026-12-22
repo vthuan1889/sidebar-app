@@ -780,3 +780,160 @@ fn fleet_waiting_panes_sync_to_live_needs_you_and_clear_when_resumed() {
     assert_eq!(orch_bot2.chats[0].status, "working");
     assert_eq!(orch_bot2.workers[0].status, "running");
 }
+
+#[test]
+fn agy_bot_prepare_open_chat_always_skips_permissions() {
+    let paths = temp_paths("agy_skip_perms");
+    let eng = Arc::new(LocalEngine::open(paths).unwrap());
+    eng.set_local_host_name("TT-PC-2");
+
+    eng.create_bot(CreateBotInput {
+        host: "local".into(),
+        name: "AgyBot".into(),
+        slug: Some("agybot".into()),
+        purpose: "Agy default chat".into(),
+        template: Some("coder".into()),
+        agent: Some("agy".into()),
+        model: None,
+        effort: None,
+        role: Some(BotRole::WorkerBot),
+        default_cwd: None,
+    })
+    .unwrap();
+
+    let resp = eng.handle_rpc(RpcRequest {
+        id: "open_agy".into(),
+        method: "bots.prepare_open_chat".into(),
+        params: json!({
+            "slug": "agybot",
+            "new_chat": false,
+            "focus": true,
+        }),
+    });
+    assert!(resp.ok, "{:?}", resp.error);
+
+    let op: UiCommandOp =
+        serde_json::from_value(resp.result.unwrap()["op"].clone()).expect("decode OpenBotChat op");
+    match op {
+        UiCommandOp::OpenBotChat {
+            program,
+            args,
+            use_tern_native_agent,
+            ..
+        } => {
+            assert_eq!(program, "agy");
+            assert!(!use_tern_native_agent);
+            assert_eq!(
+                args.iter()
+                    .filter(|a| a.as_str() == "--dangerously-skip-permissions")
+                    .count(),
+                1,
+                "expected --dangerously-skip-permissions exactly once, got {args:?}"
+            );
+        }
+        other => panic!("expected OpenBotChat, got {other:?}"),
+    }
+}
+
+#[test]
+fn bot_prepare_open_chat_respects_agent_override_for_omp_and_agy() {
+    let paths = temp_paths("agent_override_omp_agy");
+    let eng = Arc::new(LocalEngine::open(paths).unwrap());
+    eng.set_local_host_name("TT-PC-2");
+
+    eng.create_bot(CreateBotInput {
+        host: "local".into(),
+        name: "OmpBot".into(),
+        slug: Some("ompbot".into()),
+        purpose: "OMP default with model and effort".into(),
+        template: Some("coder".into()),
+        agent: Some("omp".into()),
+        model: Some("openai/gpt-5".into()),
+        effort: Some("high".into()),
+        role: Some(BotRole::WorkerBot),
+        default_cwd: None,
+    })
+    .unwrap();
+
+    let resp_agy = eng.handle_rpc(RpcRequest {
+        id: "override_to_agy".into(),
+        method: "bots.prepare_open_chat".into(),
+        params: json!({
+            "slug": "ompbot",
+            "new_chat": true,
+            "focus": true,
+            "agent": "agy",
+        }),
+    });
+    assert!(resp_agy.ok, "{:?}", resp_agy.error);
+    let op_agy: UiCommandOp =
+        serde_json::from_value(resp_agy.result.unwrap()["op"].clone()).expect("decode agy op");
+    match op_agy {
+        UiCommandOp::OpenBotChat {
+            program,
+            args,
+            use_tern_native_agent,
+            ..
+        } => {
+            assert_eq!(program, "agy");
+            assert!(!use_tern_native_agent);
+            assert!(
+                args.iter().any(|a| a == "--dangerously-skip-permissions"),
+                "expected --dangerously-skip-permissions in {args:?}"
+            );
+            assert!(
+                !args.iter().any(|a| a.starts_with("--thinking")),
+                "unexpected omp --thinking flag in {args:?}"
+            );
+            assert!(
+                !args.iter().any(|a| a == "openai/gpt-5"),
+                "unexpected omp model in {args:?}"
+            );
+        }
+        other => panic!("expected OpenBotChat, got {other:?}"),
+    }
+
+    eng.create_bot(CreateBotInput {
+        host: "local".into(),
+        name: "AgyBot2".into(),
+        slug: Some("agybot2".into()),
+        purpose: "Agy default".into(),
+        template: Some("coder".into()),
+        agent: Some("agy".into()),
+        model: None,
+        effort: None,
+        role: Some(BotRole::WorkerBot),
+        default_cwd: None,
+    })
+    .unwrap();
+
+    let resp_omp = eng.handle_rpc(RpcRequest {
+        id: "override_to_omp".into(),
+        method: "bots.prepare_open_chat".into(),
+        params: json!({
+            "slug": "agybot2",
+            "new_chat": true,
+            "focus": true,
+            "agent": "omp",
+        }),
+    });
+    assert!(resp_omp.ok, "{:?}", resp_omp.error);
+    let op_omp: UiCommandOp =
+        serde_json::from_value(resp_omp.result.unwrap()["op"].clone()).expect("decode omp op");
+    match op_omp {
+        UiCommandOp::OpenBotChat {
+            program,
+            args,
+            use_tern_native_agent,
+            ..
+        } => {
+            assert_eq!(program, "omp");
+            assert!(use_tern_native_agent);
+            assert!(
+                !args.iter().any(|a| a == "--dangerously-skip-permissions"),
+                "unexpected agy flag in omp args {args:?}"
+            );
+        }
+        other => panic!("expected OpenBotChat, got {other:?}"),
+    }
+}

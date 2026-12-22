@@ -334,6 +334,37 @@ impl LocalEngine {
             // A new pane reads SOUL.md and MEMORY.md from the preamble just written.
             crate::home::record_home_given(&home_dir, &chat.id);
         }
+        // [omp-persistent:start]
+        let wants_omp_persistent = chat_kind != "automation"
+            && BotAgent::from_str_lossy(eff_agent) == BotAgent::Omp
+            && overrides.omp_extension_file.is_none();
+        let mut overrides = overrides;
+        if wants_omp_persistent {
+            let defaults = self.db.get_automation_defaults().unwrap_or_default();
+            let resolved_p = resolve_automation_exec_config(
+                &defaults,
+                &rec.base_profile(),
+                &rec.automation_config,
+                &AutomationExecConfig::default(),
+            );
+            let host_name = self.resolved_host(&rec);
+            if let Ok(Some(stub)) = crate::omp_persistent::prepare_launch_extension(
+                &self.paths,
+                &format!("chat_{}", chat.id),
+                &resolved_p.omp_persistent,
+                crate::omp_persistent::OmpLaunchContext {
+                    host: Some(host_name),
+                    bot_slug: Some(rec.slug.clone()),
+                    chat_id: Some(chat.id.clone()),
+                    auto_start: false,
+                    verify_cwd: rec.default_cwd.clone(),
+                    ..Default::default()
+                },
+            ) {
+                overrides.omp_extension_file = Some(stub);
+            }
+        }
+        // [omp-persistent:end]
         let launch = build_launch_spec_with_overrides(
             &rec,
             &chat,
@@ -493,6 +524,14 @@ impl LocalEngine {
             )
         };
 
+        // [omp-persistent:start]
+        let persistent_section = if resolved.coordinator.agent.eq_ignore_ascii_case("omp") {
+            crate::omp_persistent::render_prompt_section(&resolved.omp_persistent, false)
+        } else {
+            String::new()
+        };
+        // [omp-persistent:end]
+
         let file_content = format!(
             "# Automation Run: {}\n\n\
              - Automation ID: `{}`\n\
@@ -502,6 +541,7 @@ impl LocalEngine {
              - Orchestration Run ID: `{}`\n\
              - Coordinator Profile: `{coord_desc}`\n\
              - Subagent Swarm Profile: `{worker_desc}`\n\n\
+             {persistent_section}\
              {swarm_section}\
              ## Automation Objective & Prompt\n\n\
              {body}\n",
@@ -899,11 +939,48 @@ impl LocalEngine {
                 return Err(err);
             }
         };
+        // [omp-persistent:start]
+        let omp_p_cfg = if agent.eq_ignore_ascii_case("omp") {
+            crate::omp_persistent::parse_persistent_params(params)
+        } else {
+            tern_bot_proto::OmpPersistentConfig::default()
+        };
+        let omp_extension_file = if agent.eq_ignore_ascii_case("omp") {
+            let p_section = crate::omp_persistent::render_prompt_section(&omp_p_cfg, true);
+            if !p_section.is_empty()
+                && let Ok(existing) = fs::read_to_string(&prompt_path)
+            {
+                let _ = atomic_write_text(&prompt_path, &format!("{existing}\n{p_section}"), false);
+            }
+            crate::omp_persistent::prepare_launch_extension(
+                &self.paths,
+                &format!("worker_{dispatch_id}"),
+                &omp_p_cfg,
+                crate::omp_persistent::OmpLaunchContext {
+                    host: Some(self.resolved_host(&bot)),
+                    bot_slug: Some(bot.slug.clone()),
+                    run_id: Some(run.id.clone()),
+                    dispatch_id: Some(dispatch_id.clone()),
+                    linked_item_id: task.item_id,
+                    auto_start: omp_p_cfg.is_auto_armed(),
+                    objective: Some(task.spec.clone()),
+                    verify_cwd: Some(work_dir_str.clone()),
+                    ..Default::default()
+                },
+            )
+            .ok()
+            .flatten()
+        } else {
+            None
+        };
+        // [omp-persistent:end]
         let launch = build_worker_launch_spec(
             &agent,
             model.as_deref(),
             effort.as_deref(),
             None,
+            // [omp-persistent]
+            omp_extension_file.as_deref(),
             &work_dir,
             &prompt_path,
             &self.paths.root,
@@ -1112,8 +1189,30 @@ impl LocalEngine {
                     .and_then(Value::as_str)
                     .map(ToString::to_string);
                 let focus = params.get("focus").and_then(Value::as_bool).unwrap_or(true);
-                let prepared =
-                    self.prepare_open_chat(slug, chat_id, new_chat, title, initial_prompt, focus)?;
+                let agent = params
+                    .get("agent")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                let prepared = if agent.is_some() {
+                    self.prepare_open_chat_with_options(
+                        slug,
+                        chat_id,
+                        new_chat,
+                        "task",
+                        title,
+                        initial_prompt,
+                        focus,
+                        LaunchOverrides {
+                            agent,
+                            ..LaunchOverrides::default()
+                        },
+                        title.map(ToString::to_string),
+                    )?
+                } else {
+                    self.prepare_open_chat(slug, chat_id, new_chat, title, initial_prompt, focus)?
+                };
                 Ok(serde_json::to_value(prepared).unwrap_or_default())
             }
             "bots.bind_chat_pane" => {
@@ -1457,9 +1556,10 @@ impl LocalEngine {
                     ""
                 };
                 let turn_body = format!(
-                    "Owner answered Needs You Work Item #{item_id} \"{}\":{ask_part}\nAnswer: {}\nInspect item details if needed: `{} item show {item_id}`.{unblocked_note}",
+                    "Owner answered Needs You Work Item #{item_id} \"{}\":{ask_part}\nAnswer: {}\n{}\nInspect item details if needed: `{} item show {item_id}`.{unblocked_note}",
                     item.title,
                     text.trim(),
+                    crate::preamble::REASK_GUIDANCE,
                     crate::preamble::CLI_BIN,
                 );
                 if let Some(rec) = &owner_bot {
@@ -1788,11 +1888,47 @@ impl LocalEngine {
                     cwd,
                     reply_to,
                 )?;
+                // [omp-persistent:start]
+                let mut omp_ext_out: Option<String> = None;
+                let w_agent = params.get("agent").and_then(Value::as_str).unwrap_or("omp");
+                if w_agent.eq_ignore_ascii_case("omp") {
+                    let omp_p_cfg = crate::omp_persistent::parse_persistent_params(&params);
+                    let p_section = crate::omp_persistent::render_prompt_section(&omp_p_cfg, true);
+                    if !p_section.is_empty()
+                        && let Ok(existing) = fs::read_to_string(&p)
+                    {
+                        let _ = atomic_write_text(&p, &format!("{existing}\n{p_section}"), false);
+                    }
+                    if let Ok(Some(stub)) = crate::omp_persistent::prepare_launch_extension(
+                        &self.paths,
+                        &format!("worker_{dispatch_id}"),
+                        &omp_p_cfg,
+                        crate::omp_persistent::OmpLaunchContext {
+                            host: Some(self.local_host_name()),
+                            bot_slug: Some(slug.to_string()),
+                            run_id: Some(run_id.to_string()),
+                            dispatch_id: Some(dispatch_id.to_string()),
+                            linked_item_id: params.get("linked_item_id").and_then(Value::as_i64),
+                            auto_start: omp_p_cfg.is_auto_armed(),
+                            objective: Some(spec.to_string()),
+                            verify_cwd: Some(cwd.to_string()),
+                            ..Default::default()
+                        },
+                    ) {
+                        omp_ext_out = Some(stub.to_string_lossy().to_string());
+                    }
+                }
+                // [omp-persistent:end]
                 Ok(json!({
                     "prompt_file": p.to_string_lossy(),
                     "initial_prompt": init,
+                    // [omp-persistent]
+                    "omp_extension_file": omp_ext_out,
                 }))
             }
+            // [omp-persistent:start]
+            "omp_persistent.event" => crate::omp_persistent::handle_event(self, &params),
+            // [omp-persistent:end]
             "workers.prepare_start" => {
                 let prepared = self.prepare_worker_start_local(&params)?;
                 Ok(serde_json::to_value(prepared).unwrap_or_default())

@@ -318,6 +318,12 @@ local function decode_payload(raw: any): { [string]: any }
 	return {}
 end
 
+local function notify_bot_pane_closed(pid: number)
+	bot_bridge.send({ type = "tern_event", event = "pane_closed", pane_id = pid })
+	bot_bridge.on_pane_closed(pid)
+	agy.on_pane_closed(pid)
+end
+
 local function after_action(cx: WindowCx)
 	sync_views(cx, true)
 end
@@ -530,7 +536,7 @@ on_ui_event = function(ev: { key: string, ev: string, value: string, [string]: a
 		sync_views(cx, true)
 	elseif act == "toggle_fold_bot" then
 		if type(p.bot_ref) == "string" then
-			state.toggle_fold_bot(p.bot_ref)
+			state.toggle_fold_bot(p.bot_ref, if type(p.folded) == "boolean" then p.folded else nil)
 			sync_views(cx, true)
 		end
 	elseif act == "toggle_fold_bot_host" then
@@ -538,6 +544,49 @@ on_ui_event = function(ev: { key: string, ev: string, value: string, [string]: a
 			state.toggle_fold_bot_host(p.host_name)
 			sync_views(cx, true)
 		end
+	elseif act == "toggle_fold_bot_stage" then
+		if type(p.stage) == "string" then
+			state.toggle_fold_bot_stage(p.stage)
+			sync_views(cx, true)
+		end
+	elseif act == "set_bots_group_by" then
+		if type(p.mode) == "string" then
+			state.set_bots_group_by(p.mode)
+			sync_views(cx, true)
+		end
+	elseif act == "toggle_bots_hosts_expanded" then
+		state.toggle_bots_hosts_expanded()
+		sync_views(cx, true)
+	elseif act == "toggle_bots_hide_empty" then
+		state.toggle_bots_hide_empty()
+		sync_views(cx, true)
+	elseif act == "set_all_bots_folded" then
+		if type(p.bot_refs) == "table" then
+			state.set_all_bots_folded(p.bot_refs, p.folded == true)
+			sync_views(cx, true)
+		end
+	elseif act == "reorder_bot" then
+		if type(p.bot_ref) == "string" and p.bot_ref ~= "" and tonumber(p.pos) ~= nil then
+			local all_brefs: { string } = {}
+			local cur_model = state.build_sidebar_model(snap, bots_snap)
+			if cur_model.bots and type(cur_model.bots.bots) == "table" then
+				for _, b in ipairs(cur_model.bots.bots) do
+					local br = tostring(b.bot_ref or "")
+					if br ~= "" then
+						table.insert(all_brefs, br)
+					end
+				end
+			end
+			local scope_brefs = if type(p.scope_brefs) == "table" then p.scope_brefs else {}
+			state.reorder_bot(p.bot_ref, tonumber(p.pos) or 1, scope_brefs, all_brefs)
+			sync_views(cx, true)
+		end
+	elseif act == "bot_close_session" then
+		actions.close_bot_session(cx, p, notify_bot_pane_closed, after_action)
+		bot_bridge.send({ type = "bot_refresh" })
+	elseif act == "bot_close_chat_tab" then
+		actions.close_bot_chat_tab(cx, p, notify_bot_pane_closed, after_action)
+		bot_bridge.send({ type = "bot_refresh" })
 	elseif act == "select_bot" then
 		if type(p.bot_ref) == "string" and p.bot_ref ~= "" then
 			inspected_bot_ref = p.bot_ref
@@ -597,6 +646,7 @@ on_ui_event = function(ev: { key: string, ev: string, value: string, [string]: a
 				bot_ref = p.bot_ref,
 				chat_id = if type(p.chat_id) == "string" and p.chat_id ~= "" then p.chat_id else nil,
 				new_chat = p.new_chat == true,
+				agent = if type(p.agent) == "string" and p.agent ~= "" then p.agent else nil,
 			})
 		end
 	elseif act == "bot_open_worker" then

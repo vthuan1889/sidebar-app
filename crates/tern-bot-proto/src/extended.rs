@@ -45,6 +45,74 @@ impl AgentModelProfile {
     }
 }
 
+// [omp-persistent:start]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OmpPersistentConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_rounds: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_minutes: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_agents: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_cmd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_timeout_s: Option<u32>,
+}
+
+impl OmpPersistentConfig {
+    pub fn normalized(&self) -> Self {
+        let verify_cmd = self
+            .verify_cmd
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| {
+                !s.is_empty()
+                    && !s.eq_ignore_ascii_case("off")
+                    && !s.eq_ignore_ascii_case("none")
+            })
+            .map(ToString::to_string);
+        Self {
+            enabled: self.enabled,
+            max_rounds: self.max_rounds.filter(|&v| v > 0),
+            max_minutes: self.max_minutes.filter(|&v| v > 0),
+            max_agents: self.max_agents,
+            verify_cmd,
+            verify_timeout_s: self.verify_timeout_s.filter(|&v| v > 0),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        let n = self.normalized();
+        n.enabled.is_none()
+            && n.max_rounds.is_none()
+            && n.max_minutes.is_none()
+            && n.max_agents.is_none()
+            && n.verify_cmd.is_none()
+            && n.verify_timeout_s.is_none()
+    }
+
+    pub fn merge_over(&self, fallback: &Self) -> Self {
+        let a = self.normalized();
+        let b = fallback.normalized();
+        Self {
+            enabled: a.enabled.or(b.enabled),
+            max_rounds: a.max_rounds.or(b.max_rounds),
+            max_minutes: a.max_minutes.or(b.max_minutes),
+            max_agents: a.max_agents.or(b.max_agents),
+            verify_cmd: a.verify_cmd.or(b.verify_cmd),
+            verify_timeout_s: a.verify_timeout_s.or(b.verify_timeout_s),
+        }
+    }
+
+    pub fn is_auto_armed(&self) -> bool {
+        self.enabled == Some(true)
+    }
+}
+// [omp-persistent:end]
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AutomationExecConfig {
     #[serde(default)]
@@ -53,19 +121,36 @@ pub struct AutomationExecConfig {
     pub worker: AgentModelProfile,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub swarm_enabled: Option<bool>,
+    // [omp-persistent:start]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub omp_persistent: Option<OmpPersistentConfig>,
+    // [omp-persistent:end]
 }
 
 impl AutomationExecConfig {
     pub fn normalized(&self) -> Self {
+        // [omp-persistent:start]
+        let omp_persistent = self
+            .omp_persistent
+            .as_ref()
+            .map(OmpPersistentConfig::normalized)
+            .filter(|c| !c.is_empty());
+        // [omp-persistent:end]
         Self {
             coordinator: self.coordinator.normalized(),
             worker: self.worker.normalized(),
             swarm_enabled: self.swarm_enabled,
+            // [omp-persistent]
+            omp_persistent,
         }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.coordinator.is_empty() && self.worker.is_empty() && self.swarm_enabled.is_none()
+        self.coordinator.is_empty()
+            && self.worker.is_empty()
+            && self.swarm_enabled.is_none()
+            // [omp-persistent]
+            && self.omp_persistent.as_ref().is_none_or(OmpPersistentConfig::is_empty)
     }
 
     pub fn default_global() -> Self {
@@ -81,6 +166,8 @@ impl AutomationExecConfig {
                 effort: None,
             },
             swarm_enabled: Some(true),
+            // [omp-persistent]
+            omp_persistent: None,
         }
     }
 }
@@ -101,6 +188,10 @@ pub struct ResolvedAutomationExecConfig {
     pub coordinator: ResolvedAgentProfile,
     pub worker: ResolvedAgentProfile,
     pub swarm_enabled: bool,
+    // [omp-persistent:start]
+    #[serde(default)]
+    pub omp_persistent: OmpPersistentConfig,
+    // [omp-persistent:end]
 }
 
 fn resolve_profile_stack(
@@ -193,10 +284,20 @@ pub fn resolve_automation_exec_config(
         .or(g.swarm_enabled)
         .unwrap_or(true);
 
+    // [omp-persistent:start]
+    let omp_persistent = ao
+        .omp_persistent
+        .unwrap_or_default()
+        .merge_over(&bo.omp_persistent.unwrap_or_default())
+        .merge_over(&g.omp_persistent.unwrap_or_default());
+    // [omp-persistent:end]
+
     ResolvedAutomationExecConfig {
         coordinator,
         worker,
         swarm_enabled,
+        // [omp-persistent]
+        omp_persistent,
     }
 }
 

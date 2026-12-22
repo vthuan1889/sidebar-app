@@ -21,6 +21,11 @@ fn main() {
     collect_rs_dir(&manifest_dir.join("src"), "crates/tern-bot/src", &mut files);
     collect_single(&proto_dir.join("Cargo.toml"), "crates/tern-bot-proto/Cargo.toml", &mut files);
     collect_rs_dir(&proto_dir.join("src"), "crates/tern-bot-proto/src", &mut files);
+    // [omp-persistent:start]
+    let omp_ext_dir = manifest_dir.join("omp-persistent");
+    collect_single(&omp_ext_dir.join("LICENSE"), "crates/tern-bot/omp-persistent/LICENSE", &mut files);
+    collect_ext_dir(&omp_ext_dir, "crates/tern-bot/omp-persistent", "ts", &mut files);
+    // [omp-persistent:end]
 
     files.sort_by(|a, b| a.0.cmp(&b.0));
 
@@ -29,6 +34,9 @@ fn main() {
     println!("cargo:rerun-if-changed={}", manifest_dir.join("src").display());
     println!("cargo:rerun-if-changed={}", proto_dir.join("Cargo.toml").display());
     println!("cargo:rerun-if-changed={}", proto_dir.join("src").display());
+    // [omp-persistent:start]
+    println!("cargo:rerun-if-changed={}", omp_ext_dir.display());
+    // [omp-persistent:end]
 
     let mut hasher = Sha256::new();
     for (rel, abs) in &files {
@@ -53,20 +61,29 @@ fn collect_single(path: &Path, rel: &str, out: &mut Vec<(String, PathBuf)>) {
 }
 
 fn collect_rs_dir(dir: &Path, prefix: &str, out: &mut Vec<(String, PathBuf)>) {
+    collect_ext_dir(dir, prefix, "rs", out);
+}
+
+// [omp-persistent:start]
+fn collect_ext_dir(dir: &Path, prefix: &str, ext: &str, out: &mut Vec<(String, PathBuf)>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     for ent in entries.flatten() {
         let path = ent.path();
         let name = ent.file_name().to_string_lossy().to_string();
+        if ext == "ts" && name == "test" {
+            continue;
+        }
         let rel = format!("{prefix}/{name}");
         if path.is_dir() {
-            collect_rs_dir(&path, &rel, out);
-        } else if path.extension().and_then(|s| s.to_str()) == Some("rs") {
+            collect_ext_dir(&path, &rel, ext, out);
+        } else if path.extension().and_then(|s| s.to_str()) == Some(ext) {
             out.push((rel, path));
         }
     }
 }
+// [omp-persistent:end]
 
 fn normalize_lf(bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(bytes.len());

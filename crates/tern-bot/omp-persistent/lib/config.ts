@@ -1,0 +1,189 @@
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import type { PersistentConfig } from "./types.ts";
+import { DEFAULT_VERIFY_TIMEOUT_SECONDS } from "./verify.ts";
+
+export const PLUGIN_NAME = "omp-persistent-mode";
+
+export const DEFAULT_CONFIG: Readonly<PersistentConfig> = Object.freeze({
+	defaultMaxRounds: 50,
+	defaultMaxMinutes: 120,
+	maxConsecutiveErrors: 3,
+	maxParallelAgents: 4,
+});
+
+/** Upper limit on total persistent_team worker attempts a model-started run may request (`max_agents`). */
+export const DEFAULT_MAX_TEAM_AGENTS = 16;
+
+function readJsonFile(filePath: string): Record<string, unknown> | undefined {
+	try {
+		const raw = fs.readFileSync(filePath, "utf8");
+		const parsed: unknown = JSON.parse(raw);
+		return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+			? (parsed as Record<string, unknown>)
+			: undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+function resolveUserPluginsLockfile(home: string, env: NodeJS.ProcessEnv): string {
+	const xdgDataHome = env.XDG_DATA_HOME?.trim();
+	if (xdgDataHome) {
+		const xdgLock = path.join(xdgDataHome, "omp", "plugins", "omp-plugins.lock.json");
+		if (fs.existsSync(xdgLock)) return xdgLock;
+	}
+	return path.join(home, ".omp", "plugins", "omp-plugins.lock.json");
+}
+
+function readSettingsFromObject(
+	root: Record<string, unknown> | undefined,
+	pluginName: string,
+): Record<string, unknown> {
+	if (!root) return {};
+	const settings = root.settings;
+	if (!settings || typeof settings !== "object" || Array.isArray(settings)) return {};
+	const entry = (settings as Record<string, unknown>)[pluginName];
+	if (!entry || typeof entry !== "object" || Array.isArray(entry)) return {};
+	return entry as Record<string, unknown>;
+}
+
+function parsePositiveInt(value: unknown, fallback: number): number {
+	const num = typeof value === "string" && value.trim() !== "" ? Number(value) : value;
+	if (typeof num === "number" && Number.isSafeInteger(num) && num >= 1) return num;
+	return fallback;
+}
+
+function parseOptionalPositiveInt(value: unknown): number | undefined {
+	const num = typeof value === "string" && value.trim() !== "" ? Number(value) : value;
+	if (typeof num === "number" && Number.isSafeInteger(num) && num >= 1) return num;
+	return undefined;
+}
+
+function parsePositiveNumber(value: unknown, fallback: number): number {
+	const num = typeof value === "string" && value.trim() !== "" ? Number(value) : value;
+	if (typeof num === "number" && Number.isFinite(num) && num > 0 && Number.isFinite(num * 60_000)) {
+		return num;
+	}
+	return fallback;
+}
+
+function parseOptionalPositiveNumber(value: unknown): number | undefined {
+	const num = typeof value === "string" && value.trim() !== "" ? Number(value) : value;
+	if (typeof num === "number" && Number.isFinite(num) && num > 0 && Number.isFinite(num * 60_000)) {
+		return num;
+	}
+	return undefined;
+}
+
+/**
+ * Numeric limits a project override may only lower. A project override is
+ * repository content and may be untrusted, so it can never raise these above
+ * the user or built-in value, and it cannot set any other setting (such as
+ * `teamModel`).
+ */
+const PROJECT_LOWER_ONLY_LIMITS: Readonly<
+	Record<string, { parse: (value: unknown) => number | undefined; fallback: number }>
+> = Object.freeze({
+	defaultMaxRounds: { parse: parseOptionalPositiveInt, fallback: DEFAULT_CONFIG.defaultMaxRounds },
+	defaultMaxMinutes: { parse: parseOptionalPositiveNumber, fallback: DEFAULT_CONFIG.defaultMaxMinutes },
+	maxConsecutiveErrors: { parse: parseOptionalPositiveInt, fallback: DEFAULT_CONFIG.maxConsecutiveErrors },
+	maxParallelAgents: { parse: parseOptionalPositiveInt, fallback: DEFAULT_CONFIG.maxParallelAgents },
+	maxTeamAgents: { parse: parseOptionalPositiveInt, fallback: DEFAULT_MAX_TEAM_AGENTS },
+	verifyTimeoutSeconds: { parse: parseOptionalPositiveInt, fallback: DEFAULT_VERIFY_TIMEOUT_SECONDS },
+});
+
+function applyProjectOverrides(
+	merged: Record<string, unknown>,
+	projectSettings: Record<string, unknown>,
+	onDiagnostic?: (message: string) => void,
+): void {
+	for (const [key, value] of Object.entries(projectSettings)) {
+		const label = JSON.stringify(key).slice(0, 64);
+		if (!Object.hasOwn(PROJECT_LOWER_ONLY_LIMITS, key)) {
+			onDiagnostic?.(`Ignored project override ${label}: project settings can only lower numeric limits`);
+			continue;
+		}
+		const limit = PROJECT_LOWER_ONLY_LIMITS[key];
+		const requested = limit.parse(value);
+		if (requested === undefined) {
+			onDiagnostic?.(`Ignored project override ${label}: invalid value`);
+			continue;
+		}
+		const current = limit.parse(merged[key]) ?? limit.fallback;
+		if (requested > current) {
+			onDiagnostic?.(`Ignored project override ${label}: ${requested} would raise the limit above ${current}`);
+			continue;
+		}
+		merged[key] = requested;
+	}
+}
+
+/**
+ * Load plugin configuration from:
+ * 1. Built-in defaults
+ * 2. User plugin lockfile (~/.omp/plugins/omp-plugins.lock.json)
+ * 3. Project overrides (<cwd>/.omp/plugin-overrides.json, fallback .pi/plugin-overrides.json),
+ *    which may only lower numeric limits (see PROJECT_LOWER_ONLY_LIMITS)
+ * 4. Environment variables (OMP_PERSISTENT_*)
+ */
+export function loadPersistentConfig(options?: {
+	cwd?: string;
+	home?: string;
+	env?: NodeJS.ProcessEnv;
+	pluginName?: string;
+	onDiagnostic?: (message: string) => void;
+}): PersistentConfig {
+	const cwd = options?.cwd ?? process.cwd();
+	const home = options?.home ?? os.homedir();
+	const env = options?.env ?? process.env;
+	const pluginName = options?.pluginName ?? PLUGIN_NAME;
+
+	const lockPath = resolveUserPluginsLockfile(home, env);
+	const userSettings = readSettingsFromObject(readJsonFile(lockPath), pluginName);
+
+	let projectSettings: Record<string, unknown> = {};
+	for (const rel of [path.join(".omp", "plugin-overrides.json"), path.join(".pi", "plugin-overrides.json")]) {
+		const candidate = readJsonFile(path.join(cwd, rel));
+		if (candidate) {
+			projectSettings = readSettingsFromObject(candidate, pluginName);
+			break;
+		}
+	}
+
+	const merged: Record<string, unknown> = { ...userSettings };
+	applyProjectOverrides(merged, projectSettings, options?.onDiagnostic);
+
+	if (env.OMP_PERSISTENT_MAX_ROUNDS !== undefined) merged.defaultMaxRounds = env.OMP_PERSISTENT_MAX_ROUNDS;
+	if (env.OMP_PERSISTENT_MAX_MINUTES !== undefined) merged.defaultMaxMinutes = env.OMP_PERSISTENT_MAX_MINUTES;
+	if (env.OMP_PERSISTENT_MAX_CONSECUTIVE_ERRORS !== undefined) {
+		merged.maxConsecutiveErrors = env.OMP_PERSISTENT_MAX_CONSECUTIVE_ERRORS;
+	}
+	if (env.OMP_PERSISTENT_MAX_PARALLEL_AGENTS !== undefined) {
+		merged.maxParallelAgents = env.OMP_PERSISTENT_MAX_PARALLEL_AGENTS;
+	}
+	if (env.OMP_PERSISTENT_MAX_TEAM_AGENTS !== undefined) {
+		merged.maxTeamAgents = env.OMP_PERSISTENT_MAX_TEAM_AGENTS;
+	}
+	if (env.OMP_PERSISTENT_TEAM_MODEL !== undefined) {
+		merged.teamModel = env.OMP_PERSISTENT_TEAM_MODEL;
+	}
+	if (env.OMP_PERSISTENT_VERIFY_TIMEOUT_SECONDS !== undefined) {
+		merged.verifyTimeoutSeconds = env.OMP_PERSISTENT_VERIFY_TIMEOUT_SECONDS;
+	}
+
+	const teamModel = typeof merged.teamModel === "string" && merged.teamModel.trim() ? merged.teamModel.trim() : undefined;
+	const verifyTimeoutSeconds = parseOptionalPositiveInt(merged.verifyTimeoutSeconds);
+	const maxTeamAgents = parseOptionalPositiveInt(merged.maxTeamAgents);
+
+	return {
+		defaultMaxRounds: parsePositiveInt(merged.defaultMaxRounds, DEFAULT_CONFIG.defaultMaxRounds),
+		defaultMaxMinutes: parsePositiveNumber(merged.defaultMaxMinutes, DEFAULT_CONFIG.defaultMaxMinutes),
+		maxConsecutiveErrors: parsePositiveInt(merged.maxConsecutiveErrors, DEFAULT_CONFIG.maxConsecutiveErrors),
+		maxParallelAgents: parsePositiveInt(merged.maxParallelAgents, DEFAULT_CONFIG.maxParallelAgents),
+		...(maxTeamAgents !== undefined ? { maxTeamAgents } : {}),
+		...(teamModel ? { teamModel } : {}),
+		...(verifyTimeoutSeconds !== undefined ? { verifyTimeoutSeconds } : {}),
+	};
+}

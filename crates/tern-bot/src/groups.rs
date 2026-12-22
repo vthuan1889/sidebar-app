@@ -186,9 +186,18 @@ pub fn extract_mentions(
     let masked: Vec<char> = mask_unaddressed(text).chars().collect();
     let mut matched = Vec::new();
     let mut seen = HashSet::new();
+    let mut previous_end: Option<usize> = None;
 
     for i in 0..masked.len() {
         if masked[i] != '@' || (i > 0 && is_mention_word_char(masked[i - 1])) {
+            continue;
+        }
+        // `/`, `=` and `#` glue an `@` into a link (`example.org/@Alice`, `?to=@x`) unless right
+        // after a mention (`@Alice/@Bob`).
+        if i > 0
+            && matches!(masked[i - 1], '/' | '=' | '#')
+            && previous_end.is_none_or(|end| i - 1 > end)
+        {
             continue;
         }
         let rest = &masked[i + 1..];
@@ -265,6 +274,15 @@ pub fn extract_mentions(
             }
         }
 
+        previous_end = Some(if chosen.is_empty() {
+            i + 1
+                + masked[i + 1..]
+                    .iter()
+                    .take_while(|&&c| !c.is_whitespace() && c != '@')
+                    .count()
+        } else {
+            i + 1 + chosen_len
+        });
         for idx in chosen {
             let m = &members[idx];
             let full = format!("{}/{}", m.host_name, m.bot_slug);

@@ -1484,6 +1484,7 @@ impl Hub {
                 bot_ref,
                 chat_id,
                 new_chat,
+                agent,
             } => {
                 if let Ok(br) = tern_bot_proto::BotRef::parse(&bot_ref) {
                     let prep_res = self.route_rpc(
@@ -1493,6 +1494,7 @@ impl Hub {
                             "slug": br.slug,
                             "chat_id": chat_id,
                             "new_chat": new_chat,
+                            "agent": agent,
                             "focus": true,
                         }),
                     );
@@ -2213,6 +2215,9 @@ impl Hub {
             )
         };
 
+        // [omp-persistent:start]
+        let omp_p_cfg = crate::omp_persistent::parse_persistent_params(params);
+        // [omp-persistent:end]
         let prompt_res = self
             .route_rpc(
                 &target_host,
@@ -2225,9 +2230,22 @@ impl Hub {
                     "spec": task.spec,
                     "cwd": work_cwd,
                     "reply_to": format!("bot:{}", run.bot_ref),
+                    // [omp-persistent:start]
+                    "agent": agent,
+                    "linked_item_id": task.item_id,
+                    "omp_persistent": omp_p_cfg,
+                    // [omp-persistent:end]
                 }),
             )
             .ok();
+        // [omp-persistent:start]
+        let omp_ext_path = prompt_res
+            .as_ref()
+            .and_then(|v| v.get("omp_extension_file"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(std::path::PathBuf::from);
+        // [omp-persistent:end]
         let prompt_file = prompt_res
             .as_ref()
             .and_then(|v| v.get("prompt_file"))
@@ -2274,6 +2292,8 @@ impl Hub {
                 model.as_deref(),
                 effort.as_deref(),
                 None,
+                // [omp-persistent]
+                omp_ext_path.as_deref(),
                 Path::new(&work_cwd),
                 Path::new(prompt_file.as_deref().unwrap_or("")),
                 &self.engine.paths.root,
@@ -2491,6 +2511,18 @@ impl Hub {
                     Err(e) => RpcResponse::err(id, "sync_failed", e),
                 }
             }
+            // [omp-persistent:start]
+            "hub.omp_persistent_event" => match crate::omp_persistent::handle_event(&self.engine, &req.params) {
+                Ok(v) => {
+                    self.broadcast_snapshot();
+                    RpcResponse::ok(id, v)
+                }
+                Err(e) => {
+                    let (c, m) = e.split_once(':').unwrap_or(("omp_persistent_error", &e));
+                    RpcResponse::err(id, c.trim(), m.trim())
+                }
+            },
+            // [omp-persistent:end]
             "hub.worker_start" => match self.start_worker(&req.params) {
                 Ok(v) => RpcResponse::ok(id, v),
                 Err(e) => {

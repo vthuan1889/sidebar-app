@@ -92,6 +92,7 @@ tern ls --json
 | `agy-hook/` | `tern-agy-hook` and `tern-agy-shim` Rust crate. |
 | `crates/tern-bot`, `crates/tern-bot-proto` | TTbot engine, daemon, CLI, and shared wire protocol. Upstream sync state lives in [`crates/tern-bot/ORCA_SYNC.md`](crates/tern-bot/ORCA_SYNC.md). |
 | `scripts/orca-sync.sh` | Lists Orca bot commits newer than the TTbot sync baseline, grouped by area. |
+| `scripts/sync-skills.sh` | Syncs Skill Manager bot skills to local omp/agy skill directories and enabled remote hosts over SSH. |
 
 ## License
 

@@ -1,0 +1,211 @@
+/**
+ * Shared types for omp-persistent-mode (Tern Bot embedded edition).
+ *
+ * Kept dependency-free so pure state, activity, team, config, and bridge
+ * modules can be unit-tested directly under Node or Bun without loading OMP.
+ */
+
+export interface PersistentConfig {
+	defaultMaxRounds: number;
+	defaultMaxMinutes: number;
+	maxConsecutiveErrors: number;
+	maxParallelAgents: number;
+	maxTeamAgents?: number;
+	teamModel?: string;
+	verifyTimeoutSeconds?: number;
+}
+
+export type PersistentStatus = "idle" | "active" | "paused" | "done" | "stopped";
+
+export type ActivityKind = "team" | "waiting" | "verifying";
+
+export interface VerificationResult {
+	passed: boolean;
+	exitCode: number;
+	output: string;
+	checkedAt: number;
+	timedOut?: boolean;
+	error?: string;
+}
+
+export interface PersistentActivity {
+	kind: ActivityKind;
+	controller: AbortController;
+	wake?: () => void;
+}
+
+export interface BatchSummaryEntry {
+	role: string;
+	agent?: string;
+	status: string;
+	cleanup_failed?: boolean;
+	denied_tools?: string[];
+}
+
+export interface PersistentRunState {
+	objective: string;
+	status: PersistentStatus;
+	rounds: number;
+	maxRounds: number;
+	maxMinutes: number;
+	maxConsecutiveErrors: number;
+	maxAgents: number;
+	agentsUsed: number;
+	maxParallelAgents: number;
+	lastBatch?: BatchSummaryEntry[];
+	verifyCommand?: string;
+	verifyCwd?: string;
+	lastVerification?: VerificationResult;
+	startedAt: number;
+	consecutiveErrors: number;
+	reason?: string;
+	inflight?: { round: number };
+	activity?: PersistentActivity;
+}
+
+export interface PersistedStateSnapshot {
+	version: 1;
+	objective: string;
+	status: PersistentStatus;
+	rounds: number;
+	maxRounds: number;
+	maxMinutes: number;
+	maxConsecutiveErrors: number;
+	maxAgents: number;
+	agentsUsed: number;
+	maxParallelAgents: number;
+	lastBatch?: BatchSummaryEntry[];
+	verifyCommand?: string;
+	verifyCwd?: string;
+	lastVerification?: VerificationResult;
+	startedAt: number;
+	consecutiveErrors: number;
+	reason?: string;
+}
+
+export interface TeamTask {
+	role: string;
+	task: string;
+}
+
+export interface WorkerReport {
+	role: string;
+	agent?: string;
+	status: string;
+	output?: string;
+	diagnostic?: string;
+	code?: string;
+	cleanup_failed?: boolean;
+	denied_tools?: string[];
+}
+
+export interface TeamBatchResult {
+	needs_attention: boolean;
+	agents_left: number;
+	reports: WorkerReport[];
+}
+
+export interface WorkerExecutionRequest {
+	workerId: string;
+	index: number;
+	objective: string;
+	role: string;
+	task: string;
+	prompt: string;
+	signal: AbortSignal;
+	onProgress?: (update: WorkerProgressUpdate) => void;
+}
+
+export interface WorkerProgressUpdate {
+	role: string;
+	workerId: string;
+	status: "running" | "completed" | "failed" | "cancelled";
+	currentTool?: string;
+	toolCount?: number;
+}
+
+export interface WorkerExecutionOutcome {
+	agent?: string;
+	status: string;
+	output?: string;
+	diagnostic?: string;
+	code?: string;
+	cleanupFailed?: boolean;
+}
+
+export type WorkerRunner = (request: WorkerExecutionRequest) => Promise<WorkerExecutionOutcome>;
+
+export interface VerifyExecutionRequest {
+	command: string;
+	cwd: string;
+	timeoutMs: number;
+	signal: AbortSignal;
+}
+
+export interface VerifyExecutionOutcome {
+	code: number;
+	stdout: string;
+	stderr: string;
+	killed?: boolean;
+}
+
+export type VerifyRunner = (request: VerifyExecutionRequest) => Promise<VerifyExecutionOutcome>;
+
+export interface TernOperatorLaunch {
+	ternBotBin?: string;
+	dataDir?: string;
+	host?: string;
+	botSlug?: string;
+	chatId?: string;
+	arunId?: string;
+	runId?: string;
+	dispatchId?: string;
+	linkedItemId?: number;
+	autoStart?: boolean;
+	objective?: string;
+	maxRounds?: number;
+	maxMinutes?: number;
+	maxAgents?: number;
+	verifyCommand?: string;
+	verifyCwd?: string;
+	verifyTimeoutSeconds?: number;
+	lockedVerify?: boolean;
+}
+
+export type TernPersistentEventKind =
+	| "started"
+	| "round"
+	| "resumed"
+	| "verify_failed"
+	| "paused"
+	| "stopped"
+	| "done";
+
+export interface TernPersistentEventPayload {
+	event: TernPersistentEventKind;
+	host?: string;
+	bot_slug?: string;
+	chat_id?: string;
+	arun_id?: string;
+	run_id?: string;
+	dispatch_id?: string;
+	linked_item_id?: number;
+	status: PersistentStatus;
+	reason?: string;
+	objective?: string;
+	round: number;
+	max_rounds: number;
+	elapsed_minutes: number;
+	max_minutes: number;
+	agents_used: number;
+	max_agents: number;
+	verify_command?: string;
+	last_verification?: {
+		passed: boolean;
+		exit_code: number;
+		output: string;
+		checked_at: number;
+		timed_out?: boolean;
+		error?: string;
+	};
+}

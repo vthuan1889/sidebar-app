@@ -137,6 +137,18 @@ fn a_member_after_a_stray_quote_and_before_a_quoted_path_is_still_addressed() {
 }
 
 #[test]
+fn a_mention_glued_into_a_web_link_is_ignored() {
+    assert!(owner_mentions("https://x.org/@alice").is_empty());
+    assert!(owner_mentions("www.example.org?to=@everyone").is_empty());
+    assert!(owner_mentions("example.org#@everyone").is_empty());
+    assert_eq!(owner_mentions("[profile](https://example.org/@alice) and @alice"), ["alice"]);
+    assert_eq!(owner_mentions("@alice see example.org/@bob"), ["alice"]);
+    assert_eq!(owner_mentions("@alice/@bob please check"), ["bob"]);
+    assert_eq!(owner_mentions("@alice#@bob"), ["bob"]);
+    assert_eq!(owner_mentions("@whoever/@bob"), ["bob"]);
+}
+
+#[test]
 fn a_bot_reply_hands_off_to_the_member_named_after_a_quoted_path() {
     let reply = "Look at \"@/etc/hosts\" and ask @Alice to check \"status\"";
     assert_eq!(mentioned(reply, "bot", "h/bob"), ["alice"]);

@@ -1181,6 +1181,8 @@ fn automation_new_chat_swarm_worker_inheritance_and_omp_overlay() {
                 effort: Some("medium".into()),
             },
             swarm_enabled: Some(true),
+            // [omp-persistent]
+            omp_persistent: None,
         })
         .unwrap();
 
@@ -1299,6 +1301,8 @@ fn automation_new_chat_swarm_worker_inheritance_and_omp_overlay() {
                     effort: Some("low".into()),
                 },
                 swarm_enabled: Some(true),
+                // [omp-persistent]
+                omp_persistent: None,
             },
             next_run_at: Some(now_ms + 60_000),
             expires_at: None,

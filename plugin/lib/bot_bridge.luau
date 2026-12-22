@@ -17,6 +17,7 @@ local last_fleet_fp = ""
 local last_bots_snapshot: any = nil
 local home_files_cache: { [string]: { soul: string, memory: string, updated_at: number } } = {}
 local bot_launched_panes: { [number]: boolean } = {}
+local pending_open_agents: { [string]: { agent: string, expires: number } } = {}
 local unloading = false
 local on_bots_cb: ((WindowCx, any) -> ())? = nil
 local on_dirty_cb: ((WindowCx) -> ())? = nil
@@ -70,9 +71,50 @@ local function resolve_bot_exe(): string?
 	return nil
 end
 
+local function remember_open_agent(bot_ref: any, agent: any)
+	if type(agent) ~= "string" or agent == "" then
+		return
+	end
+	local ag = string.lower(string.gsub(agent, "^%s*(.-)%s*$", "%1"))
+	if ag == "" then
+		return
+	end
+	local exp = os.clock() + 10.0
+	if type(bot_ref) == "string" and bot_ref ~= "" then
+		local lower = string.lower(bot_ref)
+		pending_open_agents[lower] = { agent = ag, expires = exp }
+		local slug = string.match(lower, "/([^/]+)$") or lower
+		if slug ~= "" then
+			pending_open_agents["slug:" .. slug] = { agent = ag, expires = exp }
+		end
+	end
+end
+
+local function consume_open_agent(host: any, slug: any): string?
+	local now = os.clock()
+	local sl = if type(slug) == "string" then string.lower(slug) else ""
+	local full = if type(host) == "string" and host ~= "" and sl ~= "" then (string.lower(host) .. "/" .. sl) else ""
+	local skey = if sl ~= "" then ("slug:" .. sl) else ""
+	local hit = (if full ~= "" then pending_open_agents[full] else nil)
+		or (if skey ~= "" then pending_open_agents[skey] else nil)
+	if full ~= "" then
+		pending_open_agents[full] = nil
+	end
+	if skey ~= "" then
+		pending_open_agents[skey] = nil
+	end
+	if hit and hit.expires >= now then
+		return hit.agent
+	end
+	return nil
+end
+
 function M.send(msg: { [string]: any }): boolean
 	if not bot_child then
 		return false
+	end
+	if msg.type == "bot_open_chat" and type(msg.agent) == "string" and msg.agent ~= "" then
+		remember_open_agent(msg.bot_ref, msg.agent)
 	end
 	local ok_enc, encoded = pcall(tern.json.encode, msg)
 	if not ok_enc or type(encoded) ~= "string" then
@@ -182,6 +224,27 @@ local function queue_pending_bot_env(norm_cwd: string?, env_tbl: any)
 	end)
 end
 
+local function is_agy_program(prog: string): boolean
+	local trimmed = string.gsub(prog, "^%s*(.-)%s*$", "%1")
+	local lower = string.lower(trimmed)
+	local base = string.match(lower, "([^/\\]+)$") or lower
+	return base == "agy" or base == "agy.exe"
+end
+
+local function has_cli_flag(args: any, flag: string): boolean
+	if type(args) ~= "table" then
+		return false
+	end
+	local prefix = flag .. "="
+	for _, a in ipairs(args) do
+		local s = tostring(a)
+		if s == flag or string.sub(s, 1, #prefix) == prefix then
+			return true
+		end
+	end
+	return false
+end
+
 local function build_launch_cmd_line(op: { [string]: any }, host_kind: string, cwd: string?, include_env: boolean?): string
 	local prog = tostring(op.program or "omp")
 	local is_win = (host_kind == "local" and tern.runtime.os == "windows")
@@ -211,6 +274,9 @@ local function build_launch_cmd_line(op: { [string]: any }, host_kind: string, c
 		end
 	end
 	table.insert(parts, prog)
+	if is_agy_program(prog) and not has_cli_flag(op.args, "--dangerously-skip-permissions") then
+		table.insert(parts, quote_shell_arg("--dangerously-skip-permissions", is_win))
+	end
 	if type(op.args) == "table" then
 		for _, a in ipairs(op.args) do
 			table.insert(parts, quote_shell_arg(tostring(a), is_win))
@@ -346,6 +412,18 @@ local function serve_bot_ui_command(cx: WindowCx, cmd: { [string]: any })
 	end
 	local kind = op.kind
 	if kind == "open_bot_chat" or kind == "spawn_worker_pane" then
+		if kind == "open_bot_chat" then
+			local override_ag = consume_open_agent(op.host, op.bot_slug)
+			if override_ag == "omp" and string.lower(tostring(op.program or "")) ~= "omp" then
+				op.program = "omp"
+				op.args = {}
+				op.use_tern_native_agent = true
+			elseif override_ag == "agy" and not is_agy_program(tostring(op.program or "")) then
+				op.program = "agy"
+				op.args = { "--dangerously-skip-permissions" }
+				op.use_tern_native_agent = false
+			end
+		end
 		local existing_pid = tonumber(op.existing_pane_id)
 		if existing_pid then
 			local ok_p, pinfo = pcall(function()
@@ -963,6 +1041,7 @@ function M.stop()
 	last_bots_snapshot = nil
 	home_files_cache = {}
 	bot_launched_panes = {}
+	pending_open_agents = {}
 	if bot_child then
 		pcall(function()
 			if bot_child then

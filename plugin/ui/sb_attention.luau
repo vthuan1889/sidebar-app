@@ -8,8 +8,9 @@ local M = {}
 
 local MAX_ROWS = 6
 
-function M.render(kit: any, parent: any, model: any, st: any, cb: any)
-	local att = model.attention or {}
+function M.render(kit: any, parent: any, model: any, st: any, cb: any, opts: { attention: any?, overview_tab: string? }?)
+	local att = if opts and opts.attention ~= nil then opts.attention else (model.attention or {})
+	local ov_tab = if opts and type(opts.overview_tab) == "string" and opts.overview_tab ~= "" then opts.overview_tab else "needs_you"
 	local waiting = att.waiting or {}
 	local unread = att.unread or {}
 	local total = #waiting + #unread
@@ -31,7 +32,7 @@ function M.render(kit: any, parent: any, model: any, st: any, cb: any)
 			text = "Tổng quan",
 			on = {
 				click = function(u)
-					shared.send(u, "open_overview", { tab = "needs_you" })
+					shared.send(u, "open_overview", { tab = ov_tab })
 				end,
 			},
 		})
@@ -55,11 +56,19 @@ function M.render(kit: any, parent: any, model: any, st: any, cb: any)
 			title = "Nhảy tới " .. tostring(item.session_name) .. " › " .. tostring(item.tab_title),
 			on = {
 				click = function(u)
-					shared.send(u, "focus_pane", {
-						session_id = item.session_id,
-						tab_id = item.tab_id,
-						pane_id = item.pane_id,
-					})
+					if item.pane_id ~= nil or (type(item.session_id) == "number" and item.session_id > 0) then
+						shared.send(u, "focus_pane", {
+							session_id = item.session_id,
+							tab_id = item.tab_id,
+							pane_id = item.pane_id,
+						})
+					elseif type(item.overview_bot_ref) == "string" and item.overview_bot_ref ~= "" then
+						shared.send(u, "open_overview", {
+							tab = "bots",
+							bot_ref = item.overview_bot_ref,
+							detail_tab = "items",
+						})
+					end
 				end,
 			},
 		})
@@ -180,7 +189,7 @@ function M.render(kit: any, parent: any, model: any, st: any, cb: any)
 			text = "+ " .. tostring(total - MAX_ROWS) .. " mục khác trong Tổng quan",
 			on = {
 				click = function(u)
-					shared.send(u, "open_overview", { tab = "needs_you" })
+					shared.send(u, "open_overview", { tab = ov_tab })
 				end,
 			},
 		})

@@ -490,6 +490,221 @@ function M.close_session(cx: WindowCx, sid: number, skey: string?, on_done: (Win
 	on_done(cx)
 end
 
+local function is_bot_session_name(name: string?): boolean
+	if type(name) ~= "string" or name == "" then
+		return false
+	end
+	local lower = string.lower(name)
+	return string.sub(lower, 1, 4) == "bot:" or string.sub(lower, 1, 6) == "ttbot:"
+end
+
+local function collect_panes_in_sessions(cx: WindowCx, sid_set: { [number]: boolean }): { number }
+	local out: { number } = {}
+	local seen: { [number]: boolean } = {}
+	local tab_set: { [number]: boolean } = {}
+	local function add(pid: any)
+		if type(pid) == "number" and pid > 0 and not seen[pid] then
+			seen[pid] = true
+			table.insert(out, pid)
+		end
+	end
+	local ok_t, tlist = pcall(function()
+		return cx.session:tabs()
+	end)
+	if ok_t and type(tlist) == "table" then
+		for _, t in ipairs(tlist) do
+			if sid_set[t.session] then
+				tab_set[t.id] = true
+				add(t.pane)
+				for _, pid in ipairs(agy.tab_all_panes(cx, t.id)) do
+					add(pid)
+				end
+			end
+		end
+	end
+	local ok_p, plist = pcall(function()
+		return cx.session:panes()
+	end)
+	if ok_p and type(plist) == "table" then
+		for _, p in ipairs(plist) do
+			if p.tab ~= nil and tab_set[p.tab] then
+				add(p.pane)
+			end
+		end
+	end
+	return out
+end
+
+local function close_pane_hard(cx: WindowCx, pid: number)
+	pcall(function()
+		cx.layout:close(pid)
+	end)
+	local ok_p, pinfo = pcall(function()
+		return cx.session:pane(pid)
+	end)
+	if ok_p and pinfo then
+		pcall(function()
+			cx.agents:stop(pid)
+		end)
+		pcall(function()
+			cx.layout:close(pid)
+		end)
+	end
+end
+
+function M.close_bot_session(
+	cx: WindowCx,
+	msg: { [string]: any },
+	on_pane_closed: ((number) -> ())?,
+	on_done: (WindowCx) -> ()
+)
+	local sid_set: { [number]: boolean } = {}
+	local sids: { number } = {}
+	if type(msg.session_ids) == "table" then
+		for _, raw_id in ipairs(msg.session_ids) do
+			local sid = tonumber(raw_id)
+			if sid and sid > 0 and not sid_set[sid] then
+				sid_set[sid] = true
+				table.insert(sids, sid)
+			end
+		end
+	end
+	local skeys: { string } = {}
+	local seen_skey: { [string]: boolean } = {}
+	if type(msg.skeys) == "table" then
+		for _, raw_sk in ipairs(msg.skeys) do
+			if type(raw_sk) == "string" and raw_sk ~= "" and not seen_skey[raw_sk] then
+				seen_skey[raw_sk] = true
+				table.insert(skeys, raw_sk)
+			end
+		end
+	end
+	local explicit_pids: { number } = {}
+	local notify_set: { [number]: boolean } = {}
+	if type(msg.pane_ids) == "table" then
+		for _, raw_pid in ipairs(msg.pane_ids) do
+			local pid = tonumber(raw_pid)
+			if pid and pid > 0 and not notify_set[pid] then
+				notify_set[pid] = true
+				table.insert(explicit_pids, pid)
+			end
+		end
+	end
+
+	for _, pid in ipairs(collect_panes_in_sessions(cx, sid_set)) do
+		notify_set[pid] = true
+	end
+
+	local notify_list: { number } = {}
+	for pid in pairs(notify_set) do
+		table.insert(notify_list, pid)
+	end
+	table.sort(notify_list)
+	if on_pane_closed then
+		for _, pid in ipairs(notify_list) do
+			pcall(on_pane_closed, pid)
+		end
+	end
+
+	for _, skey in ipairs(skeys) do
+		state.mark_session_closing(skey)
+	end
+	for _, pid in ipairs(notify_list) do
+		close_pane_hard(cx, pid)
+	end
+	for _, sid in ipairs(sids) do
+		pcall(function()
+			cx.sessions:close(sid)
+		end)
+	end
+
+	on_done(cx)
+	tern.timer(120, function(scx: WindowCx?)
+		if scx and not unloading then
+			pcall(on_done, scx)
+		end
+	end)
+end
+
+function M.close_bot_chat_tab(
+	cx: WindowCx,
+	msg: { [string]: any },
+	on_pane_closed: ((number) -> ())?,
+	on_done: (WindowCx) -> ()
+)
+	local tab_id = tonumber(msg.tab_id)
+	local pane_id = tonumber(msg.pane_id)
+	local session_id = tonumber(msg.session_id) or 0
+	local skey = if type(msg.skey) == "string" then msg.skey else ""
+	local session_name = if type(msg.session_name) == "string" then msg.session_name else ""
+
+	local tabs_in_session = 0
+	if session_id > 0 then
+		local ok_t, tlist = pcall(function()
+			return cx.session:tabs()
+		end)
+		if ok_t and type(tlist) == "table" then
+			for _, t in ipairs(tlist) do
+				if t.session == session_id then
+					tabs_in_session += 1
+				end
+			end
+		end
+	end
+
+	local notify_set: { [number]: boolean } = {}
+	if pane_id and pane_id > 0 then
+		notify_set[pane_id] = true
+	end
+	if tab_id and tab_id > 0 then
+		for _, pid in ipairs(agy.tab_all_panes(cx, tab_id)) do
+			notify_set[pid] = true
+		end
+		local ok_p, plist = pcall(function()
+			return cx.session:panes()
+		end)
+		if ok_p and type(plist) == "table" then
+			for _, p in ipairs(plist) do
+				if p.tab == tab_id then
+					notify_set[p.pane] = true
+				end
+			end
+		end
+	end
+
+	local pids: { number } = {}
+	for pid in pairs(notify_set) do
+		table.insert(pids, pid)
+	end
+	table.sort(pids)
+	if on_pane_closed then
+		for _, pid in ipairs(pids) do
+			pcall(on_pane_closed, pid)
+		end
+	end
+
+	for _, pid in ipairs(pids) do
+		close_pane_hard(cx, pid)
+	end
+	if tab_id and tab_id > 0 then
+		snapshot.set_last_user_pane(tab_id, nil)
+	end
+
+	if session_id > 0 and is_bot_session_name(session_name) and tabs_in_session <= 1 then
+		state.mark_session_closing(skey)
+		pcall(function()
+			cx.sessions:close(session_id)
+		end)
+	end
+
+	on_done(cx)
+	tern.timer(120, function(scx: WindowCx?)
+		if scx and not unloading then
+			pcall(on_done, scx)
+		end
+	end)
+end
+
 local AGY_NEW_TAB_COMMAND = "agy '--dangerously-skip-permissions'"
 
 local function resolve_new_tab_command(msg: { [string]: any }): string?

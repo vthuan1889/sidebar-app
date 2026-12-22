@@ -150,4 +150,215 @@ check(#pm.todo.regular == 2 and #pm.todo.bots == 0, "mixed merges bot sessions")
 local att = state.collect_attention(snap_bot, nil)
 check(#att.waiting == 1 and att.waiting[1].is_plan == true, "collect_attention flags waiting plan pane")
 
+-- 6. Bots state persistence, live session enrichment & 3-column partitioning + bots.attention
+state.reset_for_test()
+check(type(state.persisted.fold_bots) == "table", "fold_bots initialized")
+check(type(state.persisted.fold_bot_hosts) == "table", "fold_bot_hosts initialized")
+check(type(state.persisted.fold_bot_stages) == "table", "fold_bot_stages initialized")
+check(state.persisted.bots_group_by == "status", "bots_group_by defaults to status")
+check(state.persisted.bots_hosts_expanded == false, "bots_hosts_expanded defaults false")
+check(state.persisted.bots_hide_empty == false, "bots_hide_empty defaults false")
+state.toggle_fold_bot("local/orch", false)
+check(state.persisted.fold_bots["local/orch"] == false, "toggle_fold_bot stores explicit false")
+
+local live_snap_bots = {
+	hosts = {
+		{ id = 1, name = "TT-PC-2", kind = "local", state = "connected" },
+	},
+	sessions = {
+		{
+			id = 10,
+			name = "bot:reviewer",
+			host_name = "TT-PC-2",
+			host_kind = "local",
+			current = false,
+			tabs = {
+				{
+					id = 100,
+					pos = 1,
+					title = "Review PR",
+					active = false,
+					status = "waiting",
+					panes = {
+						{ id = 1001, is_agent = true, status = "waiting", waiting_kind = "plan", plan_pending = true, focused = false },
+					},
+				},
+			},
+		},
+		{
+			id = 20,
+			name = "bot:orch",
+			host_name = "TT-PC-2",
+			host_kind = "local",
+			current = true,
+			tabs = {
+				{
+					id = 201,
+					pos = 1,
+					title = "First Tab",
+					active = false,
+					status = "read",
+					panes = {
+						{ id = 2002, is_agent = true, status = "read", focused = false },
+					},
+				},
+				{
+					id = 202,
+					pos = 2,
+					title = "Second Tab",
+					active = false,
+					status = "unread",
+					panes = {
+						{ id = 2003, is_agent = true, status = "unread", focused = false },
+					},
+				},
+				{
+					id = 200,
+					pos = 3,
+					title = "Refactor Auth API",
+					active = true,
+					status = "working",
+					panes = {
+						{ id = 2001, is_agent = true, status = "working", focused = true },
+					},
+				},
+			},
+		},
+		{
+			id = 30,
+			name = "bot:ops",
+			host_name = "TT-PC-2",
+			host_kind = "local",
+			current = false,
+			tabs = {
+				{
+					id = 300,
+					pos = 1,
+					title = "Ops Chat",
+					name = "Ops Custom Name",
+					active = false,
+					status = "read",
+					panes = {
+						{ id = 3001, is_agent = true, status = "read", focused = false },
+					},
+				},
+			},
+		},
+		{
+			id = 40,
+			name = "bot:empty-shell",
+			host_name = "TT-PC-2",
+			host_kind = "local",
+			current = false,
+			tabs = {},
+		},
+	},
+}
+
+local bots_fixture = {
+	daemon_connected = true,
+	needs_you_total = 1,
+	active_workers_total = 0,
+	hosts = {
+		{ host_name = "TT-PC-2", host_kind = "local", transport = "local", online = true, enabled = true, install_state = "ready" },
+		{ host_name = "gpu-box", host_kind = "remote", transport = "ssh", online = false, enabled = true, install_state = "ready" },
+	},
+	bots = {
+		{
+			id = "b1", slug = "reviewer", name = "Reviewer", host_name = "TT-PC-2", agent = "agy",
+			status = "idle", paused = false, needs_you_count = 0, updated_at = 100,
+			chats = { { id = "c1", title = "Review PR", tern_session_name = "bot:reviewer", tern_pane_id = 1001, updated_at = 100 } },
+			workers = {},
+		},
+		{
+			id = "b2", slug = "orch", name = "Orch", host_name = "TT-PC-2", agent = "omp", role = "orchestrator",
+			status = "working", paused = false, needs_you_count = 0, updated_at = 200,
+			chats = { { id = "c2", title = "New Task Chat", tern_session_name = "bot:orch", tern_pane_id = 2001, updated_at = 200 } },
+			workers = {
+				{ dispatch_id = "d1", task_id = "t1", title = "Running Task", host_name = "TT-PC-2", agent = "omp", status = "running", started_at = 190 },
+				{ dispatch_id = "d2", task_id = "t2", title = "Done Task", host_name = "TT-PC-2", agent = "omp", status = "completed", started_at = 100 },
+			},
+		},
+		{
+			id = "b3", slug = "ops", name = "Ops", host_name = "TT-PC-2", agent = "omp",
+			status = "idle", paused = false, needs_you_count = 0, updated_at = 150,
+			chats = { { id = "c3", title = "Ops Chat", tern_session_name = "bot:ops", tern_pane_id = 3001, updated_at = 150 } },
+			workers = {},
+		},
+		{
+			id = "b4", slug = "empty-shell", name = "Empty Shell", host_name = "TT-PC-2", agent = "omp",
+			status = "idle", paused = false, needs_you_count = 0, updated_at = 120,
+			chats = { { id = "c4", title = "Old Chat", tern_session_name = "bot:empty-shell", updated_at = 120 } },
+			workers = {},
+		},
+		{
+			id = "b5", slug = "paused-bot", name = "Paused Bot", host_name = "TT-PC-2", agent = "omp",
+			status = "paused", paused = true, needs_you_count = 0, updated_at = 90,
+			chats = {}, workers = {},
+		},
+		{
+			id = "b6", slug = "gpu-trainer", name = "GPU Trainer", host_name = "gpu-box", agent = "omp",
+			status = "offline", paused = false, needs_you_count = 0, updated_at = 80,
+			chats = {}, workers = {},
+		},
+	},
+}
+
+local sb_model = state.build_sidebar_model(live_snap_bots, bots_fixture)
+local bm = sb_model.bots
+check(#bm.status_groups == 3, "3 status groups generated")
+check(bm.status_groups[1].id == "working" and bm.status_groups[1].count == 1, "working column has Orch")
+check(bm.status_groups[1].bots[1].is_current == true and bm.status_groups[1].bots[1].primary_live_target.pane_id == 2001, "focused working bot enriched")
+local orch_tabs = bm.status_groups[1].bots[1].live_tabs
+check(#orch_tabs == 3 and orch_tabs[1].tab_id == 201 and orch_tabs[2].tab_id == 202 and orch_tabs[3].tab_id == 200, "live_tabs stay in fixed Tern pos order even when active/working")
+check(orch_tabs[3].title == "Refactor Auth API", "live AI Agent tab title overrides generic New Task Chat")
+check(#bm.status_groups[1].bots[1].active_workers == 1 and bm.status_groups[1].bots[1].active_workers[1].dispatch_id == "d1", "active_workers excludes completed workers")
+check(#bm.status_groups[1].bots[1].workers == 2, "workers retains full list for Command Center")
+check(bm.status_groups[2].id == "active" and bm.status_groups[2].count == 2, "active column has Reviewer and Ops")
+local rev_bot = bm.status_groups[2].bots[1]
+check(rev_bot.slug == "reviewer" and rev_bot.status_col == "active" and rev_bot.live_state == "active" and rev_bot.has_needs_you == true and rev_bot.waiting_badge_count == 1 and rev_bot.waiting_kind == "plan" and rev_bot.has_active_work == true, "waiting plan stays in active column with has_needs_you=true")
+local ops_bot = bm.status_groups[2].bots[2]
+check(ops_bot.live_tabs[1].title == "Ops Custom Name" and ops_bot.live_tabs[1].name == "Ops Custom Name", "user tab name always wins")
+check(ops_bot.live_state == "active" and ops_bot.has_active_work == false, "idle live bot has_active_work=false")
+check(bm.status_groups[3].id == "standby" and bm.status_groups[3].count == 3, "standby column has Empty Shell, Paused, Offline")
+check(bm.status_groups[3].bots[1].slug == "empty-shell" and bm.status_groups[3].bots[1].has_live_session == false and #bm.status_groups[3].bots[1].live_tabs == 0 and #bm.status_groups[3].bots[1].active_workers == 0, "0-tab shell treated as standby with zero live tabs/workers")
+check(bm.status_groups[3].bots[2].slug == "paused-bot" and bm.status_groups[3].bots[2].live_state == "paused", "paused sorts after ready standby")
+check(bm.status_groups[3].bots[3].slug == "gpu-trainer" and bm.status_groups[3].bots[3].live_state == "offline", "offline sorts last in standby")
+check(#bm.attention.waiting == 1 and bm.attention.waiting[1].session_name == "Reviewer" and bm.attention.waiting[1].tab_title == "Review PR" and bm.attention.waiting[1].session_id == 10 and bm.attention.waiting[1].tab_id == 100 and bm.attention.waiting[1].pane_id == 1001 and bm.attention.waiting[1].is_plan == true, "bots.attention.waiting points directly to Reviewer waiting tab/pane")
+check(#bm.attention.unread == 1 and bm.attention.unread[1].session_name == "Orch" and bm.attention.unread[1].tab_title == "Second Tab" and bm.attention.unread[1].session_id == 20 and bm.attention.unread[1].tab_id == 202 and bm.attention.unread[1].pane_id == 2003, "bots.attention.unread points directly to Orch unread tab/pane")
+check(bm.needs_you_bots == 1 and sb_model.bots_summary.needs_you == 1, "needs_you_bots and bots_summary.needs_you match waiting alerts")
+check(bm.live_sessions_total == 3, "live_sessions_total counts 3 live bots")
+check(sb_model.bots_summary.working_bots == 1 and sb_model.bots_summary.live_sessions == 3, "bots_summary matches live counts")
+
+-- 7. Bot order stays fixed (no jumping on focus / activity) and respects manual reorder_bot
+state.reset_for_test()
+check(type(state.persisted.bot_order) == "table", "bot_order initialized")
+local order_snap = {
+	hosts = { { id = 1, name = "TT-PC-2", kind = "local", state = "connected" } },
+	sessions = {
+		{
+			id = 50, name = "bot:ops-a", host_name = "TT-PC-2", host_kind = "local", current = false,
+			tabs = { { id = 501, pos = 1, title = "A", active = false, status = "read", panes = { { id = 5001, is_agent = true, status = "read", focused = false } } } },
+		},
+		{
+			id = 51, name = "bot:ops-b", host_name = "TT-PC-2", host_kind = "local", current = true,
+			tabs = { { id = 502, pos = 1, title = "B", active = true, status = "read", panes = { { id = 5002, is_agent = true, status = "read", focused = true } } } },
+		},
+	},
+}
+local order_bots = {
+	daemon_connected = true,
+	hosts = { { host_name = "TT-PC-2", host_kind = "local", transport = "local", online = true, enabled = true, install_state = "ready" } },
+	bots = {
+		{ id = "oa", slug = "ops-a", name = "Ops A", host_name = "TT-PC-2", agent = "omp", status = "idle", paused = false, updated_at = 100, chats = {}, workers = {} },
+		{ id = "ob", slug = "ops-b", name = "Ops B", host_name = "TT-PC-2", agent = "omp", status = "idle", paused = false, updated_at = 999, chats = {}, workers = {} },
+	},
+}
+local om1 = state.build_sidebar_model(order_snap, order_bots)
+check(om1.bots.status_groups[2].bots[1].slug == "ops-a" and om1.bots.status_groups[2].bots[2].slug == "ops-b", "bots do not jump when ops-b is focused and newer")
+state.reorder_bot("TT-PC-2/ops-b", 1, { "TT-PC-2/ops-a", "TT-PC-2/ops-b" }, { "TT-PC-2/ops-a", "TT-PC-2/ops-b" })
+check(state.persisted.bot_order["TT-PC-2/ops-b"] == 1 and state.persisted.bot_order["TT-PC-2/ops-a"] == 2, "reorder_bot persists bot_order")
+local om2 = state.build_sidebar_model(order_snap, order_bots)
+check(om2.bots.status_groups[2].bots[1].slug == "ops-b" and om2.bots.status_groups[2].bots[2].slug == "ops-a", "manual reorder_bot updates rendered order")
+
 print("ALL " .. tostring(passed) .. " STATE SPEC CHECKS PASSED")

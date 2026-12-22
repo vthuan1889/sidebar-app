@@ -28,6 +28,8 @@ local st = {
 	bot_create_agent = "omp",
 	bot_create_role = "worker_bot",
 	bot_create_err = nil :: string?,
+	bot_filter = "all",
+	pending_bot_confirm = {} :: { [string]: { kind: string, payload: any } },
 	resizing = nil :: any, -- { start_x, start_w, side, live_w, collapsing }
 	last_preview_w = nil :: number?,
 }
@@ -112,6 +114,20 @@ local cb = {
 		st.bot_create_err = nil
 		draw(u)
 	end,
+	set_bot_filter = function(u, f: string)
+		if st.bot_filter == f then
+			st.bot_filter = "all"
+		else
+			st.bot_filter = f
+		end
+		draw(u)
+	end,
+	clear_bot_filters = function(u)
+		st.bot_filter = "all"
+		st.search_query = ""
+		st.search_open = false
+		draw(u)
+	end,
 }
 
 local function finish_resize(u: any, cancel: boolean)
@@ -176,11 +192,15 @@ draw = function(u: any)
 		local root = kit.el(host, "root", "div", root_props)
 		local col = kit.el(root, "col", "div", { class = "sb-col" })
 		toolbar.render(kit, col, model, st, cb)
+		local q_lower = string.lower(shared.trim(st.search_query))
 		if model.sidebar_tab == "bots" and model.show_bots_in_sidebar == true then
-			bots.render(kit, col, model, st, cb)
+			attention.render(kit, col, model, st, cb, {
+				attention = if model.bots then model.bots.attention else nil,
+				overview_tab = "bots",
+			})
+			bots.render(kit, root, col, model, st, cb, q_lower)
 		else
 			attention.render(kit, col, model, st, cb)
-			local q_lower = string.lower(shared.trim(st.search_query))
 			kanban.render(kit, root, col, model, q_lower)
 		end
 

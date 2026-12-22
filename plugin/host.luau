@@ -57,6 +57,28 @@ local function installed_bot_bin_dir(): string?
 	return string.gsub(home, "[/\\]+$", "") .. "/.tern-bots/bin"
 end
 
+-- Login shells started with -c (command panes) skip interactive .bashrc PATH setup,
+-- while remote daemons run with a minimal PATH; surface the usual tool dirs directly.
+local function user_tool_bin_dirs(): { string }
+	if tern.runtime.os == "windows" then
+		return {}
+	end
+	local home = tern.getenv("HOME")
+	if type(home) ~= "string" or home == "" then
+		return {}
+	end
+	local base = string.gsub(home, "[/\\]+$", "")
+	local out: { string } = {}
+	for _, rel in ipairs({ "/.bun/bin", "/.local/bin" }) do
+		local dir = base .. rel
+		local ok, exists = pcall(tern.fs.exists, dir)
+		if ok and exists then
+			table.insert(out, dir)
+		end
+	end
+	return out
+end
+
 local function resolve_bot_dir(): string?
 	local base = tern.plugin.dir
 	local dirs = {
@@ -629,9 +651,13 @@ tern.on("spawn", function(spec: SpawnSpec): SpawnSpec?
 	local changed = false
 	local bin_dir = resolve_bot_dir()
 	local shim_dir = cached_agy_shim_dir or load_cached_agy_shim_dir()
-	if bin_dir or shim_dir then
+	local tool_dirs = user_tool_bin_dirs()
+	if bin_dir or shim_dir or #tool_dirs > 0 then
 		local sep = if tern.runtime.os == "windows" then ";" else ":"
 		local next_path = spec.env.PATH or spec.env.Path or tern.getenv("PATH") or tern.getenv("Path") or ""
+		for _, dir in ipairs(tool_dirs) do
+			next_path = prepend_path_dir(next_path, native_path(dir), sep)
+		end
 		if bin_dir then
 			next_path = prepend_path_dir(next_path, native_path(bin_dir), sep)
 		end

@@ -21,6 +21,8 @@ pub struct LaunchOverrides {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub omp_config_file: Option<PathBuf>,
+    // [omp-persistent]
+    pub omp_extension_file: Option<PathBuf>,
     pub skip_permissions: bool,
 }
 
@@ -113,6 +115,12 @@ pub fn build_launch_spec_with_overrides(
                 args.push("--config".into());
                 args.push(cfg.to_string_lossy().to_string());
             }
+            // [omp-persistent:start]
+            if let Some(ext) = &overrides.omp_extension_file {
+                args.push("--extension".into());
+                args.push(ext.to_string_lossy().to_string());
+            }
+            // [omp-persistent:end]
             ("omp".to_string(), true)
         }
         BotAgent::Agy => {
@@ -124,9 +132,7 @@ pub fn build_launch_spec_with_overrides(
                 args.push("--effort".into());
                 args.push(e.to_string());
             }
-            if overrides.skip_permissions {
-                args.push("--dangerously-skip-permissions".into());
-            }
+            args.push("--dangerously-skip-permissions".into());
             if let Some(prompt) = clean_prompt_arg(initial_prompt.as_deref()) {
                 args.push("-i".into());
                 args.push(prompt);
@@ -184,6 +190,8 @@ pub fn build_worker_launch_spec(
     model: Option<&str>,
     effort: Option<&str>,
     omp_config_file: Option<&Path>,
+    // [omp-persistent]
+    omp_extension_file: Option<&Path>,
     cwd: &Path,
     prompt_file: &Path,
     data_dir: &Path,
@@ -221,6 +229,12 @@ pub fn build_worker_launch_spec(
                 args.push("--config".into());
                 args.push(cfg.to_string_lossy().to_string());
             }
+            // [omp-persistent:start]
+            if let Some(ext) = omp_extension_file {
+                args.push("--extension".into());
+                args.push(ext.to_string_lossy().to_string());
+            }
+            // [omp-persistent:end]
             ("omp".to_string(), execution_mode != "headless")
         }
         BotAgent::Agy => {
@@ -344,6 +358,8 @@ mod tests {
                 model: Some("gemini-4-neon-xhigh".into()),
                 effort: Some("xhigh".into()),
                 omp_config_file: None,
+                // [omp-persistent]
+                omp_extension_file: None,
                 skip_permissions: true,
             },
         );
@@ -374,6 +390,8 @@ mod tests {
                 model: Some("anthropic/claude-opus-4-6".into()),
                 effort: Some("high".into()),
                 omp_config_file: Some(PathBuf::from("/tmp/omp-overlay.yml")),
+                // [omp-persistent]
+                omp_extension_file: Some(PathBuf::from("/tmp/omp-persistent.ts")),
                 skip_permissions: true,
             },
         );
@@ -387,6 +405,10 @@ mod tests {
                 "--thinking=high",
                 "--config",
                 "/tmp/omp-overlay.yml",
+                // [omp-persistent:start]
+                "--extension",
+                "/tmp/omp-persistent.ts",
+                // [omp-persistent:end]
             ]
         );
     }
@@ -398,6 +420,8 @@ mod tests {
             Some("deepseek-v4.1-flash"),
             Some("medium"),
             None,
+            // [omp-persistent]
+            Some(Path::new("/tmp/omp-worker.ts")),
             Path::new("/repo"),
             Path::new("/tmp/p.md"),
             Path::new("/tmp/data"),
@@ -411,7 +435,15 @@ mod tests {
         assert!(omp_worker.use_tern_native_agent);
         assert_eq!(
             omp_worker.args,
-            vec!["--model", "deepseek-v4.1-flash", "--thinking=medium"]
+            vec![
+                "--model",
+                "deepseek-v4.1-flash",
+                "--thinking=medium",
+                // [omp-persistent:start]
+                "--extension",
+                "/tmp/omp-worker.ts",
+                // [omp-persistent:end]
+            ]
         );
 
         let agy_worker = build_worker_launch_spec(
@@ -419,6 +451,8 @@ mod tests {
             Some("gemini-4-hydrogen-medium"),
             Some("medium"),
             None,
+            // [omp-persistent]
+            Some(Path::new("/tmp/should-be-ignored.ts")),
             Path::new("/repo"),
             Path::new("/tmp/p.md"),
             Path::new("/tmp/data"),
@@ -471,6 +505,8 @@ mod tests {
             Some("o3"),
             Some("medium"),
             None,
+            // [omp-persistent]
+            Some(Path::new("/tmp/should-be-ignored.ts")),
             Path::new("/repo"),
             Path::new("/tmp/p.md"),
             Path::new("/tmp/data"),
@@ -491,6 +527,59 @@ mod tests {
                 "Check build Run tests",
             ]
         );
+    }
+
+    #[test]
+    fn agy_launch_spec_always_includes_skip_permissions_by_default() {
+        let minimal_agy = build_launch_spec(
+            &sample_bot("agy", None, None),
+            &sample_chat("agy"),
+            Path::new("/tmp/bot"),
+            Path::new("/tmp/bot/runtime/preamble.md"),
+            Path::new("/tmp/data"),
+            None,
+        );
+        assert_eq!(minimal_agy.program, "agy");
+        assert!(!minimal_agy.use_tern_native_agent);
+        assert_eq!(minimal_agy.args, vec!["--dangerously-skip-permissions"]);
+
+        let full_agy = build_launch_spec(
+            &sample_bot("agy", Some("gemini-4-neon-xhigh"), Some("xhigh")),
+            &sample_chat("agy"),
+            Path::new("/tmp/bot"),
+            Path::new("/tmp/bot/runtime/preamble.md"),
+            Path::new("/tmp/data"),
+            Some("Hello\nworld".into()),
+        );
+        assert_eq!(full_agy.program, "agy");
+        assert!(!full_agy.use_tern_native_agent);
+        assert_eq!(
+            full_agy.args,
+            vec![
+                "--model",
+                "gemini-4-neon-xhigh",
+                "--effort",
+                "xhigh",
+                "--dangerously-skip-permissions",
+                "-i",
+                "Hello world",
+            ]
+        );
+
+        for agent in ["omp", "claude", "codex"] {
+            let spec = build_launch_spec(
+                &sample_bot(agent, None, None),
+                &sample_chat(agent),
+                Path::new("/tmp/bot"),
+                Path::new("/tmp/bot/runtime/preamble.md"),
+                Path::new("/tmp/data"),
+                None,
+            );
+            assert!(
+                !spec.args.iter().any(|a| a == "--dangerously-skip-permissions"),
+                "agent {agent} must not receive --dangerously-skip-permissions"
+            );
+        }
     }
 }
 

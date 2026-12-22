@@ -1571,12 +1571,18 @@ local function resolve_agy_cache_from_inputs(
 
 		if is_agy and is_acp_pane then
 			local acp_st: AgyState = "idle"
-			if na_active and na and na.state == "waiting_input" then
+			local hook_st = if hook and type(hook.state) == "string" then hook.state else nil
+			if hook_st == "waiting" then
 				acp_st = "waiting"
-			elseif hook and hook.state == "waiting" then
-				acp_st = "waiting"
+			elseif hook_st == "working" then
+				acp_st = "working"
 			elseif na_active and na and na.state == "working" then
 				acp_st = "working"
+			elseif hook_st == "idle" then
+				-- Hook Stop is authoritative; Tern's native agent state can stay waiting_input after agy finishes.
+				acp_st = "idle"
+			elseif na_active and na and na.state == "waiting_input" then
+				acp_st = "waiting"
 			end
 			local acp_wkind: string? = nil
 			local acp_wprompt: string? = nil

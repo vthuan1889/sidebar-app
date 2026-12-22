@@ -114,13 +114,18 @@ function M.render(kit: any, parent: any, model: any, st: any, cb: any)
 	})
 	kit.el(more, "i", "span", { class = "sb-ico", icon = "more" })
 
+	local is_bots_tab = (model.sidebar_tab == "bots" and model.show_bots_in_sidebar == true)
+
 	-- Optional Sessions / Bots segmented tab bar
 	if model.show_bots_in_sidebar == true then
 		local tabs = kit.el(parent, "modetabs", "div", { class = "sb-mtabs" })
 		local active_tab = model.sidebar_tab or "sessions"
 		local sess_count = totals.total_sessions or 0
-		local ny = (model.bots_summary and model.bots_summary.needs_you) or 0
-		local bots_count = (model.bots_summary and model.bots_summary.bots) or 0
+		local bs = model.bots_summary or {}
+		local ny = bs.needs_you or 0
+		local bw = bs.working_bots or 0
+		local bl = bs.live_sessions or 0
+		local bots_count = bs.bots or 0
 
 		local t_sess = kit.el(tabs, "sessions", "button", {
 			class = if active_tab == "sessions" then "sb-mtab on" else "sb-mtab",
@@ -148,6 +153,10 @@ function M.render(kit: any, parent: any, model: any, st: any, cb: any)
 		kit.el(t_bots, "lbl", "span", { class = "sb-mtab-lbl", text = "Bots" })
 		if ny > 0 then
 			kit.el(t_bots, "n", "span", { class = "sb-mtab-badge warn", text = tostring(ny) })
+		elseif bw > 0 then
+			kit.el(t_bots, "n", "span", { class = "sb-mtab-badge run", text = tostring(bw) })
+		elseif bl > 0 then
+			kit.el(t_bots, "n", "span", { class = "sb-mtab-badge live", text = tostring(bl) })
 		elseif bots_count > 0 then
 			kit.el(t_bots, "n", "span", { class = "sb-mtab-badge", text = tostring(bots_count) })
 		end
@@ -159,7 +168,7 @@ function M.render(kit: any, parent: any, model: any, st: any, cb: any)
 		kit.el(srow, "ico", "span", { class = "sb-search-ico", icon = "search" })
 		kit.el(srow, "q", "input", {
 			class = "sb-search-in",
-			placeholder = "Lọc session, tab, agent, cwd…",
+			placeholder = if is_bots_tab then "Lọc bot, host, agent, chat, worker…" else "Lọc session, tab, agent, cwd…",
 			value = st.search_query,
 			debounce = 40,
 			keys = {
@@ -188,60 +197,148 @@ function M.render(kit: any, parent: any, model: any, st: any, cb: any)
 		kit.el(clr, "x", "span", { class = "sb-ico", icon = "x" })
 	end
 
-	-- Filter drawer
+	-- Filter drawer (context-aware for Bots vs Sessions)
 	if st.filter_open then
 		local drw = kit.el(parent, "filterdrw", "div", { class = "sb-fdrw" })
-		local s_lbl = kit.el(drw, "sl", "div", { class = "sb-fdrw-lbl", text = "CỘT KANBAN" })
-		local _ = s_lbl
-		local stage_row = kit.el(drw, "stages", "div", { class = "sb-fchips" })
-		for _, g in ipairs(model.groups or {}) do
-			local on = g.visible ~= false
-			kit.el(stage_row, g.id, "button", {
-				class = if on then "sb-fchip on" else "sb-fchip",
-				text = g.label,
+		if is_bots_tab then
+			local group_by = if model.bots_group_by == "host" then "host" else "status"
+			kit.el(drw, "gl", "div", { class = "sb-fdrw-lbl", text = "CHẾ ĐỘ NHÓM" })
+			local g_row = kit.el(drw, "group", "div", { class = "sb-fchips" })
+			kit.el(g_row, "status", "button", {
+				class = if group_by == "status" then "sb-fchip on" else "sb-fchip",
+				text = "Theo trạng thái",
 				on = {
 					click = function(u)
-						shared.send(u, "toggle_stage_vis", { stage = g.id })
+						shared.send(u, "set_bots_group_by", { mode = "status" })
+					end,
+				},
+			})
+			kit.el(g_row, "host", "button", {
+				class = if group_by == "host" then "sb-fchip on" else "sb-fchip",
+				text = "Theo Host",
+				on = {
+					click = function(u)
+						shared.send(u, "set_bots_group_by", { mode = "host" })
+					end,
+				},
+			})
+
+			kit.el(drw, "bl", "div", { class = "sb-fdrw-lbl", text = "HIỂN THỊ BOTS" })
+			local b_row = kit.el(drw, "bopts", "div", { class = "sb-fchips" })
+			kit.el(b_row, "hide_empty", "button", {
+				class = if model.bots_hide_empty == true then "sb-fchip on" else "sb-fchip",
+				text = "Ẩn cột trống",
+				on = {
+					click = function(u)
+						shared.send(u, "toggle_bots_hide_empty", {})
+					end,
+				},
+			})
+
+			local bhosts = if model.bots and type(model.bots.hosts) == "table" then model.bots.hosts else {}
+			local has_multi_or_remote = #bhosts > 1
+			if not has_multi_or_remote then
+				for _, h in ipairs(bhosts) do
+					if h.host_kind == "remote" then
+						has_multi_or_remote = true
+						break
+					end
+				end
+			end
+			if has_multi_or_remote then
+				kit.el(b_row, "hosts", "button", {
+					class = if model.bots_hosts_expanded == true then "sb-fchip on" else "sb-fchip",
+					text = "Mở rộng Hosts",
+					on = {
+						click = function(u)
+							shared.send(u, "toggle_bots_hosts_expanded", {})
+						end,
+					},
+				})
+			end
+
+			local all_brefs: { string } = {}
+			if model.bots and type(model.bots.bots) == "table" then
+				for _, b in ipairs(model.bots.bots) do
+					local bref = tostring(b.bot_ref or "")
+					if bref ~= "" then
+						table.insert(all_brefs, bref)
+					end
+				end
+			end
+			if #all_brefs > 0 then
+				kit.el(b_row, "exp_all", "button", {
+					class = "sb-fchip",
+					text = "Mở rộng tất cả",
+					on = {
+						click = function(u)
+							shared.send(u, "set_all_bots_folded", { bot_refs = all_brefs, folded = false })
+						end,
+					},
+				})
+				kit.el(b_row, "col_all", "button", {
+					class = "sb-fchip",
+					text = "Thu gọn tất cả",
+					on = {
+						click = function(u)
+							shared.send(u, "set_all_bots_folded", { bot_refs = all_brefs, folded = true })
+						end,
+					},
+				})
+			end
+		else
+			local s_lbl = kit.el(drw, "sl", "div", { class = "sb-fdrw-lbl", text = "CỘT KANBAN" })
+			local _ = s_lbl
+			local stage_row = kit.el(drw, "stages", "div", { class = "sb-fchips" })
+			for _, g in ipairs(model.groups or {}) do
+				local on = g.visible ~= false
+				kit.el(stage_row, g.id, "button", {
+					class = if on then "sb-fchip on" else "sb-fchip",
+					text = g.label,
+					on = {
+						click = function(u)
+							shared.send(u, "toggle_stage_vis", { stage = g.id })
+						end,
+					},
+				})
+			end
+
+			kit.el(drw, "bl", "div", { class = "sb-fdrw-lbl", text = "BADGE & CHẾ ĐỘ" })
+			local b_row = kit.el(drw, "badges", "div", { class = "sb-fchips" })
+			local bv = model.badge_vis or {}
+			local toggles = {
+				{ id = "total", label = "Tổng", on = bv.total ~= false, act = "toggle_badge_vis", arg = { field = "total" } },
+				{ id = "running", label = "Chạy", on = bv.running ~= false, act = "toggle_badge_vis", arg = { field = "running" } },
+				{ id = "waiting", label = "Chờ", on = bv.waiting ~= false, act = "toggle_badge_vis", arg = { field = "waiting" } },
+				{ id = "idle", label = "Rảnh", on = bv.idle ~= false, act = "toggle_badge_vis", arg = { field = "idle" } },
+				{ id = "hide_zero", label = "Ẩn 0", on = bv.hide_zero == true, act = "toggle_badge_vis", arg = { field = "hide_zero" } },
+				{ id = "hide_empty", label = "Ẩn cột trống", on = model.hide_empty == true, act = "toggle_hide_empty", arg = {} },
+				{ id = "cmd", label = "Tab terminal", on = model.show_cmd_tabs ~= false, act = "toggle_cmd_tabs", arg = {} },
+			}
+			for _, t in ipairs(toggles) do
+				kit.el(b_row, t.id, "button", {
+					class = if t.on then "sb-fchip on" else "sb-fchip",
+					text = t.label,
+					on = {
+						click = function(u)
+							shared.send(u, t.act, t.arg)
+						end,
+					},
+				})
+			end
+
+			local bm_row = kit.el(drw, "bm", "div", { class = "sb-frow" })
+			kit.el(bm_row, "l", "span", { class = "sb-frow-l", text = "Bot sessions" })
+			kit.el(bm_row, "v", "button", {
+				class = "sb-fchip on",
+				text = shared.bot_mode_label(model.bot_session_mode),
+				on = {
+					click = function(u)
+						shared.send(u, "cycle_bot_mode", {})
 					end,
 				},
 			})
 		end
-
-		kit.el(drw, "bl", "div", { class = "sb-fdrw-lbl", text = "BADGE & CHẾ ĐỘ" })
-		local b_row = kit.el(drw, "badges", "div", { class = "sb-fchips" })
-		local bv = model.badge_vis or {}
-		local toggles = {
-			{ id = "total", label = "Tổng", on = bv.total ~= false, act = "toggle_badge_vis", arg = { field = "total" } },
-			{ id = "running", label = "Chạy", on = bv.running ~= false, act = "toggle_badge_vis", arg = { field = "running" } },
-			{ id = "waiting", label = "Chờ", on = bv.waiting ~= false, act = "toggle_badge_vis", arg = { field = "waiting" } },
-			{ id = "idle", label = "Rảnh", on = bv.idle ~= false, act = "toggle_badge_vis", arg = { field = "idle" } },
-			{ id = "hide_zero", label = "Ẩn 0", on = bv.hide_zero == true, act = "toggle_badge_vis", arg = { field = "hide_zero" } },
-			{ id = "hide_empty", label = "Ẩn cột trống", on = model.hide_empty == true, act = "toggle_hide_empty", arg = {} },
-			{ id = "cmd", label = "Tab terminal", on = model.show_cmd_tabs ~= false, act = "toggle_cmd_tabs", arg = {} },
-		}
-		for _, t in ipairs(toggles) do
-			kit.el(b_row, t.id, "button", {
-				class = if t.on then "sb-fchip on" else "sb-fchip",
-				text = t.label,
-				on = {
-					click = function(u)
-						shared.send(u, t.act, t.arg)
-					end,
-				},
-			})
-		end
-
-		local bm_row = kit.el(drw, "bm", "div", { class = "sb-frow" })
-		kit.el(bm_row, "l", "span", { class = "sb-frow-l", text = "Bot sessions" })
-		kit.el(bm_row, "v", "button", {
-			class = "sb-fchip on",
-			text = shared.bot_mode_label(model.bot_session_mode),
-			on = {
-				click = function(u)
-					shared.send(u, "cycle_bot_mode", {})
-				end,
-			},
-		})
 	end
 end
 

@@ -72,6 +72,8 @@ mod tests {
                 effort: Some("medium".into()),
             },
             swarm_enabled: Some(true),
+            // [omp-persistent]
+            omp_persistent: None,
         };
         let bot_base = AgentModelProfile {
             agent: Some("omp".into()),
@@ -108,6 +110,8 @@ mod tests {
                 effort: None,
             },
             swarm_enabled: None,
+            // [omp-persistent]
+            omp_persistent: None,
         };
         let r2 = resolve_automation_exec_config(
             &global,
@@ -138,6 +142,8 @@ mod tests {
                 effort: Some("medium".into()),
             },
             swarm_enabled: Some(false),
+            // [omp-persistent]
+            omp_persistent: None,
         };
         let r3 = resolve_automation_exec_config(&global, &bot_base, &bot_override, &auto_override);
         assert_eq!(r3.coordinator.agent, "agy");
@@ -166,6 +172,8 @@ mod tests {
                     effort: Some("medium".into()),
                 },
                 swarm_enabled: Some(true),
+                // [omp-persistent]
+                omp_persistent: None,
             },
         };
         let raw = serde_json::to_string(&msg).unwrap();
@@ -230,4 +238,85 @@ mod tests {
         let back_snap: BotsSnapshot = serde_json::from_str(&raw_snap).unwrap();
         assert_eq!(snap, back_snap);
     }
+
+    // [omp-persistent:start]
+    #[test]
+    fn omp_persistent_config_serde_normalization_and_cascade() {
+        // Legacy JSON without omp_persistent deserializes cleanly.
+        let legacy: AutomationExecConfig =
+            serde_json::from_str(r#"{"coordinator":{"agent":"omp"},"swarm_enabled":true}"#).unwrap();
+        assert_eq!(legacy.omp_persistent, None);
+
+        // Normalization trims verify_cmd, treats off/none and zero rounds/minutes/timeout as None,
+        // and preserves max_agents = Some(0) for solo mode.
+        let raw_cfg = OmpPersistentConfig {
+            enabled: Some(true),
+            max_rounds: Some(0),
+            max_minutes: Some(45),
+            max_agents: Some(0),
+            verify_cmd: Some("  cargo test  ".into()),
+            verify_timeout_s: Some(0),
+        };
+        let norm = raw_cfg.normalized();
+        assert_eq!(norm.enabled, Some(true));
+        assert_eq!(norm.max_rounds, None);
+        assert_eq!(norm.max_minutes, Some(45));
+        assert_eq!(norm.max_agents, Some(0));
+        assert_eq!(norm.verify_cmd.as_deref(), Some("cargo test"));
+        assert_eq!(norm.verify_timeout_s, None);
+
+        let off_cfg = OmpPersistentConfig {
+            verify_cmd: Some("  OFF ".into()),
+            ..Default::default()
+        };
+        assert!(off_cfg.is_empty());
+
+        // Cascade: automation -> bot -> global.
+        let global = AutomationExecConfig {
+            omp_persistent: Some(OmpPersistentConfig {
+                enabled: Some(true),
+                max_rounds: Some(20),
+                max_minutes: Some(60),
+                max_agents: Some(2),
+                verify_cmd: Some("npm test".into()),
+                verify_timeout_s: Some(30),
+            }),
+            ..Default::default()
+        };
+        let bot_ovr = AutomationExecConfig {
+            omp_persistent: Some(OmpPersistentConfig {
+                max_rounds: Some(10),
+                verify_cmd: Some("cargo test".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let auto_ovr = AutomationExecConfig {
+            omp_persistent: Some(OmpPersistentConfig {
+                enabled: Some(false),
+                max_agents: Some(0),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let resolved = resolve_automation_exec_config(
+            &global,
+            &AgentModelProfile::default(),
+            &bot_ovr,
+            &auto_ovr,
+        );
+        assert_eq!(resolved.omp_persistent.enabled, Some(false));
+        assert_eq!(resolved.omp_persistent.max_rounds, Some(10));
+        assert_eq!(resolved.omp_persistent.max_minutes, Some(60));
+        assert_eq!(resolved.omp_persistent.max_agents, Some(0));
+        assert_eq!(resolved.omp_persistent.verify_cmd.as_deref(), Some("cargo test"));
+        assert_eq!(resolved.omp_persistent.verify_timeout_s, Some(30));
+        assert!(!resolved.omp_persistent.is_auto_armed());
+
+        // Roundtrip with omp_persistent present.
+        let ser = serde_json::to_string(&auto_ovr).unwrap();
+        let back: AutomationExecConfig = serde_json::from_str(&ser).unwrap();
+        assert_eq!(back, auto_ovr);
+    }
+    // [omp-persistent:end]
 }

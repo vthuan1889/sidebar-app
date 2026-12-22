@@ -731,6 +731,9 @@ local function render_settings_tab(kit: any, parent: any, bot: any, bdata: any, 
 		})
 	end
 
+	-- [omp-persistent]
+	auto_ui.render_omp_persistent_fields(kit, parent, "bot_omp_p", draft.auto_cfg, draft.auto_cfg.coordinator.agent or draft.base.agent, true, redraw)
+
 	local foot = kit.el(parent, "foot", "div", { class = "ov-form-foot" })
 	kit.el(foot, "save", "button", {
 		class = "ov-primary-btn",

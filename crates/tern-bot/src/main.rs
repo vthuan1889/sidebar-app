@@ -121,6 +121,20 @@ enum Commands {
         auto_worker_effort: Option<String>,
         #[arg(long)]
         auto_swarm: Option<bool>,
+        // [omp-persistent:start]
+        #[arg(long)]
+        auto_omp_persistent: Option<bool>,
+        #[arg(long)]
+        auto_omp_max_rounds: Option<u32>,
+        #[arg(long)]
+        auto_omp_max_minutes: Option<u32>,
+        #[arg(long)]
+        auto_omp_max_agents: Option<u32>,
+        #[arg(long)]
+        auto_omp_verify: Option<String>,
+        #[arg(long)]
+        auto_omp_verify_timeout: Option<u32>,
+        // [omp-persistent:end]
         #[arg(long)]
         clear_auto_override: bool,
     },
@@ -213,6 +227,14 @@ enum Commands {
     BuildId,
     /// Print deterministic sidebar-app plugin stamp (<version>+<hash>)
     PluginStamp,
+    // [omp-persistent:start]
+    /// Internal callback used by the embedded OMP persistent-mode extension
+    #[command(hide = true, name = "omp-persistent-event")]
+    OmpPersistentEvent {
+        #[arg(long)]
+        payload_b64: String,
+    },
+    // [omp-persistent:end]
 }
 
 #[derive(Subcommand)]
@@ -386,6 +408,21 @@ enum WorkerCommands {
         no_wait_ui: bool,
         #[arg(long)]
         focus: bool,
+        // [omp-persistent:start]
+        /// Auto-arm OMP persistent mode on this worker (OMP only)
+        #[arg(long)]
+        persistent: bool,
+        #[arg(long)]
+        max_rounds: Option<u32>,
+        #[arg(long)]
+        max_minutes: Option<u32>,
+        #[arg(long)]
+        max_agents: Option<u32>,
+        #[arg(long)]
+        verify: Option<String>,
+        #[arg(long)]
+        verify_timeout: Option<u32>,
+        // [omp-persistent:end]
     },
     List {
         #[arg(long)]
@@ -507,6 +544,20 @@ struct AutoExecArgs {
     worker_effort: Option<String>,
     #[arg(long)]
     swarm: Option<bool>,
+    // [omp-persistent:start]
+    #[arg(long)]
+    omp_persistent: Option<bool>,
+    #[arg(long)]
+    omp_max_rounds: Option<u32>,
+    #[arg(long)]
+    omp_max_minutes: Option<u32>,
+    #[arg(long)]
+    omp_max_agents: Option<u32>,
+    #[arg(long)]
+    omp_verify: Option<String>,
+    #[arg(long)]
+    omp_verify_timeout: Option<u32>,
+    // [omp-persistent:end]
 }
 
 impl AutoExecArgs {
@@ -518,6 +569,14 @@ impl AutoExecArgs {
             || self.worker_model.is_some()
             || self.worker_effort.is_some()
             || self.swarm.is_some()
+            // [omp-persistent:start]
+            || self.omp_persistent.is_some()
+            || self.omp_max_rounds.is_some()
+            || self.omp_max_minutes.is_some()
+            || self.omp_max_agents.is_some()
+            || self.omp_verify.is_some()
+            || self.omp_verify_timeout.is_some()
+            // [omp-persistent:end]
     }
 }
 
@@ -1126,6 +1185,14 @@ fn run(cli: Cli) -> Result<(), String> {
             auto_worker_model,
             auto_worker_effort,
             auto_swarm,
+            // [omp-persistent:start]
+            auto_omp_persistent,
+            auto_omp_max_rounds,
+            auto_omp_max_minutes,
+            auto_omp_max_agents,
+            auto_omp_verify,
+            auto_omp_verify_timeout,
+            // [omp-persistent:end]
             clear_auto_override,
         } => {
             let br = BotRef::parse(&bot)?;
@@ -1154,6 +1221,14 @@ fn run(cli: Cli) -> Result<(), String> {
                 worker_model: auto_worker_model,
                 worker_effort: auto_worker_effort,
                 swarm: auto_swarm,
+                // [omp-persistent:start]
+                omp_persistent: auto_omp_persistent,
+                omp_max_rounds: auto_omp_max_rounds,
+                omp_max_minutes: auto_omp_max_minutes,
+                omp_max_agents: auto_omp_max_agents,
+                omp_verify: auto_omp_verify,
+                omp_verify_timeout: auto_omp_verify_timeout,
+                // [omp-persistent:end]
             };
             if clear_auto_override {
                 params.insert("automation_config".into(), Value::Null);
@@ -1790,11 +1865,29 @@ fn run(cli: Cli) -> Result<(), String> {
                 creator_dispatch,
                 no_wait_ui,
                 focus,
+                // [omp-persistent:start]
+                persistent,
+                max_rounds,
+                max_minutes,
+                max_agents,
+                verify,
+                verify_timeout,
+                // [omp-persistent:end]
             } => {
                 let run_id = run
                     .or_else(|| std::env::var("TERN_BOT_RUN_ID").ok())
                     .ok_or_else(|| "invalid_params: missing --run <run_id>".to_string())?;
                 let c_disp = creator_dispatch.or_else(|| std::env::var("TERN_BOT_DISPATCH_ID").ok());
+                // [omp-persistent:start]
+                let omp_persistent_cfg = tern_bot::omp_persistent::parse_persistent_params(&json!({
+                    "persistent": if persistent { json!(true) } else { Value::Null },
+                    "max_rounds": max_rounds,
+                    "max_minutes": max_minutes,
+                    "max_agents": max_agents,
+                    "verify_cmd": verify,
+                    "verify_timeout_s": verify_timeout,
+                }));
+                // [omp-persistent:end]
                 let params = json!({
                     "run_id": run_id,
                     "task_id": task,
@@ -1812,6 +1905,8 @@ fn run(cli: Cli) -> Result<(), String> {
                     "creator_dispatch_id": c_disp,
                     "no_wait_ui": no_wait_ui,
                     "focus": focus,
+                    // [omp-persistent]
+                    "omp_persistent": omp_persistent_cfg,
                 });
                 let res = if read_daemon_endpoint(&paths).is_some() {
                     call_daemon_rpc(&paths, "hub.worker_start", params)?
@@ -2738,6 +2833,31 @@ fn run(cli: Cli) -> Result<(), String> {
             print_val(&out, cli.json, || stamp.clone());
             Ok(())
         }
+        // [omp-persistent:start]
+        Commands::OmpPersistentEvent { payload_b64 } => {
+            let bytes = base64_decode(&payload_b64)?;
+            let payload: Value = serde_json::from_slice(&bytes)
+                .map_err(|e| format!("invalid_params: decode omp-persistent payload: {e}"))?;
+            let res = if read_daemon_endpoint(&paths).is_some() {
+                call_daemon_rpc(&paths, "hub.omp_persistent_event", payload)?
+            } else {
+                let eng = LocalEngine::open(paths.clone())?;
+                let resp = eng.handle_rpc(RpcRequest {
+                    id: "cli_omp_persistent".into(),
+                    method: "omp_persistent.event".into(),
+                    params: payload,
+                });
+                if resp.ok {
+                    resp.result.unwrap_or(Value::Null)
+                } else {
+                    let err = resp.error.unwrap();
+                    return Err(format!("{}: {}", err.code, err.message));
+                }
+            };
+            print_val(&res, cli.json, || "ok".into());
+            Ok(())
+        }
+        // [omp-persistent:end]
         Commands::Host { sub } => match sub {
             HostCommands::Ls => {
                 let res = call_daemon_rpc(&paths, "hosts.list", json!({}))
@@ -2856,6 +2976,45 @@ fn merge_auto_exec_config(
     if let Some(sw) = args.swarm {
         cfg.swarm_enabled = Some(sw);
     }
+    // [omp-persistent:start]
+    if args.omp_persistent.is_some()
+        || args.omp_max_rounds.is_some()
+        || args.omp_max_minutes.is_some()
+        || args.omp_max_agents.is_some()
+        || args.omp_verify.is_some()
+        || args.omp_verify_timeout.is_some()
+    {
+        let mut p = cfg.omp_persistent.unwrap_or_default();
+        if let Some(en) = args.omp_persistent {
+            p.enabled = Some(en);
+        }
+        if let Some(r) = args.omp_max_rounds {
+            p.max_rounds = Some(r);
+        }
+        if let Some(m) = args.omp_max_minutes {
+            p.max_minutes = Some(m);
+        }
+        if let Some(a) = args.omp_max_agents {
+            p.max_agents = Some(a);
+        }
+        if let Some(v) = &args.omp_verify {
+            let trimmed = v.trim();
+            if trimmed.is_empty()
+                || trimmed.eq_ignore_ascii_case("off")
+                || trimmed.eq_ignore_ascii_case("none")
+            {
+                p.verify_cmd = None;
+            } else {
+                p.verify_cmd = Some(trimmed.to_string());
+            }
+        }
+        if let Some(t) = args.omp_verify_timeout {
+            p.verify_timeout_s = Some(t);
+        }
+        let norm = p.normalized();
+        cfg.omp_persistent = if norm.is_empty() { None } else { Some(norm) };
+    }
+    // [omp-persistent:end]
     cfg
 }
 

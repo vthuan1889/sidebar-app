@@ -3,7 +3,7 @@
 TTbot (`crates/tern-bot`, `crates/tern-bot-proto`) is a Rust port of the bot core of [Orca](https://github.com/stablyai/orca).
 This file pins the last upstream commit that was triaged and records what each sync ported or skipped.
 
-Synced upstream: `75f07f52e91`
+Synced upstream: `06f4abc5eb3`
 
 ## Checking for new upstream changes
 
@@ -31,6 +31,30 @@ Slack/Linear/Google/Composio/MCP tool relay, harness specifics (Antigravity, Cod
 native-chat journal, i18n, and TypeScript-only performance work.
 
 ## Log
+
+### 2026-12-22 — `0192aa72dc9` → `06f4abc5eb3`
+
+Bot-core commits triaged across all areas. Ported:
+
+| Upstream | TTbot behavior |
+| --- | --- |
+| 2c11af7cf65 | Group mentions ignore `@` glued into web links (`example.org/@Alice`, `?to=@everyone`, `example.org#@everyone`); an `@` right after an earlier `@word` (`@alice/@bob`) still resolves as before. |
+| 82de1112e7c | The item ask rule and owner-answer mail tell bots that a new question replaces an earlier unanswered one and to re-ask only what still matters with one short `--comment` line, never answered ones. |
+
+Skipped on purpose: everything else was Electron/mobile UI (item hover cards, Items search, sidebar/mobile),
+Slack/Telegram/Lark/Discord connectors, Orca Cloud/team share, structured-session journal/quota/decision-gate
+work, setup trust/hooks, WSL/paired-server, Claude/Codex harness specifics, side chats, group room/session
+seats, named-weekday cron parsing (TTbot parses numeric cron only), Look-around command policy, permission-mode
+sync, async skill-sync races, skill fallback index, or Tidy-up/Home-chat behavior TTbot does not have.
+
+### 2026-12-21 — `75f07f52e91` → `0192aa72dc9`
+
+33 upstream bot-core commits triaged across all areas. Nothing ported: owner chose to skip `05582f4751d`
+(worker dispatch prompt letting a task's waiting instructions override the CI/review completion rule). Everything
+else was Electron/mobile UI, Slack/connector/cloud/team-share, harness specifics, native-chat journal,
+paired-server/WSL, Tidy-up, TS/Vitest test or CI infra, a reverted pair (`eb11e8c71f6`, `7545406d916`), or fixes
+for Orca features TTbot does not have (setup hooks/trust, automation cancellation/prechecks, queued-card Home Chat
+replacement, Tasks GitHub search query parsing, memory fact-diff/provenance).
 
 ### 2026-12-19 — `a793d4bd092` → `75f07f52e91`
 

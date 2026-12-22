@@ -10,6 +10,7 @@ use crate::paths::atomic_write_text;
 pub const MEMORY_INDEX_LINE_CAP: usize = 120;
 pub const BOT_QUIET_MARKER: &str = "NO_REPLY";
 pub const CLI_BIN: &str = "tern-bot";
+pub(crate) const REASK_GUIDANCE: &str = "A new question replaces earlier unanswered ones: if it still matters, re-ask only it with one short `--comment` line saying what you took from the answers — don't re-ask answered ones.";
 
 // Bounded to the notes: a checkout left under memory/ would make a recursive grep crawl it.
 // Windows resolves `find` to find.exe, so grep prunes there instead.
@@ -44,7 +45,7 @@ pub fn build_preamble(bot: &BotRecord, soul: &str, memory: &str, cli_bin: &str) 
         "Which command for which job. Always re-read live state rather than assuming cached memory is current.".to_string(),
         format!("- Check your bots and host availability: `{cli_bin} list --json`."),
         format!("- Track deliverables and decisions with Work Items: `{cli_bin} item list --bot {}/{}`, `{cli_bin} item add`, `{cli_bin} item set`, `{cli_bin} item comment <id> --text '...'`. Hand an item to another bot on this host or back to your owner with `{cli_bin} item reassign <id> --to <bot>|owner --note '...'`.", bot.host_name, bot.slug),
-        format!("- Ask your owner for a decision when blocked: `{cli_bin} item set <id> --status needs_you --comment '<context>' --ask '<question>' --option '<choice>' --recommended 1` (when your owner answers in the Needs You inbox, the answer is delivered directly back to this chat)."),
+        format!("- Ask your owner for a decision when blocked: `{cli_bin} item set <id> --status needs_you --comment '<context>' --ask '<question>' --option '<choice>' --recommended 1` (when your owner answers in the Needs You inbox, the answer is delivered directly back to this chat). {REASK_GUIDANCE}"),
         format!("- When an item only waits on something outside you, your workers and your owner (CI with no worker on it, a deploy, someone's review or reply), set it to Waiting with what it waits on: `{cli_bin} item set <id> --status waiting --note '<what it waits on>'`. Before you do, make sure something will wake you and link it to the item: `{cli_bin} auto add --bot {}/{} --name '<name>' --in <duration> --item <id> --prompt '<what to re-check>'`. A Waiting item with nothing linked to wake you gets one check-back after 3 days. An item with a live worker or an active linked wait cannot be closed without `--force --reason '...'`.", bot.host_name, bot.slug),
         format!("- Remove outdated memory facts properly: `{cli_bin} memory forget --bot {}/{} --fact '<words>'`.", bot.host_name, bot.slug),
         format!("- Manage your chats: `{cli_bin} chat list --bot {}/{}`.", bot.host_name, bot.slug),

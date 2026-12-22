@@ -279,6 +279,75 @@ end
 -- ---------------------------------------------------------------------------
 M.BOT_AGENTS = { "omp", "agy", "claude", "codex", "opencode" }
 
+M.BOT_STATUS_COLS = { "working", "active", "standby" }
+
+M.BOT_STATUS_META = {
+	working = { label = "WORKING", cls = "bot-working" },
+	active = { label = "ĐANG MỞ", cls = "bot-active" },
+	standby = { label = "STANDBY", cls = "bot-standby" },
+}
+
+function M.bot_live_status_label(bot: any): string
+	local ls = string.lower(tostring(bot.live_state or "standby"))
+	if ls == "needs_you" then
+		local wk = tostring(bot.waiting_kind or "")
+		if wk == "plan" then
+			return "Chờ duyệt plan"
+		elseif wk == "permission" then
+			return "Chờ cấp quyền"
+		elseif wk == "question" then
+			return "Chờ trả lời"
+		end
+		return "Cần duyệt"
+	elseif ls == "working" then
+		return "Đang chạy"
+	elseif ls == "unread" then
+		return "Xong · chưa xem"
+	elseif ls == "active" then
+		if bot.is_current == true then
+			return "Đang xem"
+		end
+		return "Session đang mở"
+	elseif ls == "paused" then
+		if bot.has_live_session == true then
+			return "Tạm dừng · có session"
+		end
+		return "Tạm dừng"
+	elseif ls == "offline" then
+		return "Host offline"
+	elseif ls == "error" then
+		return "Lỗi"
+	end
+	return "Chưa mở session"
+end
+
+function M.bot_matches_query(bot: any, q_lower: string): boolean
+	if q_lower == "" then
+		return true
+	end
+	if
+		contains_ci(bot.name, q_lower)
+		or contains_ci(bot.slug, q_lower)
+		or contains_ci(bot.host_name, q_lower)
+		or contains_ci(bot.agent, q_lower)
+		or contains_ci(bot.purpose, q_lower)
+		or contains_ci(bot.role, q_lower)
+	then
+		return true
+	end
+	for _, t in ipairs(bot.live_tabs or {}) do
+		if contains_ci(t.title, q_lower) then
+			return true
+		end
+	end
+	for _, w in ipairs(bot.active_workers or bot.workers or {}) do
+		if contains_ci(w.title, q_lower) or contains_ci(w.host_name, q_lower) then
+			return true
+		end
+	end
+	return false
+end
+
 function M.agent_icon(agent: string?): string
 	local a = string.lower(M.trim(agent or ""))
 	if a == "omp" or a == "" then
@@ -394,6 +463,8 @@ function M.default_exec_config(): { [string]: any }
 		coordinator = { agent = nil, model = nil, effort = nil },
 		worker = { agent = nil, model = nil, effort = nil },
 		swarm_enabled = nil,
+		-- [omp-persistent]
+		omp_persistent = nil,
 	}
 end
 
@@ -417,6 +488,19 @@ function M.clone_exec_config(cfg: any): { [string]: any }
 		if type(cfg.swarm_enabled) == "boolean" then
 			out.swarm_enabled = cfg.swarm_enabled
 		end
+		-- [omp-persistent:start]
+		if type(cfg.omp_persistent) == "table" then
+			local p = cfg.omp_persistent
+			out.omp_persistent = {
+				enabled = if type(p.enabled) == "boolean" then p.enabled else nil,
+				max_rounds = tonumber(p.max_rounds),
+				max_minutes = tonumber(p.max_minutes),
+				max_agents = tonumber(p.max_agents),
+				verify_cmd = if type(p.verify_cmd) == "string" and M.trim(p.verify_cmd) ~= "" then M.trim(p.verify_cmd) else nil,
+				verify_timeout_s = tonumber(p.verify_timeout_s),
+			}
+		end
+		-- [omp-persistent:end]
 	end
 	return out
 end
@@ -435,10 +519,52 @@ function M.clean_exec_config(cfg: any): { [string]: any }
 			effort = if e ~= "" and e ~= "auto" and e ~= "inherit" and e ~= "default" then e else nil,
 		}
 	end
+	-- [omp-persistent:start]
+	local omp_p: { [string]: any }? = nil
+	if cfg and type(cfg.omp_persistent) == "table" then
+		local p = cfg.omp_persistent
+		local function pos_int(v: any): number?
+			local n = tonumber(v)
+			if n and n >= 1 then
+				return math.floor(n)
+			end
+			return nil
+		end
+		local function nonneg_int(v: any): number?
+			local n = tonumber(v)
+			if n and n >= 0 then
+				return math.floor(n)
+			end
+			return nil
+		end
+		local vc = M.trim(p.verify_cmd)
+		local vc_low = string.lower(vc)
+		local cleaned = {
+			enabled = if type(p.enabled) == "boolean" then p.enabled else nil,
+			max_rounds = pos_int(p.max_rounds),
+			max_minutes = pos_int(p.max_minutes),
+			max_agents = nonneg_int(p.max_agents),
+			verify_cmd = if vc ~= "" and vc_low ~= "off" and vc_low ~= "none" then vc else nil,
+			verify_timeout_s = pos_int(p.verify_timeout_s),
+		}
+		if
+			cleaned.enabled ~= nil
+			or cleaned.max_rounds ~= nil
+			or cleaned.max_minutes ~= nil
+			or cleaned.max_agents ~= nil
+			or cleaned.verify_cmd ~= nil
+			or cleaned.verify_timeout_s ~= nil
+		then
+			omp_p = cleaned
+		end
+	end
+	-- [omp-persistent:end]
 	return {
 		coordinator = clean_prof(cfg and cfg.coordinator),
 		worker = clean_prof(cfg and cfg.worker),
 		swarm_enabled = if cfg and type(cfg.swarm_enabled) == "boolean" then cfg.swarm_enabled else nil,
+		-- [omp-persistent]
+		omp_persistent = omp_p,
 	}
 end
 

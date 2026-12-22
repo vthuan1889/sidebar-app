@@ -212,6 +212,9 @@ function M.render_global_defaults(kit: any, parent: any, bdata: any, st: any, re
 		})
 	end
 
+	-- [omp-persistent]
+	M.render_omp_persistent_fields(kit, card, "def_omp_p", draft, draft.coordinator.agent, true, redraw)
+
 	local foot = kit.el(card, "foot", "div", { class = "ov-form-foot" })
 	kit.el(foot, "save", "button", {
 		class = "ov-primary-btn",
@@ -441,6 +444,8 @@ function M.render_form(kit: any, parent: any, bdata: any, form: any, fixed_bot_r
 				},
 			})
 		end
+		-- [omp-persistent]
+		M.render_omp_persistent_fields(kit, box, "ex_omp_p", form.exec_config, form.exec_config.coordinator.agent, true, redraw)
 	end
 
 	if type(form.err) == "string" and form.err ~= "" then
@@ -491,6 +496,100 @@ function M.render_form(kit: any, parent: any, bdata: any, form: any, fixed_bot_r
 		},
 	})
 end
+
+-- [omp-persistent:start]
+function M.render_omp_persistent_fields(
+	kit: any,
+	parent: any,
+	key_prefix: string,
+	exec_cfg: { [string]: any },
+	effective_agent: string?,
+	allow_inherit: boolean,
+	redraw: (any) -> ()
+)
+	local ag = string.lower(shared.trim(effective_agent))
+	if ag ~= "" and ag ~= "omp" then
+		return
+	end
+	local p = if type(exec_cfg.omp_persistent) == "table" then exec_cfg.omp_persistent else {}
+	local function ensure_p(): { [string]: any }
+		if type(exec_cfg.omp_persistent) ~= "table" then
+			exec_cfg.omp_persistent = {}
+		end
+		return exec_cfg.omp_persistent
+	end
+
+	local row = kit.el(parent, key_prefix .. "_row", "div", { class = "ov-chip-row" })
+	kit.el(row, "lbl", "span", { class = "ov-lbl-sm", text = "OMP Persistent:" })
+	local opts = if allow_inherit
+		then { { id = "inh", lbl = "Mặc định", val = nil }, { id = "on", lbl = "Bật", val = true }, { id = "off", lbl = "Tắt", val = false } }
+		else { { id = "on", lbl = "Bật", val = true }, { id = "off", lbl = "Tắt", val = false } }
+	for _, o in ipairs(opts) do
+		kit.el(row, o.id, "button", {
+			class = if p.enabled == o.val then "ov-chip on" else "ov-chip",
+			text = o.lbl,
+			on = {
+				click = function(u)
+					ensure_p().enabled = o.val
+					redraw(u)
+				end,
+			},
+		})
+	end
+
+	if p.enabled == true then
+		local grid = kit.el(parent, key_prefix .. "_cfg", "div", { class = "ov-chip-row" })
+		kit.el(grid, "rl", "span", { class = "ov-lbl-sm", text = "Rounds:" })
+		kit.el(grid, "ri", "input", {
+			class = "ov-input mono",
+			placeholder = "50",
+			value = if p.max_rounds ~= nil then tostring(p.max_rounds) else "",
+			on = {
+				input = function(_u, ev)
+					local n = tonumber(shared.trim(ev.value))
+					ensure_p().max_rounds = if n and n >= 1 then math.floor(n) else nil
+				end,
+			},
+		})
+		kit.el(grid, "ml", "span", { class = "ov-lbl-sm", text = "Phút:" })
+		kit.el(grid, "mi", "input", {
+			class = "ov-input mono",
+			placeholder = "120",
+			value = if p.max_minutes ~= nil then tostring(p.max_minutes) else "",
+			on = {
+				input = function(_u, ev)
+					local n = tonumber(shared.trim(ev.value))
+					ensure_p().max_minutes = if n and n >= 1 then math.floor(n) else nil
+				end,
+			},
+		})
+		kit.el(grid, "al", "span", { class = "ov-lbl-sm", text = "Agents:" })
+		kit.el(grid, "ai", "input", {
+			class = "ov-input mono",
+			placeholder = "0",
+			value = if p.max_agents ~= nil then tostring(p.max_agents) else "",
+			on = {
+				input = function(_u, ev)
+					local n = tonumber(shared.trim(ev.value))
+					ensure_p().max_agents = if n and n >= 0 then math.floor(n) else nil
+				end,
+			},
+		})
+		kit.el(parent, key_prefix .. "_vl", "div", { class = "ov-lbl-sm", text = "Verify cmd (khóa cho operator, exit 0 mới cho xong)" })
+		kit.el(parent, key_prefix .. "_vi", "input", {
+			class = "ov-input mono",
+			placeholder = "cargo test",
+			value = if type(p.verify_cmd) == "string" then p.verify_cmd else "",
+			on = {
+				input = function(_u, ev)
+					local v = shared.trim(ev.value)
+					ensure_p().verify_cmd = if v ~= "" then v else nil
+				end,
+			},
+		})
+	end
+end
+-- [omp-persistent:end]
 
 function M.render_card(kit: any, parent: any, a: any, show_bot: boolean, now_sec: number?, on_edit: (any) -> ())
 	local aid = tostring(a.id or "")

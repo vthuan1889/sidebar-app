@@ -94,7 +94,10 @@ function M.on_agent_state(ev: AgentStateEvent, cx: WindowCx)
 	if ev.new == "exited" then
 		agy.on_agent_exited(ev.pane)
 	elseif ev.new == "waiting_input" then
-		pane_notif[ev.pane] = "waiting"
+		local meta = agy.get_pane_meta(ev.pane)
+		if not (meta ~= nil and meta.is_agy == true) then
+			pane_notif[ev.pane] = "waiting"
+		end
 	elseif ev.new == "working" then
 		pane_notif[ev.pane] = nil
 		agy.clear_waiting_preview(ev.pane)
@@ -386,12 +389,15 @@ function M.collect(cx: WindowCx): { [string]: any }
 					local pbusy = if astate ~= nil then (astate == "working") else (pinfo.busy == true)
 					if is_agy and agy_meta then
 						local agy_st = agy_meta.state or "idle"
-						if astate == nil then
-							pbusy = (agy_st == "working")
-							effective_astate = if agy_st == "waiting" then "waiting_input" else agy_st
-						elseif agy_waiting then
+						if agy_st == "waiting" then
 							pbusy = false
 							effective_astate = "waiting_input"
+						elseif agy_st == "working" or astate == "working" then
+							pbusy = true
+							effective_astate = "working"
+						else
+							pbusy = false
+							effective_astate = "idle"
 						end
 					end
 					local is_visible_tab = is_cur_sess and (t.id == active_tab_id)
@@ -407,7 +413,8 @@ function M.collect(cx: WindowCx): { [string]: any }
 						and (
 							agy_waiting
 							or (
-								astate == "waiting_input"
+								not is_agy
+								and astate == "waiting_input"
 								and (pinfo.busy == true or (pinfo.kind == "agent" and pinfo.at_prompt ~= true))
 							)
 							or is_plan_pending

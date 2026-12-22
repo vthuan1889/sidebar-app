@@ -9,6 +9,8 @@ pub mod engine;
 pub mod groups;
 pub mod home;
 pub mod hub;
+// [omp-persistent]
+pub mod omp_persistent;
 pub mod paths;
 pub mod preamble;
 pub mod remote_install;

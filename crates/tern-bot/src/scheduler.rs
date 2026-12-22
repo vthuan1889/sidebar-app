@@ -458,11 +458,44 @@ fn dispatch_automation_execution(
             body,
         )?;
 
+        // [omp-persistent:start]
+        let omp_extension_file = if resolved.coordinator.agent.eq_ignore_ascii_case("omp") {
+            let host = if rec.host_name == "local" {
+                hub.engine.local_host_name()
+            } else {
+                rec.host_name.clone()
+            };
+            crate::omp_persistent::prepare_launch_extension(
+                &hub.engine.paths,
+                &format!("auto_{arun_id}"),
+                &resolved.omp_persistent,
+                crate::omp_persistent::OmpLaunchContext {
+                    host: Some(host),
+                    bot_slug: Some(rec.slug.clone()),
+                    chat_id: Some(chat.id.clone()),
+                    arun_id: Some(arun_id.to_string()),
+                    run_id: orch_run_id.clone(),
+                    linked_item_id: auto.linked_item_id,
+                    auto_start: resolved.omp_persistent.is_auto_armed(),
+                    objective: Some(body.to_string()),
+                    verify_cwd: Some(run_cwd.clone()),
+                    ..Default::default()
+                },
+            )
+            .ok()
+            .flatten()
+        } else {
+            None
+        };
+        // [omp-persistent:end]
+
         let overrides = LaunchOverrides {
             agent: Some(resolved.coordinator.agent.clone()),
             model: resolved.coordinator.model.clone(),
             effort: resolved.coordinator.effort.clone(),
             omp_config_file: omp_overlay,
+            // [omp-persistent]
+            omp_extension_file,
             skip_permissions: true,
         };
         let prep = hub.engine.prepare_open_chat_with_options(

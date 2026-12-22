@@ -259,7 +259,8 @@
 }
 .ov-dot.st-working { background: var(--accent-ink, #3b82f6); }
 .ov-dot.st-waiting { background: var(--warn-ink, #f59e0b); }
-.ov-dot.st-unread { background: var(--ok-ink, #10b981); }
+.ov-dot.st-unread,
+.ov-dot.st-read { background: var(--ok-ink, #10b981); }
 .ov-dot.pulse { animation: ovPulse 1.5s ease-in-out infinite; }
 
 @keyframes ovPulse {

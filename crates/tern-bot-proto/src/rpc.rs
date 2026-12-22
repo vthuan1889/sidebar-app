@@ -190,6 +190,8 @@ pub enum BridgeToHub {
         chat_id: Option<String>,
         #[serde(default)]
         new_chat: bool,
+        #[serde(default)]
+        agent: Option<String>,
     },
     BotOpenWorker {
         host: String,

@@ -68,6 +68,13 @@ export type PersistedState = {
 	expand_group_bots: { [string]: boolean },
 	show_bots_in_sidebar: boolean,
 	sidebar_tab: string,
+	fold_bots: { [string]: boolean },
+	fold_bot_hosts: { [string]: boolean },
+	fold_bot_stages: { [string]: boolean },
+	bot_order: { [string]: number },
+	bots_group_by: string,
+	bots_hosts_expanded: boolean,
+	bots_hide_empty: boolean,
 	overview_col_widths: { [string]: number },
 	overview_wait_width: number,
 	[string]: any,
@@ -103,6 +110,13 @@ local function default_persisted(): PersistedState
 		expand_group_bots = {},
 		show_bots_in_sidebar = false,
 		sidebar_tab = "sessions",
+		fold_bots = {},
+		fold_bot_hosts = {},
+		fold_bot_stages = {},
+		bot_order = {},
+		bots_group_by = "status",
+		bots_hosts_expanded = false,
+		bots_hide_empty = false,
 		overview_col_widths = {},
 		overview_wait_width = M.OVERVIEW_WAIT_DEFAULT_W,
 	}
@@ -147,6 +161,19 @@ local function normalize_persisted(raw: { [string]: any }): PersistedState
 	p.stage_vis = ensure_table(p.stage_vis)
 	p.session_bot_override = ensure_table(p.session_bot_override)
 	p.expand_group_bots = ensure_table(p.expand_group_bots)
+	p.fold_bots = ensure_table(p.fold_bots)
+	p.fold_bot_hosts = ensure_table(p.fold_bot_hosts)
+	p.fold_bot_stages = ensure_table(p.fold_bot_stages)
+	p.bot_order = ensure_table(p.bot_order)
+	if p.bots_group_by ~= "host" then
+		p.bots_group_by = "status"
+	end
+	if type(p.bots_hosts_expanded) ~= "boolean" then
+		p.bots_hosts_expanded = false
+	end
+	if type(p.bots_hide_empty) ~= "boolean" then
+		p.bots_hide_empty = false
+	end
 	p.overview_col_widths = ensure_table(p.overview_col_widths)
 
 	local bv = ensure_table(p.badge_vis)
@@ -920,7 +947,8 @@ end
 
 function M.toggle_fold_tab(tid: any)
 	local k = tostring(tid)
-	M.persisted.fold_tabs[k] = if M.persisted.fold_tabs[k] then nil else true
+	local folded = M.persisted.fold_tabs[k] ~= false
+	M.persisted.fold_tabs[k] = not folded
 	M.save()
 end
 
@@ -1007,11 +1035,15 @@ function M.set_sidebar_tab(tab: string)
 	M.save()
 end
 
-function M.toggle_fold_bot(bot_ref: string)
+function M.toggle_fold_bot(bot_ref: string, explicit_folded: boolean?)
 	if bot_ref == "" then
 		return
 	end
-	M.persisted.fold_bots[bot_ref] = if M.persisted.fold_bots[bot_ref] then nil else true
+	if type(explicit_folded) == "boolean" then
+		M.persisted.fold_bots[bot_ref] = explicit_folded
+	else
+		M.persisted.fold_bots[bot_ref] = not (M.persisted.fold_bots[bot_ref] == true)
+	end
 	M.save()
 end
 
@@ -1020,6 +1052,91 @@ function M.toggle_fold_bot_host(host_name: string)
 		return
 	end
 	M.persisted.fold_bot_hosts[host_name] = if M.persisted.fold_bot_hosts[host_name] then nil else true
+	M.save()
+end
+
+function M.toggle_fold_bot_stage(stage: string)
+	if stage == "" then
+		return
+	end
+	M.persisted.fold_bot_stages[stage] = if M.persisted.fold_bot_stages[stage] then nil else true
+	M.save()
+end
+
+function M.set_bots_group_by(mode: string)
+	M.persisted.bots_group_by = if mode == "host" then "host" else "status"
+	M.save()
+end
+
+function M.toggle_bots_hosts_expanded()
+	M.persisted.bots_hosts_expanded = not M.persisted.bots_hosts_expanded
+	M.save()
+end
+
+function M.toggle_bots_hide_empty()
+	M.persisted.bots_hide_empty = not M.persisted.bots_hide_empty
+	M.save()
+end
+
+function M.set_all_bots_folded(brefs: { string }, folded: boolean)
+	for _, bref in ipairs(brefs) do
+		if type(bref) == "string" and bref ~= "" then
+			M.persisted.fold_bots[bref] = folded
+		end
+	end
+	M.save()
+end
+
+function M.reorder_bot(bot_ref: string, target_pos: number, scope_brefs: { string }, all_brefs: { string }?)
+	if bot_ref == "" then
+		return
+	end
+	local seen_scope: { [string]: boolean } = {}
+	local new_scope: { string } = {}
+	for _, ref in ipairs(scope_brefs) do
+		if type(ref) == "string" and ref ~= "" and ref ~= bot_ref and not seen_scope[ref] then
+			seen_scope[ref] = true
+			table.insert(new_scope, ref)
+		end
+	end
+	local ins = clamp(math.floor(target_pos), 1, #new_scope + 1)
+	table.insert(new_scope, ins, bot_ref)
+
+	local scope_set: { [string]: boolean } = {}
+	for _, ref in ipairs(new_scope) do
+		scope_set[ref] = true
+	end
+
+	local base = if type(all_brefs) == "table" and #all_brefs > 0 then all_brefs else new_scope
+	local merged: { string } = {}
+	local placed: { [string]: boolean } = {}
+	local scope_cursor = 1
+	for _, ref in ipairs(base) do
+		if type(ref) == "string" and ref ~= "" then
+			if scope_set[ref] then
+				local next_ref = new_scope[scope_cursor]
+				if next_ref and not placed[next_ref] then
+					table.insert(merged, next_ref)
+					placed[next_ref] = true
+				end
+				scope_cursor += 1
+			elseif not placed[ref] then
+				table.insert(merged, ref)
+				placed[ref] = true
+			end
+		end
+	end
+	for i = scope_cursor, #new_scope do
+		local next_ref = new_scope[i]
+		if next_ref and not placed[next_ref] then
+			table.insert(merged, next_ref)
+			placed[next_ref] = true
+		end
+	end
+
+	for i, ref in ipairs(merged) do
+		M.persisted.bot_order[ref] = i
+	end
 	M.save()
 end
 
@@ -1192,7 +1309,7 @@ local function project_tab(t: any): { [string]: any }
 		cmd_only = is_tab_cmd_only(t),
 		status = t.status or "none",
 		marked = M.persisted.marked_tabs[tid_str] == true,
-		folded = M.persisted.fold_tabs[tid_str] == true,
+		folded = M.persisted.fold_tabs[tid_str] ~= false,
 		panes = panes_out,
 	}
 end
@@ -1315,35 +1432,540 @@ local function project_host_status(h: any, bot_count: number): { [string]: any }
 	}
 end
 
-local function project_bot_summary(b: any): { [string]: any }
+local BOT_STATUS_COLS = {
+	{ id = "working", label = "WORKING", auto_hide_empty = false },
+	{ id = "active", label = "ĐANG MỞ", auto_hide_empty = false },
+	{ id = "standby", label = "STANDBY", auto_hide_empty = false },
+}
+
+local function index_live_snap(snap: any, bots_snap: any): {
+	pane_map: { [number]: { pane: any, tab: any, sess: any, skey: string } },
+	sessions_by_name: { [string]: { { sess: any, skey: string } } },
+	local_hosts: { [string]: boolean },
+}
+	local pane_map: { [number]: { pane: any, tab: any, sess: any, skey: string } } = {}
+	local sessions_by_name: { [string]: { { sess: any, skey: string } } } = {}
+	local local_hosts: { [string]: boolean } = { ["local"] = true }
+
+	if type(bots_snap) == "table" and type(bots_snap.hosts) == "table" then
+		for _, h in ipairs(bots_snap.hosts) do
+			if type(h) == "table" and h.host_kind == "local" then
+				local hn = tostring(h.host_name or h.name or "")
+				if hn ~= "" then
+					local_hosts[string.lower(hn)] = true
+				end
+			end
+		end
+	end
+	if type(snap) == "table" and type(snap.hosts) == "table" then
+		for _, h in ipairs(snap.hosts) do
+			if type(h) == "table" and h.kind == "local" then
+				local hn = tostring(h.name or "")
+				if hn ~= "" then
+					local_hosts[string.lower(hn)] = true
+				end
+			end
+		end
+	end
+
+	if type(snap) == "table" and type(snap.sessions) == "table" then
+		for _, s in ipairs(snap.sessions) do
+			if type(s) == "table" then
+				local skey = M.skey_of(s)
+				local tabs = s.tabs
+				if type(tabs) == "table" and #tabs > 0 then
+					local sname = string.lower(tostring(s.name or ""))
+					if sname ~= "" then
+						local arr = sessions_by_name[sname]
+						if not arr then
+							arr = {}
+							sessions_by_name[sname] = arr
+						end
+						table.insert(arr, { sess = s, skey = skey })
+					end
+					for _, t in ipairs(tabs) do
+						if type(t) == "table" and type(t.panes) == "table" then
+							for _, p in ipairs(t.panes) do
+								if type(p) == "table" and type(p.id) == "number" then
+									pane_map[p.id] = { pane = p, tab = t, sess = s, skey = skey }
+								end
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+
+	return {
+		pane_map = pane_map,
+		sessions_by_name = sessions_by_name,
+		local_hosts = local_hosts,
+	}
+end
+
+local function hosts_match(
+	sess_host_name: string?,
+	sess_host_kind: string?,
+	bot_host_name: string,
+	bot_is_local: boolean
+): boolean
+	local sh = string.lower(tostring(sess_host_name or "local"))
+	local bh = string.lower(bot_host_name)
+	if sh == bh then
+		return true
+	end
+	if sess_host_kind == "local" and bot_is_local then
+		return true
+	end
+	return false
+end
+
+local function sort_bots(list: { any }, standby_group_paused: boolean?)
+	table.sort(list, function(a, b)
+		local oa = M.persisted.bot_order[tostring(a.bot_ref or "")]
+		local ob = M.persisted.bot_order[tostring(b.bot_ref or "")]
+		local has_oa = (type(oa) == "number")
+		local has_ob = (type(ob) == "number")
+		if has_oa and has_ob and oa ~= ob then
+			return oa < ob
+		elseif has_oa ~= has_ob then
+			return has_oa
+		end
+		if standby_group_paused == true then
+			local pa = if a.live_state == "offline" then 2 elseif a.live_state == "paused" then 1 else 0
+			local pb = if b.live_state == "offline" then 2 elseif b.live_state == "paused" then 1 else 0
+			if pa ~= pb then
+				return pa < pb
+			end
+		end
+		local ia = tonumber(a.orig_idx) or 1e9
+		local ib = tonumber(b.orig_idx) or 1e9
+		if ia ~= ib then
+			return ia < ib
+		end
+		local na = string.lower(tostring(a.name or a.slug or ""))
+		local nb = string.lower(tostring(b.name or b.slug or ""))
+		if na ~= nb then
+			return na < nb
+		end
+		return tostring(a.bot_ref or "") < tostring(b.bot_ref or "")
+	end)
+end
+
+local function trim_str(s: any): string
+	if type(s) ~= "string" then
+		return ""
+	end
+	return (string.gsub(s, "^%s*(.-)%s*$", "%1"))
+end
+
+local GENERIC_TAB_TITLES: { [string]: boolean } = {
+	[""] = true,
+	["chat"] = true,
+	["shell"] = true,
+	["pwsh"] = true,
+	["pwsh.exe"] = true,
+	["powershell"] = true,
+	["cmd"] = true,
+	["cmd.exe"] = true,
+	["bash"] = true,
+	["zsh"] = true,
+	["fish"] = true,
+	["sh"] = true,
+	["terminal"] = true,
+}
+
+local function is_generic_tab_title(s: string): boolean
+	local lower = string.lower(trim_str(s))
+	if GENERIC_TAB_TITLES[lower] then
+		return true
+	end
+	return string.match(lower, "^tab%s+%d+$") ~= nil
+end
+
+local GENERIC_CHAT_TITLES: { [string]: boolean } = {
+	[""] = true,
+	["new task chat"] = true,
+	["chat"] = true,
+	["home"] = true,
+}
+
+local function is_generic_chat_title(s: string): boolean
+	return GENERIC_CHAT_TITLES[string.lower(trim_str(s))] == true
+end
+
+local function resolve_live_tab_title(tab: any, best_pane: any?, chat_meta: any?): string
+	local t_name = trim_str(tab.name)
+	if t_name ~= "" then
+		return t_name
+	end
+	local t_title = trim_str(tab.title)
+	if t_title ~= "" and not is_generic_tab_title(t_title) then
+		return t_title
+	end
+	local p_title = if best_pane then trim_str(best_pane.title) else ""
+	if p_title ~= "" and not is_generic_tab_title(p_title) then
+		return p_title
+	end
+	local c_title = if chat_meta then trim_str(chat_meta.title) else ""
+	if c_title ~= "" and not is_generic_chat_title(c_title) then
+		return c_title
+	end
+	if t_title ~= "" then
+		return t_title
+	end
+	if p_title ~= "" then
+		return p_title
+	end
+	if c_title ~= "" then
+		return c_title
+	end
+	return "Tab " .. tostring(tonumber(tab.pos) or 1)
+end
+
+local function project_bot_summary(b: any, live_idx: any?): { [string]: any }
 	local hname = tostring(b.host_name or "local")
+	local hlower = string.lower(hname)
 	local slug = tostring(b.slug or "")
+	local slower = string.lower(slug)
 	local bref = hname .. "/" .. slug
+	local bot_is_local = (hlower == "local") or (live_idx ~= nil and live_idx.local_hosts[hlower] == true)
+
 	local chats_out: { any } = {}
+	local last_activity_at = tonumber(b.updated_at) or 0
+	local candidate_snames: { [string]: boolean } = {}
+	if slower ~= "" then
+		candidate_snames["bot:" .. slower] = true
+		candidate_snames["bot:" .. hlower .. "/" .. slower] = true
+	end
+
 	if type(b.chats) == "table" then
 		for _, c in ipairs(b.chats) do
 			if type(c) == "table" then
+				local upd = tonumber(c.updated_at) or 0
+				if upd > last_activity_at then
+					last_activity_at = upd
+				end
+				local tsname = if type(c.tern_session_name) == "string" and c.tern_session_name ~= "" then c.tern_session_name else nil
+				if tsname then
+					candidate_snames[string.lower(tsname)] = true
+				end
 				table.insert(chats_out, {
 					id = tostring(c.id or ""),
 					bot_id = tostring(c.bot_id or ""),
 					kind = tostring(c.kind or ""),
 					title = tostring(c.title or "Chat"),
-					tern_session_name = if type(c.tern_session_name) == "string" then c.tern_session_name else nil,
+					tern_session_name = tsname,
 					tern_pane_id = tonumber(c.tern_pane_id),
 					agent = tostring(c.agent or b.agent or "omp"),
 					status = tostring(c.status or "idle"),
 					last_ask = if type(c.last_ask) == "string" and c.last_ask ~= "" then c.last_ask else nil,
 					last_answer = if type(c.last_answer) == "string" and c.last_answer ~= "" then c.last_answer else nil,
-					updated_at = tonumber(c.updated_at) or 0,
+					updated_at = upd,
 				})
 			end
 		end
 	end
+
+	-- Match live Tern sessions, tabs, and panes for this bot
+	local matched_sess_ids: { [number]: boolean } = {}
+	local matched_skeys: { [string]: boolean } = {}
+	local matched_pane_ids: { [number]: boolean } = {}
+	local live_tab_map: { [number]: any } = {}
+	local chat_by_tab_id: { [number]: any } = {}
+	local live_chat_ids: { [string]: boolean } = {}
+	local any_sess_current = false
+
+	local function register_tab(sess: any, skey: string, tab: any, preferred_pane: any?, linked_chat: any?)
+		local tid = tonumber(tab.id)
+		if not tid then
+			return
+		end
+		local sid = tonumber(sess.id) or 0
+		if sid > 0 then
+			matched_sess_ids[sid] = true
+		end
+		if skey ~= "" then
+			matched_skeys[skey] = true
+		end
+		if sess.current == true then
+			any_sess_current = true
+		end
+		if linked_chat and linked_chat.id ~= "" then
+			live_chat_ids[linked_chat.id] = true
+			if not chat_by_tab_id[tid] then
+				chat_by_tab_id[tid] = linked_chat
+			end
+		end
+		local panes = if type(tab.panes) == "table" then tab.panes else {}
+		local best_pane: any = preferred_pane
+		for _, p in ipairs(panes) do
+			if type(p) == "table" and type(p.id) == "number" then
+				matched_pane_ids[p.id] = true
+				if not best_pane then
+					best_pane = p
+				elseif p.status == "waiting" and best_pane.status ~= "waiting" then
+					best_pane = p
+				elseif p.focused == true and best_pane.status ~= "waiting" then
+					best_pane = p
+				elseif p.status == "working" and best_pane.status ~= "waiting" and best_pane.focused ~= true then
+					best_pane = p
+				end
+			end
+		end
+		local wkind: string? = nil
+		local att_panes: { any } = {}
+		local seen_ap: { [number]: boolean } = {}
+		for _, p in ipairs(panes) do
+			if type(p) == "table" and type(p.id) == "number" then
+				if p.status == "waiting" then
+					local is_plan = (p.plan_pending == true) or (p.waiting_kind == "plan")
+					local pwk = if is_plan
+						then "plan"
+						elseif p.waiting_kind == "permission" then "permission"
+						else tostring(p.waiting_kind or "waiting_input")
+					if not wkind then
+						wkind = if is_plan
+							then "plan"
+							elseif p.waiting_kind == "permission" then "permission"
+							else "question"
+					end
+					if not seen_ap[p.id] then
+						seen_ap[p.id] = true
+						table.insert(att_panes, {
+							pane_id = p.id,
+							status = "waiting",
+							host_id = tonumber(sess.host_id) or 0,
+							is_plan = is_plan,
+							waiting_kind = pwk,
+							waiting_prompt = if type(p.waiting_prompt) == "string" then p.waiting_prompt else "",
+							waiting_options = if type(p.waiting_options) == "table" then p.waiting_options else {},
+							icon = tostring(p.icon or tab.icon or ""),
+							agent_kind = tostring(p.agent_kind or ""),
+						})
+					end
+				elseif p.status == "unread" then
+					if not seen_ap[p.id] then
+						seen_ap[p.id] = true
+						table.insert(att_panes, {
+							pane_id = p.id,
+							status = "unread",
+							host_id = tonumber(sess.host_id) or 0,
+							is_plan = false,
+							waiting_kind = "",
+							waiting_prompt = "",
+							waiting_options = {},
+							icon = tostring(p.icon or tab.icon or ""),
+							agent_kind = tostring(p.agent_kind or ""),
+						})
+					end
+				end
+			end
+		end
+		local chat_meta = chat_by_tab_id[tid] or linked_chat
+		local tab_count_in_sess = if type(sess.tabs) == "table" then #sess.tabs else 0
+		local sname = tostring(sess.name or "")
+		local existing = live_tab_map[tid]
+		local tstatus = tostring(tab.status or "none")
+		local title = resolve_live_tab_title(tab, best_pane, chat_meta)
+		local tab_name = if type(tab.name) == "string" and tab.name ~= "" then tab.name else nil
+		if existing then
+			if chat_meta and (existing.chat_id == nil or existing.chat_id == "") then
+				existing.chat_id = chat_meta.id
+				if existing.updated_at == 0 then
+					existing.updated_at = chat_meta.updated_at or 0
+				end
+			end
+			if wkind and not existing.waiting_kind then
+				existing.waiting_kind = wkind
+			end
+			existing.title = title
+			if tab_name then
+				existing.name = tab_name
+			end
+			if #att_panes > 0 then
+				local ex_aps = existing.att_panes or {}
+				local ex_seen: { [number]: boolean } = {}
+				for _, eap in ipairs(ex_aps) do
+					ex_seen[eap.pane_id] = true
+				end
+				for _, ap in ipairs(att_panes) do
+					if not ex_seen[ap.pane_id] then
+						ex_seen[ap.pane_id] = true
+						table.insert(ex_aps, ap)
+					end
+				end
+				existing.att_panes = ex_aps
+			end
+			return
+		end
+		live_tab_map[tid] = {
+			tab_id = tid,
+			session_id = sid,
+			skey = skey,
+			session_name = sname,
+			pos = tonumber(tab.pos) or 1,
+			pane_id = if best_pane and type(best_pane.id) == "number" then best_pane.id else nil,
+			chat_id = if chat_meta and chat_meta.id ~= "" then chat_meta.id else nil,
+			name = tab_name,
+			title = title,
+			active = (tab.active == true) or (best_pane ~= nil and best_pane.focused == true),
+			status = tstatus,
+			waiting_kind = wkind,
+			icon = tostring(tab.icon or (if best_pane then best_pane.icon else nil) or "message"),
+			updated_at = if chat_meta then (chat_meta.updated_at or 0) else 0,
+			is_last_tab_in_bot_sess = (tab_count_in_sess <= 1) and name_has_bot_prefix(sname),
+			att_panes = att_panes,
+		}
+	end
+
+	if live_idx ~= nil then
+		-- 1. Match exact chat.tern_pane_id
+		for _, c in ipairs(chats_out) do
+			if c.tern_pane_id then
+				local hit = live_idx.pane_map[c.tern_pane_id]
+				if hit then
+					matched_pane_ids[c.tern_pane_id] = true
+					register_tab(hit.sess, hit.skey, hit.tab, hit.pane, c)
+				end
+			end
+		end
+		-- 2. Match live non-empty sessions by bot session names + host match
+		for sname in pairs(candidate_snames) do
+			local matches = live_idx.sessions_by_name[sname]
+			if matches then
+				for _, entry in ipairs(matches) do
+					if hosts_match(entry.sess.host_name, entry.sess.host_kind, hname, bot_is_local) then
+						local sid = tonumber(entry.sess.id) or 0
+						if sid > 0 then
+							matched_sess_ids[sid] = true
+						end
+						if entry.skey ~= "" then
+							matched_skeys[entry.skey] = true
+						end
+						if entry.sess.current == true then
+							any_sess_current = true
+						end
+						for _, t in ipairs(entry.sess.tabs or {}) do
+							register_tab(entry.sess, entry.skey, t, nil, nil)
+						end
+					end
+				end
+			end
+		end
+	end
+
+	local live_session_ids: { number } = {}
+	for sid in pairs(matched_sess_ids) do
+		table.insert(live_session_ids, sid)
+	end
+	table.sort(live_session_ids)
+
+	local live_skeys: { string } = {}
+	for sk in pairs(matched_skeys) do
+		table.insert(live_skeys, sk)
+	end
+	table.sort(live_skeys)
+
+	local live_pane_ids: { number } = {}
+	for pid in pairs(matched_pane_ids) do
+		table.insert(live_pane_ids, pid)
+	end
+	table.sort(live_pane_ids)
+
+	local live_tabs: { any } = {}
+	for _, t in pairs(live_tab_map) do
+		table.insert(live_tabs, t)
+	end
+	table.sort(live_tabs, function(a, b)
+		if a.session_id ~= b.session_id then
+			return a.session_id < b.session_id
+		end
+		if a.pos ~= b.pos then
+			return a.pos < b.pos
+		end
+		return a.tab_id < b.tab_id
+	end)
+
+	local history_chats: { any } = {}
+	for _, c in ipairs(chats_out) do
+		if not live_chat_ids[c.id] then
+			table.insert(history_chats, c)
+		end
+	end
+	table.sort(history_chats, function(a, b)
+		if (a.updated_at or 0) ~= (b.updated_at or 0) then
+			return (a.updated_at or 0) > (b.updated_at or 0)
+		end
+		return string.lower(tostring(a.title or "")) < string.lower(tostring(b.title or ""))
+	end)
+
 	local workers_out: { any } = {}
+	local active_workers: { any } = {}
+	local any_worker_waiting = false
+	local waiting_workers_count = 0
+	local any_worker_focused = false
+	local first_waiting_worker: any = nil
 	if type(b.workers) == "table" then
 		for _, w in ipairs(b.workers) do
 			if type(w) == "table" then
-				table.insert(workers_out, {
+				local wpid = tonumber(w.tern_pane_id)
+				local wstatus = string.lower(tostring(w.status or "running"))
+				local is_live = false
+				local is_focused = false
+				local live_sid: number? = nil
+				local live_tid: number? = nil
+				local live_host_id = 0
+				local live_tab_pos = 1
+				local live_icon = "bolt"
+				local live_agent_kind = ""
+				local w_is_plan = false
+				local w_waiting_kind = "waiting_input"
+				local w_waiting_prompt = ""
+				local w_waiting_options: { any } = {}
+				local live_wstatus = if wstatus == "waiting_input" or wstatus == "waiting_reply"
+					then "waiting"
+					elseif wstatus == "running" or wstatus == "spawning" then "working"
+					else "idle"
+				if live_idx ~= nil and wpid then
+					local hit = live_idx.pane_map[wpid]
+					if hit then
+						is_live = true
+						is_focused = (hit.pane.focused == true)
+						live_sid = tonumber(hit.sess.id)
+						live_tid = tonumber(hit.tab.id)
+						live_host_id = tonumber(hit.sess.host_id) or 0
+						live_tab_pos = tonumber(hit.tab.pos) or 1
+						live_icon = tostring(hit.pane.icon or hit.tab.icon or "bolt")
+						live_agent_kind = tostring(hit.pane.agent_kind or "")
+						w_is_plan = (hit.pane.plan_pending == true) or (hit.pane.waiting_kind == "plan")
+						w_waiting_kind = if w_is_plan
+							then "plan"
+							elseif hit.pane.waiting_kind == "permission" then "permission"
+							else tostring(hit.pane.waiting_kind or "waiting_input")
+						w_waiting_prompt = if type(hit.pane.waiting_prompt) == "string" then hit.pane.waiting_prompt else ""
+						w_waiting_options = if type(hit.pane.waiting_options) == "table" then hit.pane.waiting_options else {}
+						if hit.pane.status == "waiting" then
+							live_wstatus = "waiting"
+						elseif hit.pane.status == "working" then
+							live_wstatus = "working"
+						elseif hit.pane.status == "unread" then
+							live_wstatus = "unread"
+						end
+					end
+				end
+				if live_wstatus == "waiting" then
+					any_worker_waiting = true
+					waiting_workers_count += 1
+					if not first_waiting_worker and is_live then
+						first_waiting_worker = { session_id = live_sid, tab_id = live_tid, pane_id = wpid }
+					end
+				end
+				if is_focused then
+					any_worker_focused = true
+				end
+				local w_entry = {
 					dispatch_id = tostring(w.dispatch_id or ""),
 					task_id = tostring(w.task_id or ""),
 					title = tostring(w.title or "Worker"),
@@ -1351,14 +1973,163 @@ local function project_bot_summary(b: any): { [string]: any }
 					agent = tostring(w.agent or "omp"),
 					status = tostring(w.status or "running"),
 					tern_session_name = if type(w.tern_session_name) == "string" then w.tern_session_name else nil,
-					tern_pane_id = tonumber(w.tern_pane_id),
+					tern_pane_id = wpid,
 					worktree_branch = if type(w.worktree_branch) == "string" and w.worktree_branch ~= "" then w.worktree_branch else nil,
 					progress_note = if type(w.progress_note) == "string" and w.progress_note ~= "" then w.progress_note else nil,
 					started_at = tonumber(w.started_at) or 0,
-				})
+					is_live = is_live,
+					is_focused = is_focused,
+					live_session_id = live_sid,
+					live_tab_id = live_tid,
+					live_host_id = live_host_id,
+					live_tab_pos = live_tab_pos,
+					live_icon = live_icon,
+					live_agent_kind = live_agent_kind,
+					is_plan = w_is_plan,
+					waiting_kind = w_waiting_kind,
+					waiting_prompt = w_waiting_prompt,
+					waiting_options = w_waiting_options,
+					live_status = live_wstatus,
+				}
+				table.insert(workers_out, w_entry)
+				local is_active_worker = is_live
+					or live_wstatus == "waiting"
+					or live_wstatus == "working"
+					or wstatus == "spawning"
+					or wstatus == "running"
+					or wstatus == "waiting_reply"
+					or wstatus == "waiting_input"
+				if is_active_worker then
+					table.insert(active_workers, w_entry)
+				end
 			end
 		end
 	end
+	local active_workers_count = #active_workers
+
+	local live_tab_count = #live_tabs
+	local has_live_session = live_tab_count > 0
+	local live_working_count = 0
+	local live_waiting_count = 0
+	local live_unread_count = 0
+	local any_tab_active = false
+	local first_waiting_tab: any = nil
+	local first_active_tab: any = nil
+	local first_working_tab: any = nil
+	local first_waiting_kind: string? = nil
+
+	for _, t in ipairs(live_tabs) do
+		if t.active == true then
+			any_tab_active = true
+			if not first_active_tab then
+				first_active_tab = t
+			end
+		end
+		if t.status == "waiting" then
+			live_waiting_count += 1
+			if not first_waiting_tab then
+				first_waiting_tab = t
+				first_waiting_kind = t.waiting_kind or "question"
+			end
+		elseif t.status == "working" then
+			live_working_count += 1
+			if not first_working_tab then
+				first_working_tab = t
+			end
+		elseif t.status == "unread" then
+			live_unread_count += 1
+		end
+	end
+
+	local is_current = any_tab_active or (has_live_session and any_sess_current) or any_worker_focused
+	local raw_status = string.lower(tostring(b.status or "idle"))
+	local needs_you_count = tonumber(b.needs_you_count) or 0
+
+	local waiting_kind: string? = nil
+	if first_waiting_kind then
+		waiting_kind = first_waiting_kind
+	elseif any_worker_waiting then
+		waiting_kind = "question"
+	elseif needs_you_count > 0 then
+		waiting_kind = "item"
+	end
+
+	local primary_live_target: any = nil
+	if first_waiting_tab then
+		primary_live_target = {
+			session_id = first_waiting_tab.session_id,
+			tab_id = first_waiting_tab.tab_id,
+			pane_id = first_waiting_tab.pane_id,
+		}
+	elseif first_waiting_worker then
+		primary_live_target = first_waiting_worker
+	elseif first_active_tab then
+		primary_live_target = {
+			session_id = first_active_tab.session_id,
+			tab_id = first_active_tab.tab_id,
+			pane_id = first_active_tab.pane_id,
+		}
+	elseif first_working_tab then
+		primary_live_target = {
+			session_id = first_working_tab.session_id,
+			tab_id = first_working_tab.tab_id,
+			pane_id = first_working_tab.pane_id,
+		}
+	elseif live_tabs[1] then
+		primary_live_target = {
+			session_id = live_tabs[1].session_id,
+			tab_id = live_tabs[1].tab_id,
+			pane_id = live_tabs[1].pane_id,
+		}
+	end
+
+	local has_needs_you = (raw_status == "needs_you")
+		or (needs_you_count > 0)
+		or (live_waiting_count > 0)
+		or any_worker_waiting
+	local waiting_badge_count = math.max(needs_you_count, live_waiting_count + waiting_workers_count)
+	if has_needs_you and waiting_badge_count == 0 then
+		waiting_badge_count = 1
+	end
+
+	local has_active_work = live_working_count > 0
+		or live_waiting_count > 0
+		or (has_live_session and raw_status == "working" and active_workers_count == 0)
+
+	local live_state = "standby"
+	local status_col = "standby"
+	local sort_rank = 5
+	if b.paused == true then
+		live_state = "paused"
+		status_col = "standby"
+		sort_rank = 7
+	elseif raw_status == "offline" then
+		live_state = "offline"
+		status_col = "standby"
+		sort_rank = 8
+	elseif raw_status == "working" or live_working_count > 0 or active_workers_count > 0 then
+		live_state = "working"
+		status_col = "working"
+		sort_rank = 2
+	elseif has_live_session then
+		if live_unread_count > 0 then
+			live_state = "unread"
+			sort_rank = 3
+		else
+			live_state = "active"
+			sort_rank = 4
+		end
+		status_col = "active"
+	elseif raw_status == "error" then
+		live_state = "error"
+		status_col = "standby"
+		sort_rank = 6
+	else
+		live_state = "standby"
+		status_col = "standby"
+		sort_rank = 5
+	end
+
 	return {
 		id = tostring(b.id or ""),
 		slug = slug,
@@ -1376,64 +2147,241 @@ local function project_bot_summary(b: any): { [string]: any }
 		avatar_color = tostring(b.avatar_color or ""),
 		home_chat_id = if type(b.home_chat_id) == "string" and b.home_chat_id ~= "" then b.home_chat_id else nil,
 		chats = chats_out,
+		history_chats = history_chats,
 		workers = workers_out,
-		needs_you_count = tonumber(b.needs_you_count) or 0,
+		active_workers = active_workers,
+		needs_you_count = needs_you_count,
+		has_needs_you = has_needs_you,
+		waiting_badge_count = waiting_badge_count,
 		open_items_count = tonumber(b.open_items_count) or 0,
 		updated_at = tonumber(b.updated_at) or 0,
+		last_activity_at = last_activity_at,
+		-- Live Tern session enrichment
+		has_live_session = has_live_session,
+		is_current = is_current,
+		live_state = live_state,
+		status_col = status_col,
+		sort_rank = sort_rank,
+		has_active_work = has_active_work,
+		live_session_ids = live_session_ids,
+		live_skeys = live_skeys,
+		live_pane_ids = live_pane_ids,
+		live_tab_count = live_tab_count,
+		live_working_count = live_working_count,
+		live_waiting_count = live_waiting_count,
+		live_unread_count = live_unread_count,
+		active_workers_count = active_workers_count,
+		waiting_kind = waiting_kind,
+		primary_live_target = primary_live_target,
+		live_tabs = live_tabs,
 	}
 end
 
-local function build_bots_summary(bots_snap: any): { [string]: any }
-	if type(bots_snap) ~= "table" then
-		return { available = false, daemon_connected = false, bots = 0, needs_you = 0, active_workers = 0, hosts = {} }
-	end
-	local counts_by_host: { [string]: number } = {}
-	for _, b in ipairs(bots_snap.bots or {}) do
-		if type(b) == "table" then
-			local key = string.lower(tostring(b.host_name or "local"))
-			counts_by_host[key] = (counts_by_host[key] or 0) + 1
-		end
-	end
-	local hosts_out: { any } = {}
-	for _, h in ipairs(bots_snap.hosts or {}) do
-		if type(h) == "table" then
-			local hname = tostring(h.host_name or h.name or "")
-			table.insert(hosts_out, project_host_status(h, counts_by_host[string.lower(hname)] or 0))
-		end
-	end
-	return {
-		available = true,
-		daemon_connected = bots_snap.daemon_connected == true,
-		bots = if type(bots_snap.bots) == "table" then #bots_snap.bots else 0,
-		needs_you = tonumber(bots_snap.needs_you_total) or 0,
-		active_workers = tonumber(bots_snap.active_workers_total) or 0,
-		hosts = hosts_out,
-	}
-end
-
-local function build_sidebar_bots_model(bots_snap: any): { [string]: any }
+local function build_sidebar_bots_model(bots_snap: any, snap: any?): { [string]: any }
 	if type(bots_snap) ~= "table" then
 		return {
 			available = false,
 			daemon_connected = false,
 			needs_you_total = 0,
 			active_workers_total = 0,
+			needs_you_bots = 0,
+			working_bots = 0,
+			active_bots = 0,
+			standby_bots = 0,
+			live_sessions_total = 0,
+			total_bots = 0,
 			local_build_id = nil,
 			local_plugin_version = nil,
 			hosts = {},
 			bots = {},
+			status_groups = {},
+			attention = { waiting = {}, unread = {} },
 		}
 	end
+	local live_idx = index_live_snap(snap, bots_snap)
 	local counts_by_host: { [string]: number } = {}
 	local bots_out: { any } = {}
-	for _, b in ipairs(bots_snap.bots or {}) do
+	local by_col: { [string]: { any } } = {
+		working = {},
+		active = {},
+		standby = {},
+	}
+	local live_sessions_total = 0
+	local needs_you_bots = 0
+	for idx, b in ipairs(bots_snap.bots or {}) do
 		if type(b) == "table" then
-			local proj = project_bot_summary(b)
+			local proj = project_bot_summary(b, live_idx)
+			proj.orig_idx = idx
 			table.insert(bots_out, proj)
 			local key = string.lower(proj.host_name)
 			counts_by_host[key] = (counts_by_host[key] or 0) + 1
+			if proj.has_live_session then
+				live_sessions_total += 1
+			end
+			if proj.has_needs_you == true then
+				needs_you_bots += 1
+			end
+			local bucket = by_col[proj.status_col] or by_col.standby
+			table.insert(bucket, proj)
 		end
 	end
+	sort_bots(bots_out, false)
+
+	local bot_attention: { waiting: { any }, unread: { any } } = { waiting = {}, unread = {} }
+	local seen_att_panes: { [number]: boolean } = {}
+	for _, proj in ipairs(bots_out) do
+		local emitted_waiting = false
+		for _, t in ipairs(proj.live_tabs or {}) do
+			for _, ap in ipairs(t.att_panes or {}) do
+				if not seen_att_panes[ap.pane_id] then
+					seen_att_panes[ap.pane_id] = true
+					if ap.status == "waiting" then
+						emitted_waiting = true
+						local detail = if ap.is_plan
+							then "chờ duyệt plan"
+							elseif ap.waiting_kind == "permission" then "chờ cấp quyền"
+							else "chờ trả lời"
+						table.insert(bot_attention.waiting, {
+							key = "bw_" .. tostring(ap.pane_id),
+							host_id = ap.host_id or 0,
+							host_name = proj.host_name,
+							session_id = t.session_id,
+							session_name = proj.name,
+							tab_id = t.tab_id,
+							tab_pos = t.pos or 1,
+							tab_title = t.title,
+							pane_id = ap.pane_id,
+							detail = detail,
+							is_plan = ap.is_plan == true,
+							is_bot = true,
+							icon = if ap.icon ~= "" then ap.icon else t.icon,
+							agent_kind = ap.agent_kind or "",
+							waiting_kind = ap.waiting_kind or "waiting_input",
+							waiting_prompt = ap.waiting_prompt or "",
+							waiting_options = ap.waiting_options or {},
+						})
+					elseif ap.status == "unread" then
+						table.insert(bot_attention.unread, {
+							key = "bu_" .. tostring(ap.pane_id),
+							host_id = ap.host_id or 0,
+							host_name = proj.host_name,
+							session_id = t.session_id,
+							session_name = proj.name,
+							tab_id = t.tab_id,
+							tab_pos = t.pos or 1,
+							tab_title = t.title,
+							pane_id = ap.pane_id,
+							detail = "làm xong · chưa xem",
+							is_plan = false,
+							is_bot = true,
+							icon = if ap.icon ~= "" then ap.icon else t.icon,
+							agent_kind = ap.agent_kind or "",
+						})
+					end
+				end
+			end
+			t.att_panes = nil
+		end
+
+		for _, w in ipairs(proj.active_workers or {}) do
+			if w.is_live == true and type(w.tern_pane_id) == "number" and not seen_att_panes[w.tern_pane_id] then
+				if w.live_status == "waiting" then
+					seen_att_panes[w.tern_pane_id] = true
+					emitted_waiting = true
+					local detail = if w.is_plan
+						then "chờ duyệt plan"
+						elseif w.waiting_kind == "permission" then "chờ cấp quyền"
+						else "chờ trả lời"
+					table.insert(bot_attention.waiting, {
+						key = "bww_" .. tostring(w.tern_pane_id),
+						host_id = w.live_host_id or 0,
+						host_name = w.host_name or proj.host_name,
+						session_id = w.live_session_id or 0,
+						session_name = proj.name,
+						tab_id = w.live_tab_id or 0,
+						tab_pos = w.live_tab_pos or 1,
+						tab_title = w.title,
+						pane_id = w.tern_pane_id,
+						detail = detail,
+						is_plan = w.is_plan == true,
+						is_bot = true,
+						icon = if type(w.live_icon) == "string" and w.live_icon ~= "" then w.live_icon else "bolt",
+						agent_kind = w.live_agent_kind or "",
+						waiting_kind = w.waiting_kind or "waiting_input",
+						waiting_prompt = w.waiting_prompt or "",
+						waiting_options = w.waiting_options or {},
+					})
+				elseif w.live_status == "unread" then
+					seen_att_panes[w.tern_pane_id] = true
+					table.insert(bot_attention.unread, {
+						key = "bwu_" .. tostring(w.tern_pane_id),
+						host_id = w.live_host_id or 0,
+						host_name = w.host_name or proj.host_name,
+						session_id = w.live_session_id or 0,
+						session_name = proj.name,
+						tab_id = w.live_tab_id or 0,
+						tab_pos = w.live_tab_pos or 1,
+						tab_title = w.title,
+						pane_id = w.tern_pane_id,
+						detail = "làm xong · chưa xem",
+						is_plan = false,
+						is_bot = true,
+						icon = if type(w.live_icon) == "string" and w.live_icon ~= "" then w.live_icon else "bolt",
+						agent_kind = w.live_agent_kind or "",
+					})
+				end
+			end
+		end
+
+		if proj.has_needs_you == true and not emitted_waiting then
+			table.insert(bot_attention.waiting, {
+				key = "bi_" .. proj.bot_ref,
+				host_id = 0,
+				host_name = proj.host_name,
+				session_id = 0,
+				session_name = proj.name,
+				tab_id = 0,
+				tab_pos = 1,
+				tab_title = if proj.needs_you_count > 1 then (tostring(proj.needs_you_count) .. " quyết định") else "Cần duyệt",
+				pane_id = nil,
+				overview_bot_ref = proj.bot_ref,
+				detail = "chờ duyệt quyết định",
+				is_plan = false,
+				is_bot = true,
+				icon = "warn",
+				agent_kind = "",
+				waiting_kind = "item",
+				waiting_prompt = "",
+				waiting_options = {},
+			})
+		end
+	end
+
+	local status_groups: { any } = {}
+	for _, col in ipairs(BOT_STATUS_COLS) do
+		local list = by_col[col.id] or {}
+		sort_bots(list, col.id == "standby")
+		local has_cur = false
+		local cur_bot_name: string? = nil
+		for _, b in ipairs(list) do
+			if b.is_current == true then
+				has_cur = true
+				cur_bot_name = b.name
+				break
+			end
+		end
+		table.insert(status_groups, {
+			id = col.id,
+			label = col.label,
+			auto_hide_empty = col.auto_hide_empty,
+			folded = M.persisted.fold_bot_stages[col.id] == true,
+			has_cur = has_cur,
+			cur_bot_name = cur_bot_name,
+			count = #list,
+			bots = list,
+		})
+	end
+
 	local hosts_out: { any } = {}
 	for _, h in ipairs(bots_snap.hosts or {}) do
 		if type(h) == "table" then
@@ -1441,24 +2389,60 @@ local function build_sidebar_bots_model(bots_snap: any): { [string]: any }
 			table.insert(hosts_out, project_host_status(h, counts_by_host[string.lower(hname)] or 0))
 		end
 	end
+	local needs_you_total = math.max(tonumber(bots_snap.needs_you_total) or 0, #bot_attention.waiting)
 	return {
 		available = true,
 		daemon_connected = bots_snap.daemon_connected == true,
-		needs_you_total = tonumber(bots_snap.needs_you_total) or 0,
+		needs_you_total = needs_you_total,
 		active_workers_total = tonumber(bots_snap.active_workers_total) or 0,
+		needs_you_bots = needs_you_bots,
+		working_bots = #by_col.working,
+		active_bots = #by_col.active,
+		standby_bots = #by_col.standby,
+		live_sessions_total = live_sessions_total,
+		total_bots = #bots_out,
 		local_build_id = if type(bots_snap.local_build_id) == "string" then bots_snap.local_build_id else nil,
 		local_plugin_version = if type(bots_snap.local_plugin_version) == "string" then bots_snap.local_plugin_version else nil,
 		hosts = hosts_out,
 		bots = bots_out,
+		status_groups = status_groups,
+		attention = bot_attention,
+	}
+end
+
+local function build_bots_summary(bots_snap: any, snap: any?): { [string]: any }
+	if type(bots_snap) ~= "table" then
+		return {
+			available = false,
+			daemon_connected = false,
+			bots = 0,
+			needs_you = 0,
+			active_workers = 0,
+			working_bots = 0,
+			live_sessions = 0,
+			hosts = {},
+		}
+	end
+	local sb = build_sidebar_bots_model(bots_snap, snap)
+	return {
+		available = true,
+		daemon_connected = sb.daemon_connected == true,
+		bots = sb.total_bots or 0,
+		needs_you = sb.needs_you_total or 0,
+		active_workers = sb.active_workers_total or 0,
+		working_bots = sb.working_bots or 0,
+		live_sessions = sb.live_sessions_total or 0,
+		hosts = sb.hosts or {},
 	}
 end
 
 local function build_overview_bots_model(
 	bots_snap: any,
 	inspected_bot_ref: string?,
-	home_files: { soul: string, memory: string, updated_at: number }?
+	home_files: { soul: string, memory: string, updated_at: number }?,
+	snap: any?
 ): { [string]: any }
-	local base = build_sidebar_bots_model(bots_snap)
+	local base = build_sidebar_bots_model(bots_snap, snap)
 	if type(bots_snap) ~= "table" then
 		base.items = {}
 		base.live_needs_you = {}
@@ -1524,10 +2508,14 @@ function M.build_sidebar_model(snap: any, bots_snap: any): { [string]: any }
 		totals = totals,
 		groups = groups_out,
 		attention = att,
-		bots_summary = build_bots_summary(bots_snap),
-		bots = build_sidebar_bots_model(bots_snap),
+		bots_summary = build_bots_summary(bots_snap, snap),
+		bots = build_sidebar_bots_model(bots_snap, snap),
 		fold_bots = M.persisted.fold_bots,
 		fold_bot_hosts = M.persisted.fold_bot_hosts,
+		fold_bot_stages = M.persisted.fold_bot_stages,
+		bots_group_by = M.persisted.bots_group_by,
+		bots_hosts_expanded = M.persisted.bots_hosts_expanded,
+		bots_hide_empty = M.persisted.bots_hide_empty,
 		now_sec = os.time(),
 		focused_pane = if snap then snap.focused_pane else nil,
 		focused_tab = if snap then snap.focused_tab else nil,
@@ -1554,8 +2542,8 @@ function M.build_overview_model(
 		totals = totals,
 		groups = groups_out,
 		attention = att,
-		bots_summary = build_bots_summary(bots_snap),
-		bots = build_overview_bots_model(bots_snap, inspected_bot_ref, home_files),
+		bots_summary = build_bots_summary(bots_snap, snap),
+		bots = build_overview_bots_model(bots_snap, inspected_bot_ref, home_files, snap),
 		now_sec = os.time(),
 	}
 end

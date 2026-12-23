@@ -118,22 +118,24 @@ local function trigger_close_session(u: any, st: any, hkey: string, bot: any)
 end
 
 local function bot_subtitle_text(bot: any, now_sec: number?): string
-	local parts: { string } = { shared.bot_live_status_label(bot) }
+	local parts: { string } = {}
 	local tab_cnt = tonumber(bot.live_tab_count) or 0
 	local wk_cnt = tonumber(bot.active_workers_count) or 0
 	local ny_cnt = tonumber(bot.needs_you_count) or 0
 	local live_wait = tonumber(bot.live_waiting_count) or 0
 
+	local wait_cnt = tonumber(bot.waiting_badge_count) or math.max(live_wait, ny_cnt)
+
 	if tab_cnt > 0 then
-		table.insert(parts, tostring(tab_cnt) .. " tab")
+		table.insert(parts, tostring(tab_cnt))
+	else
+		table.insert(parts, shared.bot_live_status_label(bot))
 	end
 	if wk_cnt > 0 then
 		table.insert(parts, tostring(wk_cnt) .. " wk")
 	end
-	if live_wait > 0 then
-		table.insert(parts, tostring(live_wait) .. " chờ")
-	elseif ny_cnt > 0 then
-		table.insert(parts, tostring(ny_cnt) .. " chờ")
+	if wait_cnt > 0 then
+		table.insert(parts, tostring(wait_cnt) .. " chờ")
 	end
 	if not bot.has_live_session and bot.live_state == "standby" then
 		local ts = tonumber(bot.last_activity_at) or 0
@@ -268,124 +270,6 @@ local function render_create_drawer(kit: any, parent: any, bots_data: any, st: a
 			end,
 		},
 	})
-end
-
-local function render_hosts_minibar(kit: any, parent: any, hosts: { any }, expanded: boolean)
-	if #hosts == 0 then
-		return
-	end
-	local has_remote = false
-	local has_update = false
-	local has_err = false
-	local has_busy_inst = false
-	for _, h in ipairs(hosts) do
-		if h.host_kind == "remote" then
-			has_remote = true
-		end
-		if h.update_available then
-			has_update = true
-		end
-		if h.last_error then
-			has_err = true
-		end
-		if h.install_state == "installing" or h.install_state == "updating" then
-			has_busy_inst = true
-		end
-	end
-	if #hosts <= 1 and not has_remote and not has_update and not has_err and not has_busy_inst then
-		return
-	end
-
-	local wrap = kit.el(parent, "hosts_mini", "div", { class = "sb-bhosts-wrap" })
-	local head = kit.el(wrap, "h", "div", { class = "sb-bhosts-h" })
-	local tg = kit.el(head, "tg", "button", {
-		class = "sb-bhosts-tg",
-		on = {
-			click = function(u)
-				shared.send(u, "toggle_bots_hosts_expanded", {})
-			end,
-		},
-	})
-	kit.el(tg, "cv", "span", { class = "sb-ico-sm", icon = if expanded then "chev" else "chev-r" })
-	kit.el(tg, "hi", "span", { class = "sb-ico-sm", icon = "server" })
-	kit.el(tg, "lbl", "span", { class = "sb-bhosts-lbl", text = "Hosts · " .. tostring(#hosts) })
-	if has_err then
-		kit.el(tg, "err", "span", { class = "sb-badge wait", text = "Lỗi" })
-	elseif has_update then
-		kit.el(tg, "upd", "span", { class = "sb-badge run", text = "Có bản mới" })
-	elseif has_busy_inst then
-		kit.el(tg, "inst", "span", { class = "sb-badge run", text = "Đang cài" })
-	end
-
-	if has_update then
-		local up_all = kit.el(head, "upall", "button", {
-			class = "sb-mini-btn warn",
-			title = "Cập nhật tất cả host",
-			on = {
-				click = function(u)
-					shared.send(u, "bot_host_update_all", { force = false })
-				end,
-			},
-		})
-		kit.el(up_all, "i", "span", { class = "sb-ico-sm", icon = "download" })
-	end
-
-	if expanded then
-		local list = kit.el(wrap, "list", "div", { class = "sb-bhosts-list" })
-		for _, h in ipairs(hosts) do
-			local hname = tostring(h.host_name or "local")
-			local is_remote = (h.host_kind == "remote")
-			local inst_lbl, inst_tone = shared.install_state_info(h.install_state)
-			local row = kit.el(list, "hm_" .. string.gsub(hname, "[^%w_%-]", "_"), "div", { class = "sb-bhost-mini" })
-			local dot_cls = if h.last_error
-				then "sb-dot st-err"
-				elseif h.online then "sb-dot st-unread"
-				elseif is_remote and not h.enabled then "sb-dot st-none"
-				else "sb-dot st-working"
-			kit.el(row, "d", "span", { class = dot_cls })
-			kit.el(row, "hi", "span", { class = "sb-ico-sm", icon = if is_remote then "server" else "laptop" })
-			kit.el(row, "nm", "span", { class = "sb-bhost-nm", text = hname })
-			kit.el(row, "tr", "span", { class = "sb-bhost-tr", text = shared.host_transport_label(h.transport) })
-			kit.el(row, "cnt", "span", { class = "sb-badge total", text = tostring(h.bots_count or 0) })
-			if h.update_available then
-				local utitle = if h.plugin_update_available
-					then ("Cập nhật tern-bot / plugin trên " .. hname)
-					else ("Cập nhật tern-bot trên " .. hname)
-				local up = kit.el(row, "upd", "button", {
-					class = "sb-mini-btn warn",
-					title = utitle,
-					on = {
-						click = function(u)
-							shared.send(u, "bot_host_update", { host_name = hname, force = false })
-						end,
-					},
-				})
-				kit.el(up, "i", "span", { class = "sb-ico-sm", icon = "download" })
-			end
-			if is_remote then
-				kit.el(row, "en", "button", {
-					class = if h.enabled then "sb-switch on" else "sb-switch",
-					title = if h.enabled then "Tắt bot trên host này" else "Bật & cài bot trên host này",
-					on = {
-						click = function(u)
-							shared.send(u, "bot_host_set_enabled", { host_name = hname, enabled = not h.enabled })
-						end,
-					},
-				})
-			end
-			if h.last_error then
-				kit.el(list, "err_" .. string.gsub(hname, "[^%w_%-]", "_"), "div", {
-					class = "sb-bhost-err",
-					text = hname .. ": " .. tostring(h.last_error),
-				})
-			elseif is_remote and h.install_state ~= "ready" and h.install_state ~= "disabled" then
-				kit.el(list, "inst_" .. string.gsub(hname, "[^%w_%-]", "_"), "div", {
-					class = "sb-bhost-note " .. inst_tone,
-					text = hname .. " · " .. inst_lbl .. (if h.install_step then (" · " .. h.install_step) else ""),
-				})
-			end
-		end
-	end
 end
 
 local function render_bot_card(
@@ -822,6 +706,9 @@ local function render_bot_card(
 						else "chờ"
 					kit.el(tmain, "wt", "span", { class = "sb-bot-wtag", text = wtag })
 					kit.el(tmain, "d", "span", { class = "sb-dot st-waiting pulse" })
+				elseif t.has_item_needs_you == true then
+					kit.el(tmain, "wt", "span", { class = "sb-bot-wtag", text = "duyệt" })
+					kit.el(tmain, "d", "span", { class = "sb-dot st-waiting pulse" })
 				elseif t_status == "working" then
 					kit.el(tmain, "d", "span", { class = "sb-dot st-working pulse" })
 				elseif t_status == "unread" then
@@ -1160,8 +1047,6 @@ function M.render(kit: any, scope: any, parent: any, model: any, st: any, cb: an
 	end
 
 	if group_by == "status" then
-		render_hosts_minibar(kit, scroll, hosts, model.bots_hosts_expanded == true)
-
 		if #all_bots == 0 then
 			local box = kit.el(scroll, "nobots", "div", { class = "sb-empty-box" })
 			kit.el(box, "t", "div", { class = "sb-empty", text = "Chưa có bot nào." })

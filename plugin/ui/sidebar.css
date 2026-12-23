@@ -529,6 +529,13 @@
 	flex: 1 1 auto;
 }
 
+.sb-att-main-row {
+	display: flex;
+	align-items: center;
+	gap: 4px;
+	min-width: 0;
+}
+
 .sb-att-main {
 	font-size: 11.5px;
 	font-weight: 500;
@@ -536,6 +543,42 @@
 	overflow: hidden;
 	text-overflow: ellipsis;
 	white-space: nowrap;
+	flex: 0 1 auto;
+	min-width: 0;
+}
+
+.sb-att-pill {
+	flex: none;
+	font-size: 9px;
+	font-weight: 600;
+	padding: 1px 5px;
+	border-radius: 999px;
+	line-height: 1.25;
+	white-space: nowrap;
+}
+
+.sb-att-pill.notif {
+	background: var(--accent-tint, var(--fill-3));
+	color: var(--accent-ink, var(--t1));
+}
+
+.sb-att-reask {
+	flex: none;
+	height: 20px;
+	padding: 0 6px;
+	border: 0;
+	border-radius: 5px;
+	background: var(--fill-3);
+	color: var(--t1);
+	font-size: 10px;
+	font-weight: 500;
+	cursor: pointer;
+	white-space: nowrap;
+}
+
+.sb-att-reask:hover {
+	background: var(--accent-tint, var(--fill-4));
+	color: var(--accent-ink, var(--t1));
 }
 
 .sb-att-sub {
@@ -571,6 +614,15 @@
 	padding: 4px 2px 2px;
 }
 
+.sb-reply-ctx {
+	font-size: 10.5px;
+	color: var(--t3);
+	padding: 0 2px;
+	white-space: pre-wrap;
+	max-height: 44px;
+	overflow-y: auto;
+}
+
 .sb-reply-p {
 	font-size: 11px;
 	color: var(--t2);
@@ -601,6 +653,13 @@
 .sb-reply-chip:hover {
 	background: var(--accent-tint, var(--fill-4));
 	color: var(--accent-ink, var(--t1));
+}
+
+.sb-reply-chip.rec {
+	background: var(--accent-tint, var(--fill-3));
+	color: var(--accent-ink, var(--t1));
+	box-shadow: inset 0 0 0 1px var(--accent-ring, var(--l2));
+	font-weight: 600;
 }
 
 .sb-reply-form {

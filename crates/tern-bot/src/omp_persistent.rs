@@ -452,7 +452,7 @@ fn build_ask(context: String, ev: &PersistentEventPayload) -> NeedsYouAsk {
                 detail: None,
             },
         ],
-        recommended: Some(0),
+        recommended: Some(1),
         multi: false,
     }
 }

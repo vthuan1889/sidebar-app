@@ -19,8 +19,8 @@ local st = {
 	search_open = false,
 	search_query = "",
 	filter_open = false,
-	reply_open_pane = nil :: number?,
-	reply_drafts = {} :: { [number]: string },
+	reply_open_key = nil :: string?,
+	reply_drafts = {} :: { [string]: string },
 	bot_create_open = false,
 	bot_create_host = "",
 	bot_create_name = "",
@@ -57,25 +57,25 @@ local cb = {
 		st.filter_open = not st.filter_open
 		draw(u)
 	end,
-	toggle_reply = function(u, pid: number)
-		if st.reply_open_pane == pid then
-			st.reply_open_pane = nil
+	toggle_reply = function(u, k: string)
+		if st.reply_open_key == k then
+			st.reply_open_key = nil
 		else
-			st.reply_open_pane = pid
+			st.reply_open_key = k
 		end
 		draw(u)
 	end,
 	close_reply = function(u)
-		st.reply_open_pane = nil
+		st.reply_open_key = nil
 		draw(u)
 	end,
-	clear_reply = function(u, pid: number)
-		st.reply_drafts[pid] = ""
-		st.reply_open_pane = nil
+	clear_reply = function(u, k: string)
+		st.reply_drafts[k] = ""
+		st.reply_open_key = nil
 		draw(u)
 	end,
-	set_reply_draft = function(_u, pid: number, txt: string)
-		st.reply_drafts[pid] = txt
+	set_reply_draft = function(_u, k: string, txt: string)
+		st.reply_drafts[k] = txt
 	end,
 	toggle_bot_create = function(u)
 		st.bot_create_open = not st.bot_create_open
@@ -177,7 +177,7 @@ draw = function(u: any)
 						cb.close_bot_create(uu)
 					elseif st.search_open then
 						cb.close_search(uu)
-					elseif st.reply_open_pane ~= nil then
+					elseif st.reply_open_key ~= nil then
 						cb.close_reply(uu)
 					elseif st.filter_open then
 						st.filter_open = false

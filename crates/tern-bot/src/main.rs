@@ -701,6 +701,7 @@ enum GroupCommands {
         group: String,
         bot: String,
     },
+    Delete { group: String },
     Messages {
         group: String,
         #[arg(long, default_value_t = 40)]
@@ -2576,6 +2577,13 @@ fn run(cli: Cli) -> Result<(), String> {
                 )?;
                 let out = json!({ "ok": true, "removed": res["removed"] });
                 print_val(&out, cli.json, || format!("Removed {bot} from group {group}"));
+                Ok(())
+            }
+            GroupCommands::Delete { group } => {
+                let res =
+                    call_host_or_local(&paths, "local", "groups.delete", json!({ "id": group }))?;
+                let out = json!({ "ok": true, "deleted": res["deleted"] });
+                print_val(&out, cli.json, || format!("Deleted group {group}"));
                 Ok(())
             }
             GroupCommands::Messages { group, limit } => {

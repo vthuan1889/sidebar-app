@@ -52,6 +52,9 @@ pub struct Hub {
     subscribers: Mutex<Vec<mpsc::Sender<HubToBridge>>>,
     sync_seq: AtomicU64,
     catalog_cache: RwLock<Vec<AgentCatalogEntry>>,
+    pane_working_state: Mutex<HashMap<u64, bool>>,
+    suppressed_auto_turn_panes: Mutex<HashMap<u64, i64>>,
+    direct_reply_min_age_ms: AtomicU64,
     pub scheduler_state: Arc<Mutex<SchedulerState>>,
     pub connector_mgr: Arc<ConnectorManager>,
     pub install_coord: Arc<RemoteInstallCoordinator>,
@@ -92,6 +95,9 @@ impl Hub {
             subscribers: Mutex::new(Vec::new()),
             sync_seq: AtomicU64::new(0),
             catalog_cache: RwLock::new(crate::catalog::fallback_agent_catalog()),
+            pane_working_state: Mutex::new(HashMap::new()),
+            suppressed_auto_turn_panes: Mutex::new(HashMap::new()),
+            direct_reply_min_age_ms: AtomicU64::new(3_000),
             scheduler_state: Arc::new(Mutex::new(SchedulerState::default())),
             connector_mgr: Arc::new(ConnectorManager::new()),
             install_coord: Arc::new(RemoteInstallCoordinator::default()),
@@ -195,13 +201,95 @@ impl Hub {
         .map(|_| ())
     }
 
-    fn fleet_has_pane(&self, pane_id: u64) -> bool {
-        let fleet = self.fleet.read().unwrap();
-        fleet.sessions.iter().any(|s| {
-            s.tabs
+    fn collect_bound_chat_panes(&self, host: &str, bot_slug: &str) -> Vec<u64> {
+        if self.is_local_target(host) {
+            if let Ok(Some(bot)) = self.engine.db.get_bot_by_slug(bot_slug)
+                && let Ok(chats) = self.engine.db.list_chats(&bot.id, false)
+            {
+                return chats.into_iter().filter_map(|c| c.tern_pane_id).collect();
+            }
+            return Vec::new();
+        }
+        let cache = self.remote_cache.read().unwrap();
+        if let Some(entry) = cache
+            .values()
+            .find(|c| c.host_name.eq_ignore_ascii_case(host))
+            && let Some(bot) = entry
+                .bots
                 .iter()
-                .any(|t| t.panes.iter().any(|p| p.id == pane_id))
-        })
+                .find(|b| b.slug.eq_ignore_ascii_case(bot_slug))
+        {
+            return bot.chats.iter().filter_map(|c| c.tern_pane_id).collect();
+        }
+        Vec::new()
+    }
+
+    fn find_live_bot_pane(
+        &self,
+        host: &str,
+        bot_slug: &str,
+        preferred_pane_id: Option<u64>,
+        bound_chat_panes: &[u64],
+    ) -> Option<u64> {
+        let local_host = self.engine.local_host_name();
+        let fleet = self.fleet.read().unwrap();
+        let mut live_map: HashMap<u64, &FleetPane> = HashMap::new();
+        for s in &fleet.sessions {
+            for t in &s.tabs {
+                for p in &t.panes {
+                    live_map.insert(p.id, p);
+                }
+            }
+        }
+        // Priority 1: origin chat's bound pane if still live.
+        if let Some(pid) = preferred_pane_id
+            && live_map.contains_key(&pid)
+        {
+            return Some(pid);
+        }
+        // Priority 2: any other bound chat pane for this bot (preferring non-working).
+        let mut fallback_bound: Option<u64> = None;
+        for &pid in bound_chat_panes {
+            if let Some(p) = live_map.get(&pid) {
+                if !is_pane_working(p) {
+                    return Some(pid);
+                }
+                if fallback_bound.is_none() {
+                    fallback_bound = Some(pid);
+                }
+            }
+        }
+        if fallback_bound.is_some() {
+            return fallback_bound;
+        }
+        // Priority 3: any live agent pane inside a matching bot:<slug> session.
+        let mut best: Option<(u8, u64)> = None;
+        for s in &fleet.sessions {
+            if !session_matches_bot(s, host, bot_slug, &local_host) {
+                continue;
+            }
+            for t in &s.tabs {
+                for p in &t.panes {
+                    if !p.is_agent {
+                        continue;
+                    }
+                    let working = is_pane_working(p);
+                    let score = if p.focused && !working {
+                        3
+                    } else if is_pane_waiting(p) {
+                        2
+                    } else if !working {
+                        1
+                    } else {
+                        0
+                    };
+                    if best.is_none_or(|(best_score, _)| score > best_score) {
+                        best = Some((score, p.id));
+                    }
+                }
+            }
+        }
+        best.map(|(_, pid)| pid)
     }
 
     fn deliver_item_answer_to_harness(self: &Arc<Self>, host: &str, answer_val: &Value) {
@@ -249,8 +337,9 @@ impl Hub {
             return;
         };
 
-        if let Some(pid) = prep.chat.tern_pane_id
-            && self.fleet_has_pane(pid)
+        let bound_panes = self.collect_bound_chat_panes(host, bot_slug);
+        if let Some(pid) =
+            self.find_live_bot_pane(host, bot_slug, prep.chat.tern_pane_id, &bound_panes)
             && self
                 .push_bot_turn(
                     bot_slug,
@@ -345,6 +434,106 @@ impl Hub {
             .any(|h| h.kind == "local" && h.name.eq_ignore_ascii_case(trimmed))
     }
 
+    pub fn set_direct_reply_min_age_ms(&self, ms: u64) {
+        self.direct_reply_min_age_ms.store(ms, Ordering::Relaxed);
+    }
+
+    pub fn suppress_direct_reply_sync(&self, pane_id: u64, duration_ms: i64) {
+        let now = now_unix_ms();
+        let mut map = self.suppressed_auto_turn_panes.lock().unwrap();
+        map.retain(|_, exp| *exp > now);
+        map.insert(pane_id, now.saturating_add(duration_ms.max(0)));
+    }
+
+    fn sync_direct_session_reply_on_pane(&self, pane_id: u64, now_working: bool) -> bool {
+        let is_rising_edge = {
+            let mut st = self.pane_working_state.lock().unwrap();
+            match st.get(&pane_id).copied() {
+                None => {
+                    st.insert(pane_id, now_working);
+                    false
+                }
+                Some(prev) => {
+                    st.insert(pane_id, now_working);
+                    !prev && now_working
+                }
+            }
+        };
+        if !is_rising_edge {
+            return false;
+        }
+        let now = now_unix_ms();
+        {
+            let mut sup = self.suppressed_auto_turn_panes.lock().unwrap();
+            sup.retain(|_, exp| *exp > now);
+            if sup.contains_key(&pane_id) {
+                return false;
+            }
+        }
+        let (live_pane_ids, target_session_is_agent): (HashSet<u64>, Vec<(String, String)>) = {
+            let fleet = self.fleet.read().unwrap();
+            let mut live = HashSet::new();
+            let mut sess_for_pane = Vec::new();
+            for s in &fleet.sessions {
+                for t in &s.tabs {
+                    for p in &t.panes {
+                        live.insert(p.id);
+                        if p.id == pane_id && p.is_agent {
+                            sess_for_pane.push((s.host_name.clone(), s.name.clone()));
+                        }
+                    }
+                }
+            }
+            (live, sess_for_pane)
+        };
+        let local_host = self.engine.local_host_name();
+        let Ok(bots) = self.engine.db.list_bot_records() else {
+            return false;
+        };
+        let mut resolved: Option<(String, Option<String>)> = None;
+        for b in &bots {
+            if let Ok(chats) = self.engine.db.list_chats(&b.id, false)
+                && let Some(chat) = chats.into_iter().find(|c| c.tern_pane_id == Some(pane_id))
+            {
+                resolved = Some((b.id.clone(), Some(chat.id)));
+                break;
+            }
+        }
+        if resolved.is_none() && !target_session_is_agent.is_empty() {
+            let fleet = self.fleet.read().unwrap();
+            'outer: for b in &bots {
+                for s in &fleet.sessions {
+                    if !session_matches_bot(s, &b.host_name, &b.slug, &local_host) {
+                        continue;
+                    }
+                    if s.tabs
+                        .iter()
+                        .flat_map(|t| t.panes.iter())
+                        .any(|p| p.id == pane_id && p.is_agent)
+                    {
+                        resolved = Some((b.id.clone(), None));
+                        break 'outer;
+                    }
+                }
+            }
+        }
+        let Some((bot_id, matched_chat_id)) = resolved else {
+            return false;
+        };
+        let min_age_ms = self.direct_reply_min_age_ms.load(Ordering::Relaxed) as i64;
+        self.engine
+            .db
+            .sync_needs_you_direct_session_reply(
+                &bot_id,
+                matched_chat_id.as_deref(),
+                &live_pane_ids,
+                pane_id,
+                min_age_ms,
+            )
+            .map(|changed| !changed.is_empty())
+            .unwrap_or(false)
+    }
+
     pub fn apply_fleet_snapshot(&self, snap: FleetSnapshot) {
         for h in &snap.hosts {
             if h.kind == "local" && !h.name.trim().is_empty() {
@@ -371,7 +560,26 @@ impl Hub {
                 }
             }
         }
+        let mut live_ids: HashSet<u64> = HashSet::new();
+        let mut agent_panes: Vec<(u64, bool)> = Vec::new();
+        for s in &snap.sessions {
+            for t in &s.tabs {
+                for p in &t.panes {
+                    live_ids.insert(p.id);
+                    if p.is_agent {
+                        agent_panes.push((p.id, is_pane_working(p)));
+                    }
+                }
+            }
+        }
         *self.fleet.write().unwrap() = snap;
+        {
+            let mut st = self.pane_working_state.lock().unwrap();
+            st.retain(|pid, _| live_ids.contains(pid));
+        }
+        for (pid, working) in agent_panes {
+            let _ = self.sync_direct_session_reply_on_pane(pid, working);
+        }
         self.sync_seq.fetch_add(1, Ordering::Relaxed);
         self.broadcast_snapshot();
     }
@@ -755,9 +963,98 @@ impl Hub {
                     matches!(w.status.as_str(), "waiting_reply" | "waiting_input");
             }
 
+            // Also sync unbound live agent panes running inside this bot's `bot:<slug>` session(s).
+            for s in &fleet.sessions {
+                if !session_matches_bot(s, &b.host_name, &b.slug, &resolved_local) {
+                    continue;
+                }
+                for t in &s.tabs {
+                    for p in &t.panes {
+                        if !p.is_agent {
+                            continue;
+                        }
+                        if is_pane_working(p) {
+                            any_chat_working = true;
+                        } else if is_pane_waiting(p) {
+                            any_chat_waiting = true;
+                            if seen_live_panes.insert(p.id) {
+                                bot_live_waiting_count += 1;
+                                let title = if !t.title.trim().is_empty() {
+                                    t.title.clone()
+                                } else {
+                                    p.title.clone()
+                                };
+                                live_needs_you.push(LiveHarnessNeedsYou {
+                                    id: format!("pane:{}", p.id),
+                                    host_name: b.host_name.clone(),
+                                    bot_ref: bot_ref.clone(),
+                                    bot_name: b.name.clone(),
+                                    source_kind: "chat".into(),
+                                    title,
+                                    source_id: format!("session:{}", s.id),
+                                    session_name: Some(s.name.clone()),
+                                    pane_id: p.id,
+                                    agent: p
+                                        .agent_kind
+                                        .clone()
+                                        .filter(|k| !k.trim().is_empty())
+                                        .unwrap_or_else(|| b.agent.clone()),
+                                    waiting_kind: effective_waiting_kind(p),
+                                    prompt: p.waiting_prompt.clone().or_else(|| {
+                                        p.subtitle.clone().filter(|sub| !sub.trim().is_empty())
+                                    }),
+                                    options: p.waiting_options.clone(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mut all_ny_items_working = false;
+            if b.needs_you_count > 0 && bot_live_waiting_count == 0 {
+                let b_slug_low = b.slug.to_ascii_lowercase();
+                let b_is_local = self.is_local_target(&b.host_name);
+                let mut bot_ny_total = 0usize;
+                let mut all_working = true;
+                for it in &items {
+                    if it.status != tern_bot_proto::WorkItemStatus::NeedsYou {
+                        continue;
+                    }
+                    let same_bot = it.bot_ref.eq_ignore_ascii_case(&bot_ref)
+                        || (b_is_local
+                            && it
+                                .bot_ref
+                                .eq_ignore_ascii_case(&format!("local/{b_slug_low}")));
+                    if !same_bot {
+                        continue;
+                    }
+                    bot_ny_total += 1;
+                    let bound_working = it
+                        .origin_chat_id
+                        .as_deref()
+                        .and_then(|cid| b.chats.iter().find(|c| c.id == cid))
+                        .and_then(|c| c.tern_pane_id)
+                        .and_then(|pid| pane_live_map.get(&pid))
+                        .is_some_and(|(_, _, p)| is_pane_working(p));
+                    if !bound_working {
+                        all_working = false;
+                        break;
+                    }
+                }
+                all_ny_items_working = bot_ny_total > 0 && all_working;
+            }
+
             b.needs_you_count = b.needs_you_count.saturating_add(bot_live_waiting_count);
             if !b.paused {
-                if b.needs_you_count > 0 || any_chat_waiting || any_worker_waiting {
+                if (any_chat_working || any_worker_active)
+                    && !any_chat_waiting
+                    && !any_worker_waiting
+                    && bot_live_waiting_count == 0
+                    && all_ny_items_working
+                {
+                    b.status = BotRunStatus::Working;
+                } else if b.needs_you_count > 0 || any_chat_waiting || any_worker_waiting {
                     b.status = BotRunStatus::NeedsYou;
                 } else if any_chat_working || any_worker_active {
                     b.status = BotRunStatus::Working;
@@ -1370,6 +1667,7 @@ impl Hub {
                                     _ => "open",
                                 };
                                 let _ = self.engine.db.update_chat_status_by_pane(pid, mapped);
+                                let _ = self.sync_direct_session_reply_on_pane(pid, mapped == "working");
                             }
                         }
                         "agent_finished" => {
@@ -1379,9 +1677,12 @@ impl Hub {
                                 "open"
                             };
                             let _ = self.engine.db.update_chat_status_by_pane(pid, st);
+                            let _ = self.sync_direct_session_reply_on_pane(pid, false);
                         }
                         "pane_closed" => {
                             let _ = self.engine.db.clear_closed_pane_id(pid);
+                            self.pane_working_state.lock().unwrap().remove(&pid);
+                            self.suppressed_auto_turn_panes.lock().unwrap().remove(&pid);
                         }
                         _ => {}
                     }
@@ -1928,6 +2229,20 @@ impl Hub {
                         title: "Không gửi được tin nhắn nhóm".into(),
                         detail: Some(err),
                     });
+                }
+            }
+            BridgeToHub::BotGroupDelete { group_id } => {
+                match self.engine.handle_rpc(RpcRequest {
+                    id: "ui".into(),
+                    method: "groups.delete".into(),
+                    params: json!({ "id": group_id }),
+                }) {
+                    r if r.ok => self.broadcast_snapshot(),
+                    r => self.broadcast(HubToBridge::Notice {
+                        level: "error".into(),
+                        title: "Không xóa được Bot Group".into(),
+                        detail: r.error.map(|e| e.message),
+                    }),
                 }
             }
             BridgeToHub::BotConnectorToggle {
@@ -2822,6 +3137,7 @@ impl Hub {
                                 | "groups.create"
                                 | "groups.add_member"
                                 | "groups.remove_member"
+                                | "groups.delete"
                                 | "connectors.create"
                                 | "connectors.toggle"
                                 | "connectors.delete"
@@ -2856,6 +3172,40 @@ impl Hub {
             }
         }
     }
+}
+
+fn normalize_host_for_match<'a>(host: &'a str, local_host: &'a str) -> &'a str {
+    let trimmed = host.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("local") {
+        local_host
+    } else {
+        trimmed
+    }
+}
+
+fn session_matches_bot(
+    sess: &tern_bot_proto::FleetSession,
+    bot_host: &str,
+    bot_slug: &str,
+    local_host: &str,
+) -> bool {
+    let slug = bot_slug.trim().to_ascii_lowercase();
+    if slug.is_empty() {
+        return false;
+    }
+    let norm_bot_host = normalize_host_for_match(bot_host, local_host).to_ascii_lowercase();
+    let norm_sess_host =
+        normalize_host_for_match(&sess.host_name, local_host).to_ascii_lowercase();
+    let bot_is_local = norm_bot_host == local_host.trim().to_ascii_lowercase();
+    let host_ok = norm_sess_host == norm_bot_host
+        || (bot_is_local && sess.host_kind.eq_ignore_ascii_case("local"));
+    if !host_ok {
+        return false;
+    }
+    let sname = sess.name.trim().to_ascii_lowercase();
+    sname == format!("bot:{slug}")
+        || sname == format!("bot:{norm_bot_host}/{slug}")
+        || sname == format!("ttbot:{slug}")
 }
 
 fn is_pane_working(p: &FleetPane) -> bool {

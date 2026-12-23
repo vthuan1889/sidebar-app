@@ -11,36 +11,53 @@ local M = {}
 
 local function render_live_bot_item(kit: any, parent: any, live: any, st: any, cb: any)
 	local pid = tonumber(live.pane_id) or 0
-	local row = kit.el(parent, "bl_" .. tostring(live.id or pid), "div", { class = "ov-att-card waiting" })
+	local row = kit.el(parent, "bl_" .. tostring(live.key or live.id or pid), "div", { class = "ov-att-card waiting" })
 	local top = kit.el(row, "top", "div", { class = "ov-att-top" })
-	kit.el(top, "ico", "span", { class = "ov-ico", icon = shared.safe_icon(shared.agent_icon(live.agent), "app-omp") })
+	kit.el(top, "ico", "span", { class = "ov-ico", icon = shared.safe_icon(live.icon or shared.agent_icon(live.agent), "app-omp") })
 	local info = kit.el(top, "info", "div", { class = "ov-att-info" })
+	local live_title = tostring(live.bot_name or live.bot_ref or live.session_name or "") .. " · " .. tostring(live.tab_title or live.title or "")
 	kit.el(info, "t", "span", {
 		class = "ov-att-title",
-		text = tostring(live.bot_name or live.bot_ref) .. " · " .. tostring(live.title or ""),
+		text = live_title,
 	})
 	kit.el(info, "s", "span", {
 		class = "ov-att-sub",
-		text = tostring(live.host_name or "local") .. " · " .. tostring(live.waiting_kind or "chờ phản hồi"),
+		text = tostring(live.host_name or "local") .. " · " .. tostring(live.detail or live.waiting_kind or "chờ phản hồi"),
 	})
+	if live.pushed_to_notif == true then
+		kit.el(top, "nt", "span", { class = "ov-att-tag notif", text = "Thông báo" })
+	end
 	kit.el(top, "jump", "button", {
 		class = "ov-jump-btn",
 		text = "Mở",
 		on = {
 			click = function(u)
-				shared.send(u, "bot_open_worker", {
-					host = live.host_name or "local",
-					session_name = live.session_name,
-					pane_id = pid,
-					close_overview = true,
-				})
+				if type(live.session_id) == "number" and live.session_id > 0 then
+					shared.send(u, "focus_pane", {
+						session_id = live.session_id,
+						tab_id = live.tab_id,
+						pane_id = pid,
+						close_overview = true,
+					})
+				else
+					shared.send(u, "bot_open_worker", {
+						host = live.host_name or "local",
+						session_name = live.session_name,
+						pane_id = pid,
+						close_overview = true,
+					})
+				end
 			end,
 		},
 	})
-	if type(live.prompt) == "string" and live.prompt ~= "" then
-		kit.el(row, "prompt", "div", { class = "ov-att-prompt", text = live.prompt })
+	local prompt_text = if type(live.waiting_prompt) == "string" and live.waiting_prompt ~= ""
+		then live.waiting_prompt
+		elseif type(live.prompt) == "string" and live.prompt ~= "" then live.prompt
+		else ""
+	if prompt_text ~= "" then
+		kit.el(row, "prompt", "div", { class = "ov-att-prompt", text = prompt_text })
 	end
-	local opts = live.options
+	local opts = live.waiting_options or live.options
 	if type(opts) == "table" and #opts > 0 then
 		local orow = kit.el(row, "opts", "div", { class = "ov-att-opts" })
 		for oi, opt_text in ipairs(opts) do
@@ -57,6 +74,8 @@ local function render_live_bot_item(kit: any, parent: any, live: any, st: any, c
 							pane_id = pid,
 							text = tostring(opt_text),
 							use_agent_ask = true,
+							dismiss_key = live.dismiss_key,
+							item_key = live.key,
 						})
 						cb.clear_reply(u, pid)
 					end,
@@ -82,6 +101,8 @@ local function render_live_bot_item(kit: any, parent: any, live: any, st: any, c
 						pane_id = pid,
 						text = val,
 						use_agent_ask = true,
+						dismiss_key = live.dismiss_key,
+						item_key = live.key,
 					})
 					cb.clear_reply(u, pid)
 				end
@@ -100,6 +121,8 @@ local function render_live_bot_item(kit: any, parent: any, live: any, st: any, c
 						pane_id = pid,
 						text = val,
 						use_agent_ask = true,
+						dismiss_key = live.dismiss_key,
+						item_key = live.key,
 					})
 					cb.clear_reply(u, pid)
 				end
@@ -110,21 +133,64 @@ local function render_live_bot_item(kit: any, parent: any, live: any, st: any, c
 end
 
 local function render_bot_ask_item(kit: any, parent: any, it: any, st: any, cb: any)
-	local iid = tonumber(it.id) or 0
+	local iid = tonumber(it.item_id or it.id) or 0
 	local bref = tostring(it.bot_ref or "")
 	local ask = if type(it.pending_ask) == "table" then it.pending_ask else nil
+	local sess_running = (it.session_running == true)
+	local ask_ctx = if type(it.ask_context) == "string" and it.ask_context ~= ""
+		then it.ask_context
+		elseif ask and type(ask.context) == "string" then ask.context
+		else ""
+	local ask_q = if type(it.waiting_prompt) == "string" and it.waiting_prompt ~= ""
+		then it.waiting_prompt
+		elseif ask and type(ask.question) == "string" then ask.question
+		else ""
+	local ask_opts = if type(it.waiting_options) == "table" and #it.waiting_options > 0
+		then it.waiting_options
+		elseif ask and type(ask.options) == "table" then ask.options
+		else {}
+	local ask_rec = if type(it.recommended) == "number"
+		then it.recommended
+		elseif ask and type(ask.recommended) == "number" then ask.recommended
+		else nil
+	local comment_id = it.comment_id or (if ask then ask.comment_id else nil)
+	local item_title = tostring(it.item_title or it.title or "")
+
 	local row = kit.el(parent, "bi_" .. tostring(iid), "div", { class = "ov-att-card waiting" })
 	local top = kit.el(row, "top", "div", { class = "ov-att-top" })
 	kit.el(top, "ico", "span", { class = "ov-ico", icon = "list-checks" })
 	local info = kit.el(top, "info", "div", { class = "ov-att-info" })
 	kit.el(info, "t", "span", {
 		class = "ov-att-title",
-		text = tostring(it.bot_name or bref) .. " · #" .. tostring(iid) .. " " .. tostring(it.title or ""),
+		text = tostring(it.bot_name or bref) .. " · #" .. tostring(iid) .. " " .. item_title,
 	})
 	kit.el(info, "s", "span", {
 		class = "ov-att-sub",
-		text = tostring(it.host_name or "local") .. " · Cần bạn duyệt",
+		text = tostring(it.host_name or "local") .. " · " .. (if sess_running then "Session đang chạy" else "Session đã tắt · trả lời sẽ mở mới"),
 	})
+	if it.pushed_to_notif == true then
+		kit.el(top, "nt", "span", { class = "ov-att-tag notif", text = "Thông báo" })
+	end
+	kit.el(top, "sbadge", "span", {
+		class = if sess_running then "ov-att-tag live" else "ov-att-tag off",
+		text = if sess_running then "Đang chạy" else "Đã tắt",
+	})
+	if sess_running and (type(it.pane_id) == "number" or (type(it.session_id) == "number" and it.session_id > 0)) then
+		kit.el(top, "open", "button", {
+			class = "ov-jump-btn",
+			text = "Mở",
+			on = {
+				click = function(u)
+					shared.send(u, "focus_pane", {
+						session_id = it.session_id,
+						tab_id = it.tab_id,
+						pane_id = it.pane_id,
+						close_overview = true,
+					})
+				end,
+			},
+		})
+	end
 	kit.el(top, "jump", "button", {
 		class = "ov-jump-btn",
 		text = "Chi tiết",
@@ -134,17 +200,19 @@ local function render_bot_ask_item(kit: any, parent: any, it: any, st: any, cb: 
 			end,
 		},
 	})
-	if ask then
+	if ask_ctx ~= "" or ask_q ~= "" then
 		local ab = kit.el(row, "prompt", "div", { class = "ov-att-prompt" })
-		if type(ask.context) == "string" and ask.context ~= "" then
-			kit.el(ab, "ctx", "div", { class = "ov-muted-xs", text = ask.context })
+		if ask_ctx ~= "" then
+			kit.el(ab, "ctx", "div", { class = "ov-muted-xs", text = ask_ctx })
 		end
-		kit.el(ab, "q", "div", { text = tostring(ask.question or "") })
-		if type(ask.options) == "table" and #ask.options > 0 then
+		if ask_q ~= "" then
+			kit.el(ab, "q", "div", { text = ask_q })
+		end
+		if #ask_opts > 0 then
 			local orow = kit.el(row, "opts", "div", { class = "ov-att-opts" })
-			for oi, opt in ipairs(ask.options) do
+			for oi, opt in ipairs(ask_opts) do
 				local olbl = if type(opt) == "table" then tostring(opt.label or "") else tostring(opt)
-				local rec = (type(ask.recommended) == "number" and ask.recommended + 1 == oi)
+				local rec = shared.is_recommended_option(ask_rec, oi)
 				kit.el(orow, tostring(oi), "button", {
 					class = if rec then "ov-opt-chip rec" else "ov-opt-chip",
 					text = olbl .. (if rec then " ★" else ""),
@@ -153,8 +221,10 @@ local function render_bot_ask_item(kit: any, parent: any, it: any, st: any, cb: 
 							shared.send(u, "bot_answer_item", {
 								bot_ref = bref,
 								item_id = iid,
-								comment_id = ask.comment_id,
+								comment_id = comment_id,
 								answer_text = olbl,
+								dismiss_key = it.dismiss_key,
+								item_key = it.key,
 							})
 							cb.clear_item_reply(u, iid)
 						end,
@@ -167,7 +237,7 @@ local function render_bot_ask_item(kit: any, parent: any, it: any, st: any, cb: 
 	local draft = st.item_drafts[iid] or ""
 	kit.el(form, "in", "input", {
 		class = "ov-reply-in",
-		placeholder = "Trả lời yêu cầu (Enter gửi)…",
+		placeholder = if sess_running then "Trả lời yêu cầu (Enter gửi)…" else "Trả lời để mở session mới (Enter)…",
 		value = draft,
 		on = {
 			input = function(u, ev)
@@ -179,8 +249,10 @@ local function render_bot_ask_item(kit: any, parent: any, it: any, st: any, cb: 
 					shared.send(u, "bot_answer_item", {
 						bot_ref = bref,
 						item_id = iid,
-						comment_id = if ask then ask.comment_id else nil,
+						comment_id = comment_id,
 						answer_text = val,
+						dismiss_key = it.dismiss_key,
+						item_key = it.key,
 					})
 					cb.clear_item_reply(u, iid)
 				end
@@ -197,8 +269,10 @@ local function render_bot_ask_item(kit: any, parent: any, it: any, st: any, cb: 
 					shared.send(u, "bot_answer_item", {
 						bot_ref = bref,
 						item_id = iid,
-						comment_id = if ask then ask.comment_id else nil,
+						comment_id = comment_id,
 						answer_text = val,
+						dismiss_key = it.dismiss_key,
+						item_key = it.key,
 					})
 					cb.clear_item_reply(u, iid)
 				end
@@ -225,6 +299,9 @@ local function render_item(kit: any, parent: any, item: any, kind: string, st: a
 		text = tostring(item.host_name or "local") .. " · " .. tostring(item.detail or ""),
 	})
 
+	if is_waiting and item.pushed_to_notif == true then
+		kit.el(top, "nt", "span", { class = "ov-att-tag notif", text = "Thông báo" })
+	end
 	kit.el(top, "jump", "button", {
 		class = "ov-jump-btn",
 		text = "Mở",
@@ -269,6 +346,8 @@ local function render_item(kit: any, parent: any, item: any, kind: string, st: a
 								pane_id = pid,
 								session_id = item.session_id,
 								text = tostring(opt_text),
+								dismiss_key = item.dismiss_key,
+								item_key = item.key,
 							})
 							cb.clear_reply(u, pid)
 						end,
@@ -293,6 +372,8 @@ local function render_item(kit: any, parent: any, item: any, kind: string, st: a
 							pane_id = pid,
 							session_id = item.session_id,
 							text = val,
+							dismiss_key = item.dismiss_key,
+							item_key = item.key,
 						})
 						cb.clear_reply(u, pid)
 					end
@@ -310,6 +391,8 @@ local function render_item(kit: any, parent: any, item: any, kind: string, st: a
 							pane_id = pid,
 							session_id = item.session_id,
 							text = val,
+							dismiss_key = item.dismiss_key,
+							item_key = item.key,
 						})
 						cb.clear_reply(u, pid)
 					end
@@ -322,17 +405,11 @@ end
 
 function M.render(kit: any, parent: any, model: any, st: any, cb: any, full_width: boolean)
 	local att = model.attention or {}
-	local bdata = model.bots or {}
-	local waiting = att.waiting or {}
+	local live_ny = att.live_bot_waiting or {}
+	local bot_asks = att.bot_item_waiting or {}
+	local waiting = att.session_waiting or {}
 	local unread = att.unread or {}
 	local marked = att.marked or {}
-	local live_ny = bdata.live_needs_you or {}
-	local bot_asks: { any } = {}
-	for _, it in ipairs(bdata.items or {}) do
-		if type(it) == "table" and it.status == "needs_you" then
-			table.insert(bot_asks, it)
-		end
-	end
 	local total = #live_ny + #bot_asks + #waiting + #unread + #marked
 
 	local wrap = kit.el(parent, "att", "aside", {

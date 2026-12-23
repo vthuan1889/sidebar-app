@@ -384,8 +384,21 @@ local function render_items_tab(kit: any, parent: any, bot: any, bdata: any, st:
 	for _, it in ipairs(items) do
 		local iid = tonumber(it.id) or 0
 		local is_ny = (it.status == "needs_you")
+		local ikey = parent.key .. "/it_" .. tostring(iid)
 		local card = kit.el(parent, "it_" .. tostring(iid), "div", {
 			class = if is_ny then "ov-item-card wait" else "ov-item-card",
+			on = {
+				confirm = function(u, ev)
+					if ev.value == "confirm" then
+						shared.send(u, "bot_update_item_status", {
+							bot_ref = bref,
+							item_id = iid,
+							status = "canceled",
+							reason = "Hủy từ sidebar",
+						})
+					end
+				end,
+			},
 		})
 		local top = kit.el(card, "top", "div", { class = "ov-auto-top" })
 		kit.el(top, "id", "span", { class = "ov-code-chip", text = "#" .. tostring(iid) })
@@ -412,7 +425,7 @@ local function render_items_tab(kit: any, parent: any, bot: any, bdata: any, st:
 				local orow = kit.el(card, "opts", "div", { class = "ov-att-opts" })
 				for oi, opt in ipairs(ask.options) do
 					local olbl = if type(opt) == "table" then tostring(opt.label or "") else tostring(opt)
-					local rec = (type(ask.recommended) == "number" and ask.recommended + 1 == oi)
+					local rec = shared.is_recommended_option(ask.recommended, oi)
 					kit.el(orow, tostring(oi), "button", {
 						class = if rec then "ov-opt-chip rec" else "ov-opt-chip",
 						text = olbl .. (if rec then " ★" else ""),
@@ -483,11 +496,22 @@ local function render_items_tab(kit: any, parent: any, bot: any, bdata: any, st:
 					text = "→ " .. shared.item_status_label(target),
 					on = {
 						click = function(u)
-							shared.send(u, "bot_update_item_status", {
-								bot_ref = bref,
-								item_id = iid,
-								status = target,
-							})
+							if target == "canceled" then
+								u.confirm(ikey, {
+									title = "Hủy work item #" .. tostring(iid) .. "?",
+									message = "Work item \"" .. tostring(it.title or "") .. "\" sẽ được đánh dấu Đã hủy.",
+									confirm = "Hủy work item",
+									cancel = "Giữ lại",
+									destructive = true,
+									default = "cancel",
+								})
+							else
+								shared.send(u, "bot_update_item_status", {
+									bot_ref = bref,
+									item_id = iid,
+									status = target,
+								})
+							end
 						end,
 					},
 				})

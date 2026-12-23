@@ -296,3 +296,46 @@ fn engine_mention_mail_tells_the_bot_how_and_when_to_hand_off() {
     assert!(body.contains("tern-bot group post g1 --from TT-PC-2/orch --handoff-depth 2"));
     assert!(body.contains("final reply message"));
 }
+
+#[test]
+fn delete_removes_group_with_roster_history_and_reports_missing() {
+    let r = rig("delete");
+    let gid = create(&r, &["TT-PC-2/orch", "linux-prod/ops-bot"]).unwrap()["group"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    r.eng
+        .db
+        .append_group_message(&gid, "owner", "owner", "hi @ops-bot", &[], 0)
+        .unwrap();
+
+    assert_eq!(
+        rpc(&r, "groups.delete", json!({ "id": "Squad" })).unwrap()["deleted"],
+        true
+    );
+    assert!(rpc(&r, "groups.list", json!({})).unwrap()["groups"].as_array().unwrap().is_empty());
+    assert_eq!(
+        rpc(&r, "groups.show", json!({ "id": gid })).unwrap_err(),
+        "group_not_found"
+    );
+    assert!(r.eng.db.list_group_members(&gid).unwrap().is_empty());
+    assert!(r.eng.db.list_group_messages(&gid, 20).unwrap().is_empty());
+
+    let other = rpc(
+        &r,
+        "groups.create",
+        json!({ "name": "Other", "members": ["TT-PC-2/sage"] }),
+    )
+    .unwrap()["group"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        rpc(&r, "groups.delete", json!({ "id": "Other" })).unwrap()["deleted"],
+        true
+    );
+    assert_eq!(
+        rpc(&r, "groups.delete", json!({ "id": other })).unwrap_err(),
+        "group_not_found"
+    );
+}

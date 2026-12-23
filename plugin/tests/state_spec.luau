@@ -361,4 +361,231 @@ check(state.persisted.bot_order["TT-PC-2/ops-b"] == 1 and state.persisted.bot_or
 local om2 = state.build_sidebar_model(order_snap, order_bots)
 check(om2.bots.status_groups[2].bots[1].slug == "ops-b" and om2.bots.status_groups[2].bots[2].slug == "ops-a", "manual reorder_bot updates rendered order")
 
+-- 8. Unified attention sync: bot needs_you items (running & closed), dedup, session_ask gating & dismiss/re-ask
+state.reset_for_test()
+local sync_snap = {
+	focused_session = 100,
+	focused_pane = 10001,
+	hosts = {
+		{ id = 1, name = "TT-PC-2", kind = "local", state = "connected" },
+	},
+	sessions = {
+		{
+			id = 100,
+			name = "bot:alpha",
+			host_name = "TT-PC-2",
+			host_kind = "local",
+			current = true,
+			status = "waiting",
+			tabs = {
+				{
+					id = 1000,
+					pos = 1,
+					title = "Main Tab",
+					active = true,
+					status = "waiting",
+					panes = {
+						{ id = 10001, is_agent = true, status = "waiting", waiting_kind = "waiting_input", waiting_prompt = "Focused question?", focused = true },
+					},
+				},
+				{
+					id = 1001,
+					pos = 2,
+					title = "Bg Tab",
+					active = false,
+					status = "waiting",
+					panes = {
+						{ id = 10002, is_agent = true, status = "waiting", waiting_kind = "permission", waiting_prompt = "Allow bash?", waiting_options = { "Yes", "No" }, focused = false },
+					},
+				},
+			},
+		},
+		{
+			id = 200,
+			name = "regular-dev",
+			host_name = "TT-PC-2",
+			host_kind = "local",
+			current = false,
+			status = "waiting",
+			tabs = {
+				{
+					id = 2000,
+					pos = 1,
+					title = "Dev",
+					active = false,
+					status = "waiting",
+					panes = {
+						{ id = 20001, is_agent = true, status = "waiting", waiting_kind = "waiting_input", waiting_prompt = "Regular wait?", focused = false },
+					},
+				},
+			},
+		},
+	},
+}
+local sync_bots = {
+	daemon_connected = true,
+	needs_you_total = 2,
+	hosts = {
+		{ host_name = "TT-PC-2", host_kind = "local", transport = "local", online = true, enabled = true, install_state = "ready" },
+	},
+	bots = {
+		{
+			id = "ba", slug = "alpha", name = "Alpha", host_name = "TT-PC-2", agent = "omp",
+			status = "needs_you", paused = false, needs_you_count = 1, updated_at = 100,
+			chats = { { id = "ca", title = "Main", tern_session_name = "bot:alpha", tern_pane_id = 10001, updated_at = 100 } },
+			workers = {},
+		},
+		{
+			id = "bb", slug = "closed-bot", name = "Closed Bot", host_name = "TT-PC-2", agent = "omp",
+			status = "needs_you", paused = false, needs_you_count = 1, updated_at = 90,
+			chats = {},
+			workers = {},
+		},
+	},
+	live_needs_you = {
+		-- Duplicate of live pane 10001 already in sync_snap; must not double-count
+		{ id = "dup1", bot_ref = "TT-PC-2/alpha", bot_name = "Alpha", host_name = "TT-PC-2", pane_id = 10001, waiting_kind = "waiting_input", prompt = "Focused question?" },
+	},
+	items = {
+		{
+			id = 41, bot_ref = "local/alpha", bot_name = "Alpha", host_name = "TT-PC-2",
+			status = "needs_you", title = "Deploy prod", origin_chat_id = "ca", version = 1,
+			pending_ask = { comment_id = "c41a", context = "Staging passed", question = "Approve deploy?", options = { { label = "Approve" }, { label = "Hold" } }, recommended = 1 },
+		},
+		{
+			id = 42, bot_ref = "TT-PC-2/closed-bot", bot_name = "Closed Bot", host_name = "TT-PC-2",
+			status = "needs_you", title = "Closed ask", version = 1,
+			pending_ask = { comment_id = "c42a", question = "Reopen to run?", options = { "Yes", "Later" } },
+		},
+	},
+}
+
+local sync_att = state.collect_attention(sync_snap, sync_bots, nil)
+check(#sync_att.live_bot_waiting == 2, "live_bot_waiting deduplicates pane 10001 and includes 10002")
+check(#sync_att.bot_item_waiting == 2, "bot_item_waiting includes both running and closed needs_you items")
+check(#sync_att.session_waiting == 1 and sync_att.session_waiting[1].pane_id == 20001, "session_waiting excludes bot panes")
+check(#sync_att.waiting == 5, "total attention.waiting matches sum of disjoint buckets")
+
+local item41: any = nil
+local item42: any = nil
+for _, it in ipairs(sync_att.bot_item_waiting) do
+	if it.item_id == 41 then item41 = it elseif it.item_id == 42 then item42 = it end
+end
+check(item41 and item41.session_running == true and item41.in_focused_session == true and item41.pane_id == 10001 and item41.recommended == 1, "local/alpha alias binds running item #41 to focused session")
+check(item42 and item42.session_running == false and item42.in_focused_session == false and item42.pane_id == nil and #item42.waiting_options == 2, "closed-bot item #42 stays closed with prompt and options")
+
+local sync_sb = state.build_sidebar_model(sync_snap, sync_bots, nil)
+local has_stub = false
+for _, w in ipairs(sync_sb.bots.attention.waiting) do
+	if type(w.key) == "string" and string.sub(w.key, 1, 3) == "bi_" then
+		has_stub = true
+	end
+end
+check(not has_stub, "local/alpha alias does not emit duplicate bi_ fallback stub")
+local alpha_sess_wait = 0
+for _, g in ipairs(sync_sb.groups) do
+	for _, s in ipairs(g.bots or {}) do
+		if s.name == "bot:alpha" then
+			alpha_sess_wait = s.waiting_count
+		end
+	end
+end
+check(alpha_sess_wait == 3, "Kanban bot:alpha waiting_count syncs 2 live panes + 1 needs_you item")
+
+local sa1 = state.build_session_ask_model(sync_snap, sync_bots, {}, {}, sync_att)
+check(sa1.active == true and #sa1.items == 2, "session_ask hides focused pane 10001 and closed item #42, shows bg pane 10002 + item #41")
+local sa_keys: { [string]: boolean } = {}
+for _, it in ipairs(sa1.items) do
+	sa_keys[it.key] = true
+end
+check(sa_keys["pane:10002"] == true and sa_keys["item:41"] == true and not sa_keys["pane:10001"] and not sa_keys["item:42"], "session_ask contains exact expected waiting items")
+
+local dmap = { [item41.dismiss_key] = true }
+local att_pushed = state.collect_attention(sync_snap, sync_bots, dmap)
+local p41: any = nil
+for _, it in ipairs(att_pushed.bot_item_waiting) do
+	if it.item_id == 41 then p41 = it end
+end
+check(p41 and p41.pushed_to_notif == true, "dismissed item remains in attention.waiting with pushed_to_notif=true")
+local sa2 = state.build_session_ask_model(sync_snap, sync_bots, dmap, dmap, att_pushed)
+check(#sa2.items == 1 and sa2.items[1].key == "pane:10002", "dismissed item is hidden from session_ask only")
+
+local sync_bots_new_ask = table.clone(sync_bots)
+sync_bots_new_ask.items = {
+	{
+		id = 41, bot_ref = "local/alpha", bot_name = "Alpha", host_name = "TT-PC-2",
+		status = "needs_you", title = "Deploy prod", origin_chat_id = "ca", version = 2,
+		pending_ask = { comment_id = "c41b", question = "Approve rollback?", options = { "Yes" } },
+	},
+}
+local sa3 = state.build_session_ask_model(sync_snap, sync_bots_new_ask, dmap, dmap, nil)
+local found_new_41 = false
+for _, it in ipairs(sa3.items) do
+	if it.key == "item:41" then found_new_41 = true end
+end
+check(found_new_41, "new pending_ask changes dismiss_key and re-activates session_ask")
+
+-- 8b. Working pane gates session_ask and active bot_item suppresses duplicate unread row
+local working_dup_snap = {
+	focused_session = 100,
+	focused_pane = 99999,
+	hosts = { { id = 1, name = "TT-PC-2", kind = "local", state = "connected" } },
+	sessions = {
+		{
+			id = 100,
+			name = "bot:alpha",
+			host_name = "TT-PC-2",
+			host_kind = "local",
+			current = true,
+			status = "working",
+			tabs = {
+				{
+					id = 1000,
+					pos = 1,
+					title = "Main Tab",
+					active = true,
+					status = "working",
+					panes = {
+						{ id = 10001, is_agent = true, status = "working", busy = true, focused = false },
+					},
+				},
+			},
+		},
+	},
+}
+local sa_working = state.build_session_ask_model(working_dup_snap, sync_bots, {}, {}, nil)
+check(#sa_working.items == 0, "session_ask hides bot_item while bound pane is working")
+
+local unread_dup_snap = {
+	focused_session = 200,
+	focused_pane = 20001,
+	hosts = { { id = 1, name = "TT-PC-2", kind = "local", state = "connected" } },
+	sessions = {
+		{
+			id = 100,
+			name = "bot:alpha",
+			host_name = "TT-PC-2",
+			host_kind = "local",
+			current = false,
+			status = "unread",
+			tabs = {
+				{
+					id = 1000,
+					pos = 1,
+					title = "Main Tab",
+					active = false,
+					status = "unread",
+					panes = {
+						{ id = 10001, is_agent = true, status = "unread", focused = false },
+					},
+				},
+			},
+		},
+	},
+}
+local dup_att = state.collect_attention(unread_dup_snap, sync_bots, nil)
+check(#dup_att.unread == 0, "unread row is suppressed for pane carrying active bot_item")
+local dup_sb = state.build_sidebar_model(unread_dup_snap, sync_bots, nil)
+check(#dup_sb.bots.attention.unread == 0, "bots.attention.unread suppresses duplicate row for pane carrying active bot_item")
+
 print("ALL " .. tostring(passed) .. " STATE SPEC CHECKS PASSED")

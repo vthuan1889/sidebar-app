@@ -701,6 +701,33 @@
 	color: var(--accent-ink, var(--t1));
 }
 
+.ov-att-tag {
+	flex: none;
+	height: 18px;
+	padding: 0 7px;
+	border-radius: 999px;
+	font-size: 10px;
+	font-weight: 600;
+	display: inline-flex;
+	align-items: center;
+	white-space: nowrap;
+}
+
+.ov-att-tag.live {
+	background: var(--ok-tint, var(--fill-3));
+	color: var(--ok-ink, #10b981);
+}
+
+.ov-att-tag.off {
+	background: var(--fill-3);
+	color: var(--t3);
+}
+
+.ov-att-tag.notif {
+	background: var(--accent-tint, var(--fill-3));
+	color: var(--accent-ink, var(--t1));
+}
+
 .ov-att-prompt {
 	font-size: 11.5px;
 	line-height: 1.45;
@@ -730,6 +757,11 @@
 	color: var(--t1);
 	font-size: 11px;
 	cursor: pointer;
+	max-width: 100%;
+	text-align: left;
+	white-space: normal;
+	overflow-wrap: anywhere;
+	line-height: 1.35;
 }
 
 .ov-opt-chip:hover {

@@ -385,8 +385,12 @@ function M.collect(cx: WindowCx): { [string]: any }
 					end
 					local agy_waiting = is_agy and agy_meta ~= nil and agy_meta.state == "waiting"
 					local agy_plan_waiting = agy_waiting and agy_meta ~= nil and agy_meta.waiting_kind == "plan"
-					local effective_astate = astate
-					local pbusy = if astate ~= nil then (astate == "working") else (pinfo.busy == true)
+					local mid_turn_idle = (not is_agy)
+						and pinfo.kind == "agent"
+						and astate == "idle"
+						and pinfo.busy == true
+					local effective_astate = if mid_turn_idle then "working" else astate
+					local pbusy = if astate ~= nil then ((astate == "working") or mid_turn_idle) else (pinfo.busy == true)
 					if is_agy and agy_meta then
 						local agy_st = agy_meta.state or "idle"
 						if agy_st == "waiting" then

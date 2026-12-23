@@ -417,6 +417,7 @@ pub fn handle_local_group_mention(hub: &Hub, params: &Value) -> Result<Value, St
         && let Ok(Some(chat)) = hub.engine.db.get_chat(cid)
         && let Some(pid) = chat.tern_pane_id
     {
+        hub.suppress_direct_reply_sync(pid, 15_000);
         let _ = hub.push_bot_turn(&rec.slug, cid, pid, &body, true, Duration::from_secs(5));
     }
 

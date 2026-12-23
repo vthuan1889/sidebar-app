@@ -149,6 +149,14 @@ impl Db {
         Ok(n > 0)
     }
 
+    pub fn delete_group(&self, group_id: &str) -> Result<bool, String> {
+        let conn = self.conn();
+        let n = conn
+            .execute("DELETE FROM bot_groups WHERE id=?1", [group_id])
+            .map_err(|e| format!("delete group failed: {e}"))?;
+        Ok(n > 0)
+    }
+
     pub fn get_group(&self, group_id: &str) -> Result<Option<BotGroupSummary>, String> {
         let mut grp = {
             let conn = self.conn();

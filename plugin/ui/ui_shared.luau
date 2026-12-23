@@ -141,6 +141,16 @@ local VALID_ICONS: { [string]: boolean } = table.freeze({
 	["pen"] = true,
 })
 
+function M.is_recommended_option(rec: any, oi: number): boolean
+	if type(rec) ~= "number" then
+		return false
+	end
+	if rec == 0 then
+		return oi == 1
+	end
+	return rec == oi
+end
+
 function M.safe_icon(name: any, fallback: string): string
 	if type(name) == "string" then
 		if name == "app-agy" then

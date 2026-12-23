@@ -2502,6 +2502,15 @@ impl LocalEngine {
                 let removed = self.db.remove_group_member(group_id, &host, &br.slug)?;
                 Ok(json!({ "removed": removed }))
             }
+            "groups.delete" => {
+                let id = req_str(&params, "id")?;
+                let group = self
+                    .db
+                    .find_group_by_id_or_name(id)?
+                    .ok_or_else(|| format!("group_not_found: '{id}'"))?;
+                let deleted = self.db.delete_group(&group.id)?;
+                Ok(json!({ "deleted": deleted }))
+            }
             "groups.messages" => {
                 let group_id = req_str(&params, "group_id")?;
                 let limit = params.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize;

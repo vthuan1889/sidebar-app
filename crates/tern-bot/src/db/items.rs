@@ -689,4 +689,104 @@ impl Db {
             .map(|d| d.item)
             .ok_or_else(|| "item_missing_after_answer".into())
     }
+
+    /// Transitions `needs_you` Work Items back to `in_progress` when the owner replies directly
+    /// inside the bot's running terminal session (without pushing a duplicate prompt or mail).
+    pub fn sync_needs_you_direct_session_reply(
+        &self,
+        bot_id: &str,
+        matched_chat_id: Option<&str>,
+        live_pane_ids: &std::collections::HashSet<u64>,
+        pane_id: u64,
+        min_age_ms: i64,
+    ) -> Result<Vec<i64>, String> {
+        let now = now_unix_ms();
+        let (chat_panes, candidates): (
+            std::collections::HashMap<String, Option<u64>>,
+            Vec<(i64, Option<String>, i64)>,
+        ) = {
+            let conn = self.conn();
+            let mut chat_panes = std::collections::HashMap::new();
+            let mut cstmt = conn
+                .prepare("SELECT id, tern_pane_id FROM bot_chats WHERE bot_id = ?1")
+                .map_err(|e| format!("prepare bot_chats failed: {e}"))?;
+            let crows = cstmt
+                .query_map([bot_id], |r| {
+                    let cid: String = r.get(0)?;
+                    let pid: Option<i64> = r.get(1)?;
+                    Ok((cid, pid.and_then(|v| u64::try_from(v).ok())))
+                })
+                .map_err(|e| format!("query bot_chats failed: {e}"))?;
+            for r in crows {
+                let (cid, pid) = r.map_err(|e| format!("read bot_chat row: {e}"))?;
+                chat_panes.insert(cid, pid);
+            }
+            drop(cstmt);
+
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, origin_chat_id, updated_at FROM work_items
+                     WHERE owner_bot_id = ?1 AND status = 'needs_you'",
+                )
+                .map_err(|e| format!("prepare direct_reply items failed: {e}"))?;
+            let rows = stmt
+                .query_map([bot_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .map_err(|e| format!("query direct_reply items failed: {e}"))?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r.map_err(|e| format!("read direct_reply item row: {e}"))?);
+            }
+            (chat_panes, out)
+        };
+
+        let mut transitioned = Vec::new();
+        let conn = self.conn();
+        for (item_id, origin_chat_id, updated_at) in candidates {
+            if min_age_ms > 0 && now.saturating_sub(updated_at) < min_age_ms {
+                continue;
+            }
+            let bound_to_other_live = match origin_chat_id.as_deref() {
+                Some(cid) => {
+                    if matched_chat_id == Some(cid) {
+                        false
+                    } else {
+                        chat_panes
+                            .get(cid)
+                            .and_then(|p| *p)
+                            .is_some_and(|pid| live_pane_ids.contains(&pid))
+                    }
+                }
+                None => false,
+            };
+            if bound_to_other_live {
+                continue;
+            }
+            let updated = conn
+                .execute(
+                    "UPDATE work_items SET status='in_progress', version=version+1, updated_at=?1
+                     WHERE id=?2 AND status='needs_you'",
+                    params![now, item_id],
+                )
+                .map_err(|e| format!("sync direct reply item failed: {e}"))?;
+            if updated == 0 {
+                continue;
+            }
+            conn.execute(
+                "UPDATE item_comments SET answered_at = ?1
+                 WHERE item_id = ?2 AND ask_json IS NOT NULL AND answered_at IS NULL",
+                params![now, item_id],
+            )
+            .map_err(|e| format!("mark direct reply ask answered failed: {e}"))?;
+            let cid = format!("cmt_{}", uuid::Uuid::new_v4().simple());
+            let body = format!("Owner replied directly in running session (pane #{pane_id}).");
+            conn.execute(
+                "INSERT INTO item_comments (id, item_id, actor_kind, actor_id, body, created_at)
+                 VALUES (?1,?2,'owner','session',?3,?4)",
+                params![cid, item_id, body, now],
+            )
+            .map_err(|e| format!("insert direct reply comment failed: {e}"))?;
+            transitioned.push(item_id);
+        }
+        Ok(transitioned)
+    }
 }

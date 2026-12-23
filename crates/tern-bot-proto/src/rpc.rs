@@ -305,6 +305,9 @@ pub enum BridgeToHub {
         from: String,
         text: String,
     },
+    BotGroupDelete {
+        group_id: String,
+    },
     BotConnectorToggle {
         bot_ref: String,
         connector_id: String,

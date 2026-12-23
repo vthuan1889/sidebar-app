@@ -937,3 +937,659 @@ fn bot_prepare_open_chat_respects_agent_override_for_omp_and_agy() {
         other => panic!("expected OpenBotChat, got {other:?}"),
     }
 }
+
+#[test]
+fn unbound_waiting_pane_in_bot_session_syncs_to_live_needs_you_and_clears() {
+    let paths = temp_paths("unbound_waiting_pane");
+    let eng = Arc::new(LocalEngine::open(paths).unwrap());
+    eng.set_local_host_name("TT-PC-2");
+    let hub = Arc::new(Hub::new(Arc::clone(&eng)));
+
+    eng.create_bot(CreateBotInput {
+        host: "local".into(),
+        name: "FilmBot".into(),
+        slug: Some("learn-hoc-lam-phim".into()),
+        purpose: "Film helper".into(),
+        template: Some("coder".into()),
+        agent: Some("agy".into()),
+        model: None,
+        effort: None,
+        role: Some(BotRole::WorkerBot),
+        default_cwd: None,
+    })
+    .unwrap();
+
+    // Pane 7101 is NOT bound in bot_chats, only lives inside session `bot:learn-hoc-lam-phim`.
+    hub.apply_fleet_snapshot(fleet_with_panes(
+        "TT-PC-2",
+        vec![(
+            "bot:learn-hoc-lam-phim".into(),
+            FleetPane {
+                id: 7101,
+                title: "Nghiên Cứu Phong Cách Video".into(),
+                program: "agy".into(),
+                kind: "agent".into(),
+                is_agent: true,
+                agent_kind: Some("agy".into()),
+                agent_state: Some("waiting_input".into()),
+                plan_pending: true,
+                status: Some("waiting".into()),
+                waiting_kind: Some("plan".into()),
+                waiting_prompt: Some("Create parallel style v2?".into()),
+                ..Default::default()
+            },
+        )],
+    ));
+
+    let snap = hub.build_bots_snapshot();
+    assert_eq!(snap.needs_you_total, 1);
+    assert_eq!(snap.live_needs_you.len(), 1);
+    assert_eq!(snap.live_needs_you[0].pane_id, 7101);
+    assert_eq!(snap.live_needs_you[0].bot_ref, "TT-PC-2/learn-hoc-lam-phim");
+    assert_eq!(snap.live_needs_you[0].waiting_kind, "plan");
+    let bot = snap
+        .bots
+        .iter()
+        .find(|b| b.slug == "learn-hoc-lam-phim")
+        .unwrap();
+    assert_eq!(bot.status, BotRunStatus::NeedsYou);
+    assert_eq!(bot.needs_you_count, 1);
+
+    // Resuming working clears live_needs_you.
+    hub.apply_fleet_snapshot(fleet_with_panes(
+        "TT-PC-2",
+        vec![(
+            "bot:learn-hoc-lam-phim".into(),
+            FleetPane {
+                id: 7101,
+                title: "Nghiên Cứu Phong Cách Video".into(),
+                program: "agy".into(),
+                kind: "agent".into(),
+                busy: true,
+                is_agent: true,
+                agent_kind: Some("agy".into()),
+                agent_state: Some("working".into()),
+                status: Some("working".into()),
+                ..Default::default()
+            },
+        )],
+    ));
+    let snap2 = hub.build_bots_snapshot();
+    assert_eq!(snap2.needs_you_total, 0);
+    assert!(snap2.live_needs_you.is_empty());
+    let bot2 = snap2
+        .bots
+        .iter()
+        .find(|b| b.slug == "learn-hoc-lam-phim")
+        .unwrap();
+    assert_eq!(bot2.status, BotRunStatus::Working);
+    assert_eq!(bot2.needs_you_count, 0);
+}
+
+#[test]
+fn answering_needs_you_reuses_running_bot_session_when_origin_pane_closed() {
+    let paths = temp_paths("reuse_running_bot_session");
+    let eng = Arc::new(LocalEngine::open(paths).unwrap());
+    eng.set_local_host_name("TT-PC-2");
+    let hub = Arc::new(Hub::new(Arc::clone(&eng)));
+    let bridge = spawn_mock_bridge(&hub, 7999);
+
+    eng.create_bot(CreateBotInput {
+        host: "local".into(),
+        name: "SyncBot".into(),
+        slug: Some("syncbot".into()),
+        purpose: "Sync test".into(),
+        template: Some("coder".into()),
+        agent: Some("omp".into()),
+        model: None,
+        effort: None,
+        role: Some(BotRole::WorkerBot),
+        default_cwd: None,
+    })
+    .unwrap();
+
+    let added = rpc(&eng, "items.add", json!({ "slug": "syncbot", "title": "Need decision" }));
+    let item_id = added["item"]["id"].as_i64().unwrap();
+    rpc(
+        &eng,
+        "items.set",
+        json!({ "id": item_id, "status": "needs_you", "ask": "Ship v2?" }),
+    );
+
+    // Home chat has tern_pane_id = None, but an unbound agent pane 7201 is live inside `bot:syncbot`.
+    hub.apply_fleet_snapshot(fleet_with_panes(
+        "TT-PC-2",
+        vec![(
+            "bot:syncbot".into(),
+            FleetPane {
+                id: 7201,
+                title: "Live Agent Tab".into(),
+                program: "omp".into(),
+                kind: "agent".into(),
+                is_agent: true,
+                agent_kind: Some("omp".into()),
+                agent_state: Some("idle".into()),
+                ..Default::default()
+            },
+        )],
+    ));
+    bridge.take_cmds();
+
+    hub.handle_bridge_msg(BridgeToHub::BotAnswerItem {
+        bot_ref: "TT-PC-2/syncbot".into(),
+        item_id,
+        comment_id: None,
+        answer_text: "Ship it".into(),
+    });
+
+    let cmds = bridge.take_cmds();
+    assert_eq!(cmds.len(), 1);
+    assert!(
+        matches!(
+            &cmds[0],
+            UiCommandOp::SendToPane { pane_id: 7201, text, use_agent_ask: true }
+                if text.contains("Answer: Ship it")
+        ),
+        "expected SendToPane to live unbound bot pane 7201, got {cmds:?}"
+    );
+}
+
+#[test]
+fn creating_needs_you_on_closed_session_never_opens_session_until_answered() {
+    let paths = temp_paths("no_open_until_answered");
+    let eng = Arc::new(LocalEngine::open(paths).unwrap());
+    eng.set_local_host_name("TT-PC-2");
+    let hub = Arc::new(Hub::new(Arc::clone(&eng)));
+    let bridge = spawn_mock_bridge(&hub, 7399);
+
+    eng.create_bot(CreateBotInput {
+        host: "local".into(),
+        name: "DormantBot".into(),
+        slug: Some("dormantbot".into()),
+        purpose: "Wait offline".into(),
+        template: Some("coder".into()),
+        agent: Some("omp".into()),
+        model: None,
+        effort: None,
+        role: Some(BotRole::WorkerBot),
+        default_cwd: None,
+    })
+    .unwrap();
+
+    hub.apply_fleet_snapshot(fleet_with_panes("TT-PC-2", vec![]));
+    let added = rpc(&eng, "items.add", json!({ "slug": "dormantbot", "title": "Offline ask" }));
+    let item_id = added["item"]["id"].as_i64().unwrap();
+    daemon_rpc(
+        &hub,
+        "hub.route",
+        json!({
+            "host": "local",
+            "method": "items.set",
+            "params": { "id": item_id, "status": "needs_you", "ask": "Run later?" },
+        }),
+    );
+
+    assert!(
+        bridge.take_cmds().is_empty(),
+        "creating/setting needs_you on a closed session must never emit UiCommand"
+    );
+
+    hub.handle_bridge_msg(BridgeToHub::BotAnswerItem {
+        bot_ref: "TT-PC-2/dormantbot".into(),
+        item_id,
+        comment_id: None,
+        answer_text: "Run now".into(),
+    });
+
+    let cmds = bridge.take_cmds();
+    assert_eq!(cmds.len(), 1);
+    assert!(
+        matches!(
+            &cmds[0],
+            UiCommandOp::OpenBotChat {
+                bot_slug,
+                existing_pane_id: None,
+                focus: false,
+                initial_prompt: Some(p),
+                ..
+            } if bot_slug == "dormantbot" && p.contains("Answer: Run now")
+        ),
+        "expected background OpenBotChat with answer, got {cmds:?}"
+    );
+}
+
+#[test]
+fn shell_only_bot_session_is_not_treated_as_running_agent_session() {
+    let paths = temp_paths("shell_only_session");
+    let eng = Arc::new(LocalEngine::open(paths).unwrap());
+    eng.set_local_host_name("TT-PC-2");
+    let hub = Arc::new(Hub::new(Arc::clone(&eng)));
+    let bridge = spawn_mock_bridge(&hub, 7499);
+
+    eng.create_bot(CreateBotInput {
+        host: "local".into(),
+        name: "ShellBot".into(),
+        slug: Some("shellbot".into()),
+        purpose: "Shell check".into(),
+        template: Some("coder".into()),
+        agent: Some("omp".into()),
+        model: None,
+        effort: None,
+        role: Some(BotRole::WorkerBot),
+        default_cwd: None,
+    })
+    .unwrap();
+
+    let added = rpc(&eng, "items.add", json!({ "slug": "shellbot", "title": "Shell only" }));
+    let item_id = added["item"]["id"].as_i64().unwrap();
+    rpc(
+        &eng,
+        "items.set",
+        json!({ "id": item_id, "status": "needs_you", "ask": "Start agent?" }),
+    );
+
+    hub.apply_fleet_snapshot(fleet_with_panes(
+        "TT-PC-2",
+        vec![(
+            "bot:shellbot".into(),
+            FleetPane {
+                id: 7401,
+                title: "pwsh".into(),
+                program: "pwsh.exe".into(),
+                kind: "terminal".into(),
+                is_agent: false,
+                ..Default::default()
+            },
+        )],
+    ));
+    bridge.take_cmds();
+
+    hub.handle_bridge_msg(BridgeToHub::BotAnswerItem {
+        bot_ref: "TT-PC-2/shellbot".into(),
+        item_id,
+        comment_id: None,
+        answer_text: "Yes start".into(),
+    });
+
+    let cmds = bridge.take_cmds();
+    assert_eq!(cmds.len(), 1);
+    assert!(
+        matches!(
+            &cmds[0],
+            UiCommandOp::OpenBotChat {
+                bot_slug,
+                existing_pane_id: None,
+                focus: false,
+                initial_prompt: Some(p),
+                ..
+            } if bot_slug == "shellbot" && p.contains("Answer: Yes start")
+        ),
+        "shell-only bot session must open a new agent chat instead of sending text to shell: {cmds:?}"
+    );
+}
+
+#[test]
+fn creating_needs_you_while_pane_working_does_not_auto_clear_same_turn() {
+    let paths = temp_paths("ny_same_turn_working");
+    let eng = Arc::new(LocalEngine::open(paths).unwrap());
+    eng.set_local_host_name("TT-PC-2");
+    let hub = Arc::new(Hub::new(Arc::clone(&eng)));
+    hub.set_direct_reply_min_age_ms(0);
+    let _bridge = spawn_mock_bridge(&hub, 8199);
+
+    let bot = eng
+        .create_bot(CreateBotInput {
+            host: "local".into(),
+            name: "TurnBot".into(),
+            slug: Some("turnbot".into()),
+            purpose: "Same-turn check".into(),
+            template: Some("coder".into()),
+            agent: Some("omp".into()),
+            model: None,
+            effort: None,
+            role: Some(BotRole::WorkerBot),
+            default_cwd: None,
+        })
+        .unwrap();
+    let home_chat_id = bot.home_chat_id.expect("home chat exists");
+    rpc(
+        &eng,
+        "bots.bind_chat_pane",
+        json!({
+            "chat_id": home_chat_id,
+            "pane_id": 8101,
+            "session_name": "bot:turnbot",
+        }),
+    );
+
+    // Seed pane as already working before bot raises needs_you.
+    let working_fleet = || {
+        fleet_with_panes(
+            "TT-PC-2",
+            vec![(
+                "bot:turnbot".into(),
+                FleetPane {
+                    id: 8101,
+                    title: "Turn".into(),
+                    program: "omp".into(),
+                    kind: "agent".into(),
+                    is_agent: true,
+                    agent_kind: Some("omp".into()),
+                    agent_state: Some("working".into()),
+                    status: Some("working".into()),
+                    busy: true,
+                    ..Default::default()
+                },
+            )],
+        )
+    };
+    hub.apply_fleet_snapshot(working_fleet());
+
+    let added = rpc(&eng, "items.add", json!({ "slug": "turnbot", "title": "Milestone check" }));
+    let item_id = added["item"]["id"].as_i64().unwrap();
+    rpc(
+        &eng,
+        "items.set",
+        json!({ "id": item_id, "status": "needs_you", "ask": "Approve?", "origin_chat_id": home_chat_id }),
+    );
+
+    // Repeated working snapshots in the same turn must keep needs_you intact and status Working.
+    hub.apply_fleet_snapshot(working_fleet());
+    let detail = eng.db.get_item_detail(item_id).unwrap().unwrap();
+    assert_eq!(detail.item.status, tern_bot_proto::WorkItemStatus::NeedsYou);
+    let snap_working = hub.build_bots_snapshot();
+    let b_working = snap_working.bots.iter().find(|b| b.slug == "turnbot").unwrap();
+    assert_eq!(b_working.status, tern_bot_proto::BotRunStatus::Working);
+
+    // Once the pane settles to idle/unread, bot status flips to NeedsYou.
+    hub.apply_fleet_snapshot(fleet_with_panes(
+        "TT-PC-2",
+        vec![(
+            "bot:turnbot".into(),
+            FleetPane {
+                id: 8101,
+                title: "Turn".into(),
+                program: "omp".into(),
+                kind: "agent".into(),
+                is_agent: true,
+                agent_kind: Some("omp".into()),
+                agent_state: Some("idle".into()),
+                status: Some("unread".into()),
+                ..Default::default()
+            },
+        )],
+    ));
+    let snap_idle = hub.build_bots_snapshot();
+    let b_idle = snap_idle.bots.iter().find(|b| b.slug == "turnbot").unwrap();
+    assert_eq!(b_idle.status, tern_bot_proto::BotRunStatus::NeedsYou);
+}
+
+#[test]
+fn direct_terminal_reply_rising_edge_clears_needs_you_without_nudge() {
+    let paths = temp_paths("ny_direct_reply_edge");
+    let eng = Arc::new(LocalEngine::open(paths).unwrap());
+    eng.set_local_host_name("TT-PC-2");
+    let hub = Arc::new(Hub::new(Arc::clone(&eng)));
+    hub.set_direct_reply_min_age_ms(0);
+    let bridge = spawn_mock_bridge(&hub, 8299);
+
+    let bot = eng
+        .create_bot(CreateBotInput {
+            host: "local".into(),
+            name: "DirectBot".into(),
+            slug: Some("directbot".into()),
+            purpose: "Direct reply".into(),
+            template: Some("coder".into()),
+            agent: Some("agy".into()),
+            model: None,
+            effort: None,
+            role: Some(BotRole::WorkerBot),
+            default_cwd: None,
+        })
+        .unwrap();
+    let home_chat_id = bot.home_chat_id.expect("home chat exists");
+    rpc(
+        &eng,
+        "bots.bind_chat_pane",
+        json!({
+            "chat_id": home_chat_id,
+            "pane_id": 8201,
+            "session_name": "bot:directbot",
+        }),
+    );
+
+    hub.apply_fleet_snapshot(fleet_with_panes(
+        "TT-PC-2",
+        vec![(
+            "bot:directbot".into(),
+            FleetPane {
+                id: 8201,
+                title: "Ask".into(),
+                program: "agy".into(),
+                kind: "agent".into(),
+                is_agent: true,
+                agent_kind: Some("agy".into()),
+                agent_state: Some("idle".into()),
+                status: Some("unread".into()),
+                ..Default::default()
+            },
+        )],
+    ));
+    let added = rpc(&eng, "items.add", json!({ "slug": "directbot", "title": "Fix umbrella" }));
+    let item_id = added["item"]["id"].as_i64().unwrap();
+    rpc(
+        &eng,
+        "items.set",
+        json!({ "id": item_id, "status": "needs_you", "ask": "Ship?", "origin_chat_id": home_chat_id }),
+    );
+    bridge.take_cmds();
+
+    // Owner types directly in terminal -> Tern emits agent_state=working rising edge.
+    hub.handle_bridge_msg(BridgeToHub::TernEvent {
+        event: "agent_state".into(),
+        pane_id: Some(8201),
+        status: None,
+        state: Some("working".into()),
+        result: None,
+    });
+
+    let detail = eng.db.get_item_detail(item_id).unwrap().unwrap();
+    assert_eq!(detail.item.status, tern_bot_proto::WorkItemStatus::InProgress);
+    assert!(detail.item.pending_ask.is_none());
+    assert!(
+        detail
+            .comments
+            .iter()
+            .any(|c| c.body.contains("Owner replied directly in running session (pane #8201)"))
+    );
+    assert!(
+        bridge.take_cmds().is_empty(),
+        "direct session reply must not push duplicate SendToPane/OpenBotChat commands"
+    );
+}
+
+#[test]
+fn automated_hub_turn_does_not_clear_needs_you() {
+    let paths = temp_paths("ny_auto_turn_suppressed");
+    let eng = Arc::new(LocalEngine::open(paths).unwrap());
+    eng.set_local_host_name("TT-PC-2");
+    let hub = Arc::new(Hub::new(Arc::clone(&eng)));
+    hub.set_direct_reply_min_age_ms(0);
+    let _bridge = spawn_mock_bridge(&hub, 8399);
+
+    let bot = eng
+        .create_bot(CreateBotInput {
+            host: "local".into(),
+            name: "AutoBot".into(),
+            slug: Some("autobot".into()),
+            purpose: "Auto turn".into(),
+            template: Some("coder".into()),
+            agent: Some("omp".into()),
+            model: None,
+            effort: None,
+            role: Some(BotRole::WorkerBot),
+            default_cwd: None,
+        })
+        .unwrap();
+    let home_chat_id = bot.home_chat_id.expect("home chat exists");
+    rpc(
+        &eng,
+        "bots.bind_chat_pane",
+        json!({
+            "chat_id": home_chat_id,
+            "pane_id": 8301,
+            "session_name": "bot:autobot",
+        }),
+    );
+
+    hub.apply_fleet_snapshot(fleet_with_panes(
+        "TT-PC-2",
+        vec![(
+            "bot:autobot".into(),
+            FleetPane {
+                id: 8301,
+                title: "Ask".into(),
+                program: "omp".into(),
+                kind: "agent".into(),
+                is_agent: true,
+                agent_kind: Some("omp".into()),
+                agent_state: Some("idle".into()),
+                status: Some("read".into()),
+                ..Default::default()
+            },
+        )],
+    ));
+    let added = rpc(&eng, "items.add", json!({ "slug": "autobot", "title": "Need owner" }));
+    let item_id = added["item"]["id"].as_i64().unwrap();
+    rpc(
+        &eng,
+        "items.set",
+        json!({ "id": item_id, "status": "needs_you", "ask": "Deploy?", "origin_chat_id": home_chat_id }),
+    );
+
+    hub.suppress_direct_reply_sync(8301, 15_000);
+    hub.apply_fleet_snapshot(fleet_with_panes(
+        "TT-PC-2",
+        vec![(
+            "bot:autobot".into(),
+            FleetPane {
+                id: 8301,
+                title: "Ask".into(),
+                program: "omp".into(),
+                kind: "agent".into(),
+                is_agent: true,
+                agent_kind: Some("omp".into()),
+                agent_state: Some("working".into()),
+                status: Some("working".into()),
+                busy: true,
+                ..Default::default()
+            },
+        )],
+    ));
+
+    let detail = eng.db.get_item_detail(item_id).unwrap().unwrap();
+    assert_eq!(detail.item.status, tern_bot_proto::WorkItemStatus::NeedsYou);
+    assert!(detail.item.pending_ask.is_some());
+}
+
+#[test]
+fn working_different_live_chat_pane_does_not_clear_other_chats_needs_you() {
+    let paths = temp_paths("ny_other_chat_pane");
+    let eng = Arc::new(LocalEngine::open(paths).unwrap());
+    eng.set_local_host_name("TT-PC-2");
+    let hub = Arc::new(Hub::new(Arc::clone(&eng)));
+    hub.set_direct_reply_min_age_ms(0);
+    let _bridge = spawn_mock_bridge(&hub, 8499);
+
+    let bot = eng
+        .create_bot(CreateBotInput {
+            host: "local".into(),
+            name: "MultiBot".into(),
+            slug: Some("multibot".into()),
+            purpose: "Multi chat".into(),
+            template: Some("coder".into()),
+            agent: Some("omp".into()),
+            model: None,
+            effort: None,
+            role: Some(BotRole::WorkerBot),
+            default_cwd: None,
+        })
+        .unwrap();
+    let chat_a = bot.home_chat_id.expect("home chat exists");
+    let chat_b_val = rpc(
+        &eng,
+        "bots.prepare_open_chat",
+        json!({ "slug": "multibot", "new_chat": true, "focus": false }),
+    );
+    let chat_b = chat_b_val["chat"]["id"].as_str().unwrap().to_string();
+
+    rpc(
+        &eng,
+        "bots.bind_chat_pane",
+        json!({ "chat_id": chat_a, "pane_id": 8401, "session_name": "bot:multibot" }),
+    );
+    rpc(
+        &eng,
+        "bots.bind_chat_pane",
+        json!({ "chat_id": chat_b, "pane_id": 8402, "session_name": "bot:multibot" }),
+    );
+
+    hub.apply_fleet_snapshot(fleet_with_panes(
+        "TT-PC-2",
+        vec![
+            (
+                "bot:multibot".into(),
+                FleetPane {
+                    id: 8401,
+                    title: "Chat A".into(),
+                    program: "omp".into(),
+                    kind: "agent".into(),
+                    is_agent: true,
+                    agent_kind: Some("omp".into()),
+                    agent_state: Some("idle".into()),
+                    status: Some("read".into()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "bot:multibot".into(),
+                FleetPane {
+                    id: 8402,
+                    title: "Chat B".into(),
+                    program: "omp".into(),
+                    kind: "agent".into(),
+                    is_agent: true,
+                    agent_kind: Some("omp".into()),
+                    agent_state: Some("idle".into()),
+                    status: Some("read".into()),
+                    ..Default::default()
+                },
+            ),
+        ],
+    ));
+
+    let added = rpc(
+        &eng,
+        "items.add",
+        json!({ "slug": "multibot", "title": "Chat A ask", "origin_chat_id": chat_a }),
+    );
+    let item_id = added["item"]["id"].as_i64().unwrap();
+    rpc(
+        &eng,
+        "items.set",
+        json!({ "id": item_id, "status": "needs_you", "ask": "Keep A?", "origin_chat_id": chat_a }),
+    );
+
+    // Chat B starts working; Chat A stays idle -> item belonging to Chat A must remain needs_you.
+    hub.handle_bridge_msg(BridgeToHub::TernEvent {
+        event: "agent_state".into(),
+        pane_id: Some(8402),
+        status: None,
+        state: Some("working".into()),
+        result: None,
+    });
+
+    let detail = eng.db.get_item_detail(item_id).unwrap().unwrap();
+    assert_eq!(detail.item.status, tern_bot_proto::WorkItemStatus::NeedsYou);
+    assert!(detail.item.pending_ask.is_some());
+}

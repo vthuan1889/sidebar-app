@@ -235,28 +235,6 @@ function M.render(kit: any, parent: any, model: any, st: any, cb: any)
 				},
 			})
 
-			local bhosts = if model.bots and type(model.bots.hosts) == "table" then model.bots.hosts else {}
-			local has_multi_or_remote = #bhosts > 1
-			if not has_multi_or_remote then
-				for _, h in ipairs(bhosts) do
-					if h.host_kind == "remote" then
-						has_multi_or_remote = true
-						break
-					end
-				end
-			end
-			if has_multi_or_remote then
-				kit.el(b_row, "hosts", "button", {
-					class = if model.bots_hosts_expanded == true then "sb-fchip on" else "sb-fchip",
-					text = "Mở rộng Hosts",
-					on = {
-						click = function(u)
-							shared.send(u, "toggle_bots_hosts_expanded", {})
-						end,
-					},
-				})
-			end
-
 			local all_brefs: { string } = {}
 			if model.bots and type(model.bots.bots) == "table" then
 				for _, b in ipairs(model.bots.bots) do

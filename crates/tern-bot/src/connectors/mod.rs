@@ -111,7 +111,7 @@ pub fn handle_incoming_external_message(
                         detail: Some("Giữ trạng thái chặn".into()),
                     },
                 ],
-                recommended: Some(1),
+                recommended: Some(2),
                 multi: false,
             }),
             force: false,
@@ -166,6 +166,7 @@ pub fn handle_incoming_external_message(
         && let Ok(Some(chat)) = hub.engine.db.get_chat(&cid)
         && let Some(pid) = chat.tern_pane_id
     {
+        hub.suppress_direct_reply_sync(pid, 15_000);
         let _ = hub.push_bot_turn(&rec.slug, &cid, pid, &safe_body, true, Duration::from_secs(5));
     }
 

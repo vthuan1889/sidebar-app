@@ -249,6 +249,7 @@ local function render_session_card(kit: any, scope: any, list_node: any, sess: a
 	})
 
 	local head_key = card.key .. "/h"
+	local bot_ref = if sess.is_bot == true and type(sess.bot_ref) == "string" then sess.bot_ref else ""
 	local head = kit.el(card, "h", "div", {
 		class = "sb-card-h",
 		on = {
@@ -259,8 +260,11 @@ local function render_session_card(kit: any, scope: any, list_node: any, sess: a
 					{ id = "new_tab", label = "Tab terminal mới" },
 					{ id = "new_omp", label = "Tab OMP agent mới" },
 					{ id = "new_agy", label = "Tab Agy agent mới" },
-					"-",
 				}
+				if bot_ref ~= "" then
+					table.insert(rows, { id = "bot_detail", label = "Chi tiết Bot" })
+				end
+				table.insert(rows, "-")
 				for _, m in ipairs(shared.move_menu_items(sess.stage)) do
 					table.insert(rows, m)
 				end
@@ -287,6 +291,8 @@ local function render_session_card(kit: any, scope: any, list_node: any, sess: a
 					shared.send(u, "new_tab", { host_id = sess.host_id, session_id = sess.id, host_name = sess.host_name, session_name = sess.name, cwd = sess.last_cwd, omp = true })
 				elseif id == "new_agy" then
 					shared.send(u, "new_tab", { host_id = sess.host_id, session_id = sess.id, host_name = sess.host_name, session_name = sess.name, cwd = sess.last_cwd, agy = true })
+				elseif id == "bot_detail" and bot_ref ~= "" then
+					shared.send(u, "open_overview", { tab = "bots", bot_ref = bot_ref, detail_tab = "items" })
 				elseif string.sub(id, 1, 5) == "move:" then
 					shared.send(u, "move_session", { skey = skey, stage = string.sub(id, 6) })
 				elseif id == "rename" then

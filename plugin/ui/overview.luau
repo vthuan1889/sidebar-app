@@ -120,19 +120,13 @@ draw = function(u: any)
 	local att = model.attention or {}
 	local bdata = model.bots or {}
 	local bots_count = #(bdata.bots or {})
-	local bot_asks_n = 0
-	for _, it in ipairs(bdata.items or {}) do
-		if type(it) == "table" and it.status == "needs_you" then
-			bot_asks_n += 1
-		end
-	end
 	local pending_m = 0
 	for _, m in ipairs(bdata.members or {}) do
 		if m.allowed == false then
 			pending_m += 1
 		end
 	end
-	local att_total = #(bdata.live_needs_you or {}) + bot_asks_n + #(att.waiting or {}) + #(att.unread or {}) + #(att.marked or {})
+	local att_total = #(att.waiting or {}) + #(att.unread or {}) + #(att.marked or {})
 
 	local is_popout = (model and model.popout == true)
 	local root_props = {

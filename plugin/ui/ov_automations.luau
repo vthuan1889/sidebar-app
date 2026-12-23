@@ -86,7 +86,14 @@ local function render_groups_subview(kit: any, parent: any, bdata: any, st: any,
 	local groups = bdata.groups or {}
 	local bots = bdata.bots or {}
 
-	if (not st.selected_group_id or st.selected_group_id == "") and #groups > 0 then
+	local has_selected = false
+	for _, g in ipairs(groups) do
+		if tostring(g.id or "") == st.selected_group_id then
+			has_selected = true
+			break
+		end
+	end
+	if (not has_selected) and #groups > 0 then
 		st.selected_group_id = tostring(groups[1].id or "")
 	end
 
@@ -221,7 +228,21 @@ local function render_groups_subview(kit: any, parent: any, bdata: any, st: any,
 	end
 
 	local gid = tostring(grp.id or "")
-	local gh = kit.el(right, "gh", "div", { class = "ov-bot-dhead" })
+	local gh_key = tostring(right.key or "") .. "/gh"
+	local gh = kit.el(right, "gh", "div", {
+		class = "ov-bot-dhead",
+		on = {
+			confirm = function(u, ev)
+				if ev.value ~= "confirm" then
+					return
+				end
+				st.selected_group_id = nil
+				st.grp_drafts[gid] = nil
+				shared.send(u, "bot_group_delete", { group_id = gid })
+				redraw(u)
+			end,
+		},
+	})
 	local gl = kit.el(gh, "l", "div", { class = "ov-head-l" })
 	kit.el(gl, "i", "span", { class = "ov-brand-ico", icon = "users" })
 	kit.el(gl, "t", "span", { class = "ov-title", text = tostring(grp.name or gid) })
@@ -245,6 +266,24 @@ local function render_groups_subview(kit: any, parent: any, bdata: any, st: any,
 		})
 	end
 
+	local gacts = kit.el(gh, "acts", "div", { class = "ov-pane-acts" })
+	local del_b = kit.el(gacts, "del", "button", {
+		class = "ov-ibtn-sm bad",
+		title = "Xóa nhóm",
+		on = {
+			click = function(u)
+				u.confirm(gh_key, {
+					title = "Xóa nhóm \"" .. tostring(grp.name or gid) .. "\"?",
+					message = "Toàn bộ thành viên và lịch sử tin nhắn nhóm sẽ bị xóa vĩnh viễn.",
+					confirm = "Xóa",
+					cancel = "Hủy",
+					destructive = true,
+					default = "cancel",
+				})
+			end,
+		},
+	})
+	kit.el(del_b, "i", "span", { class = "ov-ico-sm", icon = "trash" })
 	local msgs_box = kit.el(right, "msgs", "div", { class = "ov-detail-scroll", follow = true })
 	local msgs = grp.messages or {}
 	if #msgs == 0 then

@@ -205,12 +205,31 @@ pub fn read_home_files(home_dir: &Path) -> (String, String) {
     (soul, memory)
 }
 
+/// Refuses an edit of a saved bot whose home folder is gone: remaking it would leave an empty bot
+/// in its place.
+pub(crate) fn assert_bot_home_present(home_dir: &Path) -> Result<(), String> {
+    match fs::metadata(home_dir) {
+        Ok(meta) if meta.is_dir() => Ok(()),
+        Ok(_) => Err(home_missing(home_dir)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(home_missing(home_dir)),
+        Err(e) => Err(format!("read bot home failed: {e}")),
+    }
+}
+
+fn home_missing(home_dir: &Path) -> String {
+    format!(
+        "home_missing: this bot's folder was moved or deleted; restore it at {} to make changes",
+        home_dir.display()
+    )
+}
+
 pub fn write_home_file(home_dir: &Path, kind: &str, content: &str) -> Result<(), String> {
     let file_name = match kind.trim().to_ascii_uppercase().as_str() {
         "SOUL" | "SOUL.MD" => "SOUL.md",
         "MEMORY" | "MEMORY.MD" => "MEMORY.md",
         other => return Err(format!("unsupported home file '{other}' (expected SOUL.md or MEMORY.md)")),
     };
+    assert_bot_home_present(home_dir)?;
     atomic_write_text(&home_dir.join(file_name), content, false)
         .map_err(|e| format!("write {file_name} failed: {e}"))
 }
@@ -248,6 +267,7 @@ pub fn memory_add(db: &Db, home_dir: &Path, bot: &BotRecord, fact: &str) -> Resu
     if looks_like_secret(trimmed) {
         return Err("secret_refused: never store tokens or private keys in MEMORY.md".into());
     }
+    assert_bot_home_present(home_dir)?;
     let path = home_dir.join("MEMORY.md");
     let before = fs::read_to_string(&path).unwrap_or_else(|_| format!("{MEMORY_SEED_INTRO}\n"));
     let formatted = if trimmed.starts_with("- [") {
@@ -318,6 +338,7 @@ pub fn memory_undo(db: &Db, home_dir: &Path, bot: &BotRecord) -> Result<Option<S
     let Some(latest) = history.into_iter().next() else {
         return Ok(None);
     };
+    assert_bot_home_present(home_dir)?;
     let path = home_dir.join("MEMORY.md");
     let current = fs::read_to_string(&path).unwrap_or_default();
     atomic_write_text(&path, &latest.before_text, false)

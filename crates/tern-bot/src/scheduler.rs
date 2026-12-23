@@ -13,7 +13,7 @@ use crate::db::Db;
 use crate::db::bots::BotRecord;
 use crate::db::mail::NewMailInput;
 use crate::engine::LocalEngine;
-use crate::home::read_home_files;
+use crate::home::{assert_bot_home_present, read_home_files};
 use crate::hub::Hub;
 use crate::paths::{atomic_write_text, now_unix_ms};
 use crate::preamble::{BOT_QUIET_MARKER, MEMORY_INDEX_LINE_CAP, materialize_preamble};
@@ -74,6 +74,7 @@ pub fn run_memory_upkeep(engine: &LocalEngine, bot_slug: &str) -> Result<String,
         .get_bot_by_slug(bot_slug)?
         .ok_or_else(|| format!("bot_not_found: '{bot_slug}'"))?;
     let home_dir = engine.paths.bot_home(&rec.slug);
+    assert_bot_home_present(&home_dir)?;
     let (_, before) = read_home_files(&home_dir);
 
     let mut seen = HashSet::new();

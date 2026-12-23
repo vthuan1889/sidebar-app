@@ -3,7 +3,7 @@
 TTbot (`crates/tern-bot`, `crates/tern-bot-proto`) is a Rust port of the bot core of [Orca](https://github.com/stablyai/orca).
 This file pins the last upstream commit that was triaged and records what each sync ported or skipped.
 
-Synced upstream: `06f4abc5eb3`
+Synced upstream: `aecfd83594b`
 
 ## Checking for new upstream changes
 
@@ -31,6 +31,22 @@ Slack/Linear/Google/Composio/MCP tool relay, harness specifics (Antigravity, Cod
 native-chat journal, i18n, and TypeScript-only performance work.
 
 ## Log
+
+### 2026-12-23 — `06f4abc5eb3` → `aecfd83594b`
+
+Bot-core commits triaged across all areas (550 commits in range). Ported:
+
+| Upstream | TTbot behavior |
+| --- | --- |
+| 5a43100d819 | Editing a saved bot whose home folder is gone is refused (`home_missing: this bot's folder was moved or deleted; restore it at <path> to make changes`) instead of recreating an empty home: `bots.write_home`, `memory add`, `memory undo`, `memory upkeep` and `skills.sync` check the folder first. |
+
+Skipped on purpose: everything else was Electron/mobile UI (chat rows, sidebar, item comment-wait card,
+group dock/panel, run-history copy), automation chat-card/journal work, item-change mail, usage-limit/account
+switching and terminal/PTY recovery, paired-server/team-share, native-chat journal, workspace cleanup,
+chat-tree perf, event-filter DSL (`--on key=...`; TTbot takes only `--event`), wall-clock Look-around slots
+(TTbot schedules intervals), bot share/Google setup/emulator, and Lark/Slack/MCP/connector work.
+`8ed90e0687b` (keep a running chat's instructions when the home is gone) has no counterpart: TTbot stores
+the chat's given fingerprint inside the home, so a missing home already yields no note.
 
 ### 2026-12-22 — `0192aa72dc9` → `06f4abc5eb3`
 

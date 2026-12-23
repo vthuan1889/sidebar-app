@@ -19,8 +19,8 @@ use crate::db::items::{NewItemInput, ReassignTarget, UpdateItemInput};
 use crate::db::mail::NewMailInput;
 use crate::db::orch::{NewDispatchInput, NewTaskInput};
 use crate::home::{
-    allocate_bot_home, find_template, first_soul_purpose, list_skills, memory_add, memory_forget,
-    memory_undo, read_home_files, sync_skill_links, write_home_file,
+    allocate_bot_home, assert_bot_home_present, find_template, first_soul_purpose, list_skills,
+    memory_add, memory_forget, memory_undo, read_home_files, sync_skill_links, write_home_file,
 };
 use crate::paths::{Paths, atomic_write_text, local_host_name, now_unix_ms};
 use crate::preamble::{SHELL_QUOTING, materialize_preamble};
@@ -1300,7 +1300,9 @@ impl LocalEngine {
                     .db
                     .get_bot_by_slug(slug)?
                     .ok_or_else(|| format!("bot_not_found: '{slug}'"))?;
-                let warnings = sync_skill_links(&self.paths.bot_home(&rec.slug));
+                let home_dir = self.paths.bot_home(&rec.slug);
+                assert_bot_home_present(&home_dir)?;
+                let warnings = sync_skill_links(&home_dir);
                 Ok(json!({ "ok": true, "warnings": warnings }))
             }
             "items.list" => {

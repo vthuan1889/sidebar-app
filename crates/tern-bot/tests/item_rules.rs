@@ -238,3 +238,32 @@ fn a_pushed_turn_names_only_home_files_changed_since_the_chat_read_them() {
     let note = home_change_note(&home, "chat_b").unwrap();
     assert!(note.contains("SOUL.md") && note.contains("memory/") && !note.contains("MEMORY.md"), "{note}");
 }
+
+#[test]
+fn editing_a_missing_bot_home_is_refused_and_does_not_recreate_it() {
+    let fx = Fixture::new("home_missing");
+    let home = fx.paths.bot_home("keeper");
+    std::fs::remove_dir_all(&home).unwrap();
+
+    for (method, params) in [
+        ("bots.write_home", json!({ "slug": "keeper", "file": "SOUL", "content": "Be brief." })),
+        ("memory.add", json!({ "slug": "keeper", "fact": "Owner likes tea" })),
+        ("skills.sync", json!({ "slug": "keeper" })),
+    ] {
+        let err = fx.rpc(method, params).unwrap_err();
+        assert!(err.contains("home_missing"), "{method}: {err}");
+        assert!(!home.exists(), "{method} recreated the bot home");
+    }
+
+    let err = tern_bot::scheduler::run_memory_upkeep(&fx.eng, "keeper").unwrap_err();
+    assert!(err.contains("home_missing"), "{err}");
+    assert!(!home.exists(), "run_memory_upkeep recreated the bot home");
+
+    // memory.undo only writes when there is history to restore.
+    fx.rpc("memory.add", json!({ "slug": "helper", "fact": "Owner likes tea" })).unwrap();
+    let helper_home = fx.paths.bot_home("helper");
+    std::fs::remove_dir_all(&helper_home).unwrap();
+    let err = fx.rpc("memory.undo", json!({ "slug": "helper" })).unwrap_err();
+    assert!(err.contains("home_missing"), "{err}");
+    assert!(!helper_home.exists(), "memory.undo recreated the bot home");
+}

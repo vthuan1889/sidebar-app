@@ -310,6 +310,39 @@ const MIGRATION_V5_COLUMNS: &[(&str, &str, &str)] = &[
     ("remote_hosts", "plugin_linked", "INTEGER NOT NULL DEFAULT 0"),
 ];
 
+const MIGRATION_V6_INDEXES: &[(&str, &str, &str)] = &[
+    ("idx_mail_inbox", "mail_messages", "to_addr, acked_at, msg_type, created_at"),
+    ("idx_mail_reply", "mail_messages", "reply_to_id, created_at"),
+    ("idx_bot_chats_pane", "bot_chats", "tern_pane_id, updated_at"),
+    ("idx_dispatches_run_started", "dispatches", "run_id, started_at DESC"),
+    ("idx_dispatches_task_status", "dispatches", "task_id, status"),
+    ("idx_dispatches_host_status", "dispatches", "target_host, status"),
+    ("idx_dispatches_pane_status", "dispatches", "tern_pane_id, status"),
+    ("idx_tasks_run_status", "tasks", "run_id, status"),
+    ("idx_auto_runs_auto_started", "automation_runs", "automation_id, started_at DESC"),
+];
+
+fn ensure_index_if_table_exists(
+    conn: &Connection,
+    index_name: &str,
+    table: &str,
+    cols: &str,
+) -> rusqlite::Result<()> {
+    let table_exists: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
+        [table],
+        |r| r.get(0),
+    )?;
+    if table_exists == 0 {
+        return Ok(());
+    }
+    conn.execute(
+        &format!("CREATE INDEX IF NOT EXISTS {index_name} ON {table}({cols})"),
+        [],
+    )?;
+    Ok(())
+}
+
 fn ensure_column_if_table_exists(
     conn: &Connection,
     table: &str,
@@ -395,6 +428,15 @@ pub fn apply_all(conn: &Connection) -> rusqlite::Result<()> {
         }
         conn.execute(
             "INSERT INTO schema_migrations(version, applied_at) VALUES (5, ?1)",
+            [now_unix_ms()],
+        )?;
+    }
+    if current < 6 {
+        for &(index_name, table, cols) in MIGRATION_V6_INDEXES {
+            ensure_index_if_table_exists(conn, index_name, table, cols)?;
+        }
+        conn.execute(
+            "INSERT INTO schema_migrations(version, applied_at) VALUES (6, ?1)",
             [now_unix_ms()],
         )?;
     }

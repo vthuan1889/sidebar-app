@@ -75,6 +75,49 @@ impl Db {
         .map_err(|e| format!("ack delivery failed: {e}"))
     }
 
+    pub fn mark_mail_delivered(
+        &self,
+        mail_id: &str,
+        delivery_tag: &str,
+        ack: bool,
+    ) -> Result<bool, String> {
+        let now = now_unix_ms();
+        let conn = self.conn();
+        let n = if ack {
+            conn.execute(
+                "UPDATE mail_messages
+                 SET delivery_id = ?1,
+                     leased_at = COALESCE(leased_at, ?2),
+                     acked_at = COALESCE(acked_at, ?2)
+                 WHERE id = ?3 AND acked_at IS NULL",
+                params![delivery_tag, now, mail_id],
+            )
+        } else {
+            conn.execute(
+                "UPDATE mail_messages
+                 SET delivery_id = ?1,
+                     leased_at = COALESCE(leased_at, ?2)
+                 WHERE id = ?3",
+                params![delivery_tag, now, mail_id],
+            )
+        }
+        .map_err(|e| format!("mark mail delivered failed: {e}"))?;
+        Ok(n > 0)
+    }
+
+    pub fn is_mail_acked(&self, mail_id: &str) -> Result<bool, String> {
+        let conn = self.conn();
+        let acked: Option<Option<i64>> = conn
+            .query_row(
+                "SELECT acked_at FROM mail_messages WHERE id = ?1",
+                [mail_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("query mail acked failed: {e}"))?;
+        Ok(matches!(acked, Some(Some(_))))
+    }
+
     pub fn check_inbox(
         &self,
         to_addr: &str,

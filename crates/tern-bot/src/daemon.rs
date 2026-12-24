@@ -116,8 +116,15 @@ fn handle_connection(stream: TcpStream, expected_token: &str, hub: Arc<Hub>) -> 
 
     if hello.role.as_deref() == Some("bridge") {
         let rx = hub.add_subscriber();
-        // Send initial snapshot immediately upon bridge connection.
-        let init_snap = hub.build_bots_snapshot();
+        // Send cached agent catalog first, then compact initial snapshot without repeating catalog.
+        let init_catalog = hub.agent_catalog();
+        if let Ok(line) = serde_json::to_string(&tern_bot_proto::HubToBridge::AgentCatalog {
+            catalog: init_catalog,
+        }) {
+            let _ = writeln!(writer, "{line}");
+            let _ = writer.flush();
+        }
+        let init_snap = hub.build_bots_snapshot_for_bridge();
         if let Ok(line) = serde_json::to_string(&tern_bot_proto::HubToBridge::BotsSnapshot {
             snapshot: init_snap,
         }) {
@@ -215,7 +222,17 @@ pub fn call_daemon_rpc(
     method: &str,
     params: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
+    call_daemon_rpc_with_timeout(paths, method, params, Duration::from_secs(20))
+}
+
+pub fn call_daemon_rpc_with_timeout(
+    paths: &Paths,
+    method: &str,
+    params: serde_json::Value,
+    timeout: Duration,
+) -> Result<serde_json::Value, String> {
     let (mut stream, ep) = connect_rpc_client(paths)?;
+    stream.set_read_timeout(Some(timeout)).ok();
     let auth = serde_json::to_string(&AuthHello {
         token: ep.token,
         role: Some("rpc".into()),

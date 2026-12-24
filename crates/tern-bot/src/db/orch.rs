@@ -120,6 +120,136 @@ impl Db {
         Ok(())
     }
 
+    pub fn list_runs_compact(
+        &self,
+        bot_slug: Option<&str>,
+        status_filter: Option<&str>,
+    ) -> Result<Vec<RunSummary>, String> {
+        let conn = self.conn();
+        let mut sql = String::from(
+            "SELECT r.id, r.bot_id, b.host_name || '/' || b.slug, r.objective, r.cwd, r.status,
+                    r.worker_agent, r.worker_model, r.worker_effort, r.created_at, r.settled_at
+             FROM runs r JOIN bots b ON b.id = r.bot_id WHERE 1=1",
+        );
+        let mut param_vals: Vec<String> = Vec::new();
+        if let Some(slug) = bot_slug {
+            sql.push_str(" AND b.slug = ?");
+            param_vals.push(slug.to_string());
+        }
+        if let Some(st) = status_filter {
+            sql.push_str(" AND r.status = ?");
+            param_vals.push(st.to_string());
+        }
+        sql.push_str(" ORDER BY r.created_at DESC LIMIT 40");
+        let mut runs = {
+            let mut stmt = conn
+                .prepare(&sql)
+                .map_err(|e| format!("prepare list_runs_compact failed: {e}"))?;
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(param_vals.iter()), |r| {
+                    Ok(RunSummary {
+                        id: r.get(0)?,
+                        bot_id: r.get(1)?,
+                        bot_ref: r.get(2)?,
+                        objective: r.get(3)?,
+                        cwd: r.get(4)?,
+                        status: r.get(5)?,
+                        worker_agent: r.get(6)?,
+                        worker_model: r.get(7)?,
+                        worker_effort: r.get(8)?,
+                        created_at: r.get(9)?,
+                        settled_at: r.get(10)?,
+                        tasks: Vec::new(),
+                        dispatches: Vec::new(),
+                    })
+                })
+                .map_err(|e| format!("query list_runs_compact failed: {e}"))?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r.map_err(|e| format!("read compact run row failed: {e}"))?);
+            }
+            out
+        };
+        if runs.is_empty() {
+            return Ok(runs);
+        }
+        let placeholders = vec!["?"; runs.len()].join(",");
+        let run_ids: Vec<String> = runs.iter().map(|r| r.id.clone()).collect();
+
+        // Bulk load tasks without spec/result_summary.
+        let mut tasks_by_run: HashMap<String, Vec<TaskSummary>> = HashMap::new();
+        {
+            let tsql = format!(
+                "SELECT id, run_id, title, target_host, repo_path, agent, worktree_mode,
+                        status, depth, auto_dispatch, item_id
+                 FROM tasks
+                 WHERE run_id IN ({placeholders})
+                 ORDER BY rowid ASC"
+            );
+            let mut stmt = conn
+                .prepare(&tsql)
+                .map_err(|e| format!("prepare compact tasks failed: {e}"))?;
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(run_ids.iter()), |r| {
+                    let ad: i64 = r.get(9)?;
+                    Ok(TaskSummary {
+                        id: r.get(0)?,
+                        run_id: r.get(1)?,
+                        title: r.get(2)?,
+                        spec: String::new(),
+                        target_host: r.get(3)?,
+                        repo_path: r.get(4)?,
+                        agent: r.get(5)?,
+                        worktree_mode: r.get(6)?,
+                        status: r.get(7)?,
+                        depth: r.get(8)?,
+                        auto_dispatch: ad != 0,
+                        result_summary: None,
+                        item_id: r.get(10)?,
+                        deps: Vec::new(),
+                    })
+                })
+                .map_err(|e| format!("query compact tasks failed: {e}"))?;
+            for r in rows {
+                let t = r.map_err(|e| format!("read compact task row failed: {e}"))?;
+                tasks_by_run.entry(t.run_id.clone()).or_default().push(t);
+            }
+        }
+
+        // Bulk load task_deps for those runs.
+        let mut deps_by_task: HashMap<String, Vec<String>> = HashMap::new();
+        {
+            let dsql = format!(
+                "SELECT td.task_id, td.dep_task_id
+                 FROM task_deps td
+                 JOIN tasks t ON t.id = td.task_id
+                 WHERE t.run_id IN ({placeholders})
+                 ORDER BY td.dep_task_id ASC"
+            );
+            let mut stmt = conn
+                .prepare(&dsql)
+                .map_err(|e| format!("prepare compact task_deps failed: {e}"))?;
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(run_ids.iter()), |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+                .map_err(|e| format!("query compact task_deps failed: {e}"))?;
+            for r in rows {
+                let (tid, dep) = r.map_err(|e| format!("read compact task_dep failed: {e}"))?;
+                deps_by_task.entry(tid).or_default().push(dep);
+            }
+        }
+
+        for run in &mut runs {
+            let mut tasks = tasks_by_run.remove(&run.id).unwrap_or_default();
+            for t in &mut tasks {
+                t.deps = deps_by_task.remove(&t.id).unwrap_or_default();
+            }
+            run.tasks = tasks;
+        }
+        Ok(runs)
+    }
+
     pub fn list_runs(
         &self,
         bot_slug: Option<&str>,

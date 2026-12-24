@@ -86,7 +86,7 @@ impl LocalEngine {
         self.host_name.read().unwrap().clone()
     }
 
-    fn normalize_local_bot_addr(&self, addr: &str) -> String {
+    pub fn normalize_local_bot_addr(&self, addr: &str) -> String {
         let trimmed = addr.trim();
         if let Some(slug) = trimmed.strip_prefix("bot:local/") {
             return format!("bot:{}/{}", self.local_host_name(), slug);
@@ -1564,21 +1564,26 @@ impl LocalEngine {
                     crate::preamble::REASK_GUIDANCE,
                     crate::preamble::CLI_BIN,
                 );
-                if let Some(rec) = &owner_bot {
-                    let _ = self.db.send_mail(NewMailInput {
-                        from_addr: format!("owner:{actor}"),
-                        to_addr: format!("bot:{}/{}", rec.host_name, rec.slug),
-                        to_chat_id: target_chat_id.clone(),
-                        run_id: None,
-                        dispatch_id: None,
-                        item_id: Some(item_id),
-                        msg_type: "item_answer".into(),
-                        subject: format!("Answer for Item #{item_id}"),
-                        body: turn_body.clone(),
-                        payload_json: None,
-                        reply_to_id: None,
-                    });
-                }
+                let answer_mail_id = if let Some(rec) = &owner_bot {
+                    self.db
+                        .send_mail(NewMailInput {
+                            from_addr: format!("owner:{actor}"),
+                            to_addr: format!("bot:{}/{}", rec.host_name, rec.slug),
+                            to_chat_id: target_chat_id.clone(),
+                            run_id: None,
+                            dispatch_id: None,
+                            item_id: Some(item_id),
+                            msg_type: "item_answer".into(),
+                            subject: format!("Answer for Item #{item_id}"),
+                            body: turn_body.clone(),
+                            payload_json: None,
+                            reply_to_id: None,
+                        })
+                        .ok()
+                        .map(|m| m.id)
+                } else {
+                    None
+                };
                 let skip_bot_nudge = owner_bot.as_ref().map(|b| b.paused).unwrap_or(true)
                     || (has_member_link && member_denied)
                     || (!replied_mail_ids.is_empty() && reply_errors.is_empty());
@@ -1587,6 +1592,7 @@ impl LocalEngine {
                     "bot_slug": owner_bot.as_ref().map(|b| b.slug.clone()),
                     "target_chat_id": target_chat_id,
                     "turn_body": turn_body,
+                    "mail_id": answer_mail_id,
                     "replied_mail_ids": replied_mail_ids,
                     "skip_bot_nudge": skip_bot_nudge,
                 }))
@@ -1671,7 +1677,7 @@ impl LocalEngine {
                     params.get("expected_version").and_then(Value::as_i64),
                     actor,
                 )?;
-                if out.changed
+                let (reassign_target_slug, reassign_mail_id, reassign_mail_body) = if out.changed
                     && let Some(rec) = &target_rec
                 {
                     let said = note
@@ -1679,7 +1685,14 @@ impl LocalEngine {
                         .filter(|n| !n.is_empty())
                         .map(|n| format!(": \"{n}\""))
                         .unwrap_or_default();
-                    self.db.send_mail(NewMailInput {
+                    let body = format!(
+                        "{} reassigned item #{item_id} \"{}\" to you{said}. This item is now assigned to you (status: {}). Read its full context, links and activity with `{} item show {item_id}`, then pick it up from there.",
+                        out.from_bot_name,
+                        out.item.title,
+                        out.item.status.label(),
+                        crate::preamble::CLI_BIN
+                    );
+                    let mail = self.db.send_mail(NewMailInput {
                         from_addr: format!("item:{item_id}"),
                         to_addr: format!("bot:{}/{}", rec.host_name, rec.slug),
                         to_chat_id: rec.home_chat_id.clone(),
@@ -1688,18 +1701,21 @@ impl LocalEngine {
                         item_id: Some(item_id),
                         msg_type: "item".into(),
                         subject: format!("Item #{item_id} reassigned to you"),
-                        body: format!(
-                            "{} reassigned item #{item_id} \"{}\" to you{said}. This item is now assigned to you (status: {}). Read its full context, links and activity with `{} item show {item_id}`, then pick it up from there.",
-                            out.from_bot_name,
-                            out.item.title,
-                            out.item.status.label(),
-                            crate::preamble::CLI_BIN
-                        ),
+                        body: body.clone(),
                         payload_json: None,
                         reply_to_id: None,
                     })?;
-                }
-                Ok(json!({ "item": out.item, "unchanged": !out.changed }))
+                    (Some(rec.slug.clone()), Some(mail.id), Some(body))
+                } else {
+                    (None, None, None)
+                };
+                Ok(json!({
+                    "item": out.item,
+                    "unchanged": !out.changed,
+                    "target_slug": reassign_target_slug,
+                    "mail_id": reassign_mail_id,
+                    "mail_body": reassign_mail_body,
+                }))
             }
             "runs.create" => {
                 let slug = req_str(&params, "slug")?;
@@ -2188,6 +2204,13 @@ impl LocalEngine {
                 let reply = self.db.find_reply_for(id)?;
                 Ok(json!({ "reply": reply }))
             }
+            "mail.mark_delivered" => {
+                let mail_id = req_str(&params, "mail_id")?;
+                let delivery_tag = req_str(&params, "delivery_tag")?;
+                let ack = params.get("ack").and_then(Value::as_bool).unwrap_or(true);
+                let updated = self.db.mark_mail_delivered(mail_id, delivery_tag, ack)?;
+                Ok(json!({ "ok": true, "updated": updated }))
+            }
             "auto.create" => {
                 let slug = req_str(&params, "slug")?;
                 let name = req_str(&params, "name")?;
@@ -2558,7 +2581,7 @@ impl LocalEngine {
                     payload_json: Some(params.to_string()),
                     reply_to_id: None,
                 })?;
-                Ok(json!({ "ok": true, "mail": mail }))
+                Ok(json!({ "ok": true, "mail_id": mail.id, "mail": mail }))
             }
             "connectors.create" => {
                 let slug = req_str(&params, "slug")?;

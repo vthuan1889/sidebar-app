@@ -1,7 +1,9 @@
 use std::collections::{HashMap, HashSet};
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock, mpsc};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex, RwLock, mpsc};
+use std::time::{Duration, Instant};
 
 use std::path::Path;
 
@@ -43,6 +45,65 @@ pub struct RemoteHostCache {
     pub synced_at: i64,
 }
 
+pub const MAX_WAKE_HOPS: u32 = 4;
+const MAX_PENDING_WAKES_PER_BOT: usize = 20;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WakePolicy {
+    AutoOpen,
+    NudgeIfOpen,
+}
+
+#[derive(Clone, Debug)]
+pub struct WakeRequest {
+    pub host: String,
+    pub bot_slug: String,
+    pub target_chat_id: Option<String>,
+    pub mail_id: Option<String>,
+    pub msg_type: String,
+    pub body: String,
+    pub policy: WakePolicy,
+    pub ack_on_push: bool,
+    pub queue_if_waiting: bool,
+    pub hop_count: u32,
+    pub timeout: Duration,
+}
+
+#[derive(Clone, Debug)]
+struct PendingWakeItem {
+    target_chat_id: Option<String>,
+    mail_id: Option<String>,
+    msg_type: String,
+    body: String,
+    ack_on_push: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LivePaneState {
+    Idle,
+    Working,
+    Waiting,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RemoteHostPersistKey {
+    address: Option<String>,
+    tern_host_id: Option<u64>,
+    transport: HostTransportKind,
+    state: String,
+}
+
+struct FlushGuard<'a> {
+    set: &'a Mutex<HashSet<(String, String)>>,
+    key: (String, String),
+}
+
+impl<'a> Drop for FlushGuard<'a> {
+    fn drop(&mut self) {
+        self.set.lock().unwrap().remove(&self.key);
+    }
+}
+
 pub struct Hub {
     pub engine: Arc<LocalEngine>,
     fleet: RwLock<FleetSnapshot>,
@@ -55,6 +116,11 @@ pub struct Hub {
     pane_working_state: Mutex<HashMap<u64, bool>>,
     suppressed_auto_turn_panes: Mutex<HashMap<u64, i64>>,
     direct_reply_min_age_ms: AtomicU64,
+    mail_notify: Arc<(Mutex<u64>, Condvar)>,
+    pending_wakes: Mutex<HashMap<(String, String), Vec<PendingWakeItem>>>,
+    flushing_bots: Mutex<HashSet<(String, String)>>,
+    last_persisted_remotes: Mutex<HashMap<String, RemoteHostPersistKey>>,
+    last_broadcast_fp: Mutex<Option<u64>>,
     pub scheduler_state: Arc<Mutex<SchedulerState>>,
     pub connector_mgr: Arc<ConnectorManager>,
     pub install_coord: Arc<RemoteInstallCoordinator>,
@@ -98,6 +164,11 @@ impl Hub {
             pane_working_state: Mutex::new(HashMap::new()),
             suppressed_auto_turn_panes: Mutex::new(HashMap::new()),
             direct_reply_min_age_ms: AtomicU64::new(3_000),
+            mail_notify: Arc::new((Mutex::new(0), Condvar::new())),
+            pending_wakes: Mutex::new(HashMap::new()),
+            flushing_bots: Mutex::new(HashSet::new()),
+            last_persisted_remotes: Mutex::new(HashMap::new()),
+            last_broadcast_fp: Mutex::new(None),
             scheduler_state: Arc::new(Mutex::new(SchedulerState::default())),
             connector_mgr: Arc::new(ConnectorManager::new()),
             install_coord: Arc::new(RemoteInstallCoordinator::default()),
@@ -116,8 +187,84 @@ impl Hub {
     }
 
     pub fn broadcast_snapshot(&self) {
-        let snap = self.build_bots_snapshot();
+        if !self.has_bridge_subscriber() {
+            return;
+        }
+        let snap = self.build_bots_snapshot_for_bridge();
+        let fp = snapshot_fingerprint(&snap);
+        {
+            let mut last = self.last_broadcast_fp.lock().unwrap();
+            if *last == Some(fp) {
+                return;
+            }
+            *last = Some(fp);
+        }
         self.broadcast(HubToBridge::BotsSnapshot { snapshot: snap });
+    }
+
+    pub fn force_broadcast_snapshot(&self) {
+        *self.last_broadcast_fp.lock().unwrap() = None;
+        self.broadcast_snapshot();
+    }
+
+    pub fn agent_catalog(&self) -> Vec<AgentCatalogEntry> {
+        self.catalog_cache.read().unwrap().clone()
+    }
+
+    pub fn notify_mail_change(&self) {
+        let mut seq = self.mail_notify.0.lock().unwrap();
+        *seq = seq.wrapping_add(1);
+        self.mail_notify.1.notify_all();
+    }
+
+    pub fn wait_for_mail_reply(&self, msg_id: &str, timeout: Duration) -> Result<Option<Value>, String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let seq = *self.mail_notify.0.lock().unwrap();
+            if let Some(reply) = self.engine.db.find_reply_for(msg_id)? {
+                return Ok(Some(serde_json::to_value(reply).unwrap_or(Value::Null)));
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Ok(None);
+            }
+            let rem = (deadline - now).min(Duration::from_secs(5));
+            let guard = self.mail_notify.0.lock().unwrap();
+            if *guard == seq {
+                let _ = self.mail_notify.1.wait_timeout(guard, rem);
+            }
+        }
+    }
+
+    pub fn wait_for_mail_check(
+        &self,
+        to_addr: &str,
+        types: &[String],
+        ack: Option<&str>,
+        limit: usize,
+        timeout: Duration,
+    ) -> Result<Vec<tern_bot_proto::MailMessageSummary>, String> {
+        let deadline = Instant::now() + timeout;
+        let mut pending_ack = ack;
+        loop {
+            let seq = *self.mail_notify.0.lock().unwrap();
+            let msgs = self
+                .engine
+                .db
+                .check_inbox(to_addr, types, pending_ack.take(), limit)?;
+            if !msgs.is_empty() {
+                return Ok(msgs);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Ok(msgs);
+            }
+            let rem = (deadline - now).min(Duration::from_secs(5));
+            let guard = self.mail_notify.0.lock().unwrap();
+            if *guard == seq {
+                let _ = self.mail_notify.1.wait_timeout(guard, rem);
+            }
+        }
     }
 
     pub fn has_bridge_subscriber(&self) -> bool {
@@ -130,8 +277,8 @@ impl Hub {
             .name("tern-bot-catalog".into())
             .spawn(move || {
                 let entries = crate::catalog::discover_agent_catalog();
-                *h.catalog_cache.write().unwrap() = entries;
-                h.broadcast_snapshot();
+                *h.catalog_cache.write().unwrap() = entries.clone();
+                h.broadcast(HubToBridge::AgentCatalog { catalog: entries });
             })
             .ok();
     }
@@ -139,7 +286,9 @@ impl Hub {
     pub fn refresh_catalog_sync(&self) -> Vec<AgentCatalogEntry> {
         let entries = crate::catalog::discover_agent_catalog();
         *self.catalog_cache.write().unwrap() = entries.clone();
-        self.broadcast_snapshot();
+        self.broadcast(HubToBridge::AgentCatalog {
+            catalog: entries.clone(),
+        });
         entries
     }
 
@@ -224,13 +373,13 @@ impl Hub {
         Vec::new()
     }
 
-    fn find_live_bot_pane(
+    fn find_live_bot_pane_state(
         &self,
         host: &str,
         bot_slug: &str,
         preferred_pane_id: Option<u64>,
         bound_chat_panes: &[u64],
-    ) -> Option<u64> {
+    ) -> Option<(u64, LivePaneState)> {
         let local_host = self.engine.local_host_name();
         let fleet = self.fleet.read().unwrap();
         let mut live_map: HashMap<u64, &FleetPane> = HashMap::new();
@@ -241,21 +390,31 @@ impl Hub {
                 }
             }
         }
+        let classify = |p: &FleetPane| {
+            if is_pane_working(p) {
+                LivePaneState::Working
+            } else if is_pane_waiting(p) {
+                LivePaneState::Waiting
+            } else {
+                LivePaneState::Idle
+            }
+        };
         // Priority 1: origin chat's bound pane if still live.
         if let Some(pid) = preferred_pane_id
-            && live_map.contains_key(&pid)
+            && let Some(p) = live_map.get(&pid)
         {
-            return Some(pid);
+            return Some((pid, classify(p)));
         }
         // Priority 2: any other bound chat pane for this bot (preferring non-working).
-        let mut fallback_bound: Option<u64> = None;
+        let mut fallback_bound: Option<(u64, LivePaneState)> = None;
         for &pid in bound_chat_panes {
             if let Some(p) = live_map.get(&pid) {
-                if !is_pane_working(p) {
-                    return Some(pid);
+                let st = classify(p);
+                if st != LivePaneState::Working {
+                    return Some((pid, st));
                 }
                 if fallback_bound.is_none() {
-                    fallback_bound = Some(pid);
+                    fallback_bound = Some((pid, st));
                 }
             }
         }
@@ -263,7 +422,7 @@ impl Hub {
             return fallback_bound;
         }
         // Priority 3: any live agent pane inside a matching bot:<slug> session.
-        let mut best: Option<(u8, u64)> = None;
+        let mut best: Option<(u8, u64, LivePaneState)> = None;
         for s in &fleet.sessions {
             if !session_matches_bot(s, host, bot_slug, &local_host) {
                 continue;
@@ -273,29 +432,372 @@ impl Hub {
                     if !p.is_agent {
                         continue;
                     }
-                    let working = is_pane_working(p);
-                    let score = if p.focused && !working {
+                    let st = classify(p);
+                    let score = if p.focused && st == LivePaneState::Idle {
                         3
-                    } else if is_pane_waiting(p) {
+                    } else if st == LivePaneState::Waiting {
                         2
-                    } else if !working {
+                    } else if st == LivePaneState::Idle {
                         1
                     } else {
                         0
                     };
-                    if best.is_none_or(|(best_score, _)| score > best_score) {
-                        best = Some((score, p.id));
+                    if best.is_none_or(|(best_score, _, _)| score > best_score) {
+                        best = Some((score, p.id, st));
                     }
                 }
             }
         }
-        best.map(|(_, pid)| pid)
+        best.map(|(_, pid, st)| (pid, st))
     }
 
-    fn deliver_item_answer_to_harness(self: &Arc<Self>, host: &str, answer_val: &Value) {
+    fn is_bot_paused(self: &Arc<Self>, host: &str, bot_slug: &str) -> bool {
+        if self.is_local_target(host) {
+            return self
+                .engine
+                .db
+                .get_bot_by_slug(bot_slug)
+                .ok()
+                .flatten()
+                .map(|b| b.paused)
+                .unwrap_or(true);
+        }
+        let cache = self.remote_cache.read().unwrap();
+        cache
+            .values()
+            .find(|c| c.host_name.eq_ignore_ascii_case(host))
+            .and_then(|c| c.bots.iter().find(|b| b.slug.eq_ignore_ascii_case(bot_slug)))
+            .map(|b| b.paused || b.status == BotRunStatus::Paused)
+            .unwrap_or(false)
+    }
+
+    fn is_wake_mail_acked(self: &Arc<Self>, host: &str, mail_id: &str) -> bool {
+        if self.is_local_target(host) {
+            self.engine.db.is_mail_acked(mail_id).unwrap_or(false)
+        } else {
+            false
+        }
+    }
+
+    fn resolve_preferred_chat_pane(
+        &self,
+        host: &str,
+        bot_slug: &str,
+        target_chat_id: Option<&str>,
+    ) -> (Option<String>, Option<u64>) {
+        if self.is_local_target(host) {
+            if let Some(cid) = target_chat_id
+                && let Ok(Some(chat)) = self.engine.db.get_chat(cid)
+            {
+                return (Some(chat.id), chat.tern_pane_id);
+            }
+            if let Ok(Some(bot)) = self.engine.db.get_bot_by_slug(bot_slug)
+                && let Some(hid) = bot.home_chat_id
+                && let Ok(Some(chat)) = self.engine.db.get_chat(&hid)
+            {
+                return (Some(chat.id), chat.tern_pane_id);
+            }
+            return (target_chat_id.map(ToString::to_string), None);
+        }
+        let cache = self.remote_cache.read().unwrap();
+        if let Some(entry) = cache
+            .values()
+            .find(|c| c.host_name.eq_ignore_ascii_case(host))
+            && let Some(bot) = entry
+                .bots
+                .iter()
+                .find(|b| b.slug.eq_ignore_ascii_case(bot_slug))
+        {
+            if let Some(cid) = target_chat_id
+                && let Some(chat) = bot.chats.iter().find(|c| c.id == cid)
+            {
+                return (Some(chat.id.clone()), chat.tern_pane_id);
+            }
+            if let Some(hid) = &bot.home_chat_id
+                && let Some(chat) = bot.chats.iter().find(|c| c.id == *hid)
+            {
+                return (Some(chat.id.clone()), chat.tern_pane_id);
+            }
+        }
+        (target_chat_id.map(ToString::to_string), None)
+    }
+
+    fn enqueue_pending_wake(&self, req: &WakeRequest) {
+        let key = (
+            req.host.to_ascii_lowercase(),
+            req.bot_slug.to_ascii_lowercase(),
+        );
+        let mut map = self.pending_wakes.lock().unwrap();
+        let q = map.entry(key).or_default();
+        if let Some(mid) = &req.mail_id
+            && q.iter().any(|item| item.mail_id.as_deref() == Some(mid.as_str()))
+        {
+            return;
+        }
+        q.push(PendingWakeItem {
+            target_chat_id: req.target_chat_id.clone(),
+            mail_id: req.mail_id.clone(),
+            msg_type: req.msg_type.clone(),
+            body: req.body.clone(),
+            ack_on_push: req.ack_on_push,
+        });
+        if q.len() > MAX_PENDING_WAKES_PER_BOT {
+            let overflow = q.len() - MAX_PENDING_WAKES_PER_BOT;
+            q.drain(0..overflow);
+        }
+    }
+
+    fn mark_wake_delivered(
+        self: &Arc<Self>,
+        host: &str,
+        mail_id: Option<&str>,
+        pane_id: u64,
+        ack: bool,
+    ) {
+        let Some(mid) = mail_id else { return };
+        let tag = format!("pane:{pane_id}");
+        if self.is_local_target(host) {
+            let _ = self.engine.db.mark_mail_delivered(mid, &tag, ack);
+        } else {
+            let _ = self.route_rpc(
+                host,
+                "mail.mark_delivered",
+                json!({
+                    "mail_id": mid,
+                    "delivery_tag": tag,
+                    "ack": ack,
+                }),
+            );
+        }
+    }
+
+    pub fn pending_wake_count(&self, host: &str, bot_slug: &str) -> usize {
+        let key = (host.to_ascii_lowercase(), bot_slug.to_ascii_lowercase());
+        self.pending_wakes
+            .lock()
+            .unwrap()
+            .get(&key)
+            .map(Vec::len)
+            .unwrap_or(0)
+    }
+
+    pub fn deliver_bot_wake(self: &Arc<Self>, req: WakeRequest) -> &'static str {
+        if req.hop_count > MAX_WAKE_HOPS {
+            return "hop_capped";
+        }
+        if self.is_bot_paused(&req.host, &req.bot_slug) {
+            return "skipped_paused";
+        }
+        if let Some(mid) = req.mail_id.as_deref()
+            && self.is_wake_mail_acked(&req.host, mid)
+        {
+            return "skipped_acked";
+        }
+        if !self.has_bridge_subscriber() {
+            return "queued_no_bridge";
+        }
+
+        let (resolved_chat_id, preferred_pid) = self.resolve_preferred_chat_pane(
+            &req.host,
+            &req.bot_slug,
+            req.target_chat_id.as_deref(),
+        );
+        let bound_panes = self.collect_bound_chat_panes(&req.host, &req.bot_slug);
+        if let Some((pid, state)) =
+            self.find_live_bot_pane_state(&req.host, &req.bot_slug, preferred_pid, &bound_panes)
+        {
+            match state {
+                LivePaneState::Working => {
+                    self.enqueue_pending_wake(&req);
+                    return "queued_busy";
+                }
+                LivePaneState::Waiting if req.queue_if_waiting => {
+                    self.enqueue_pending_wake(&req);
+                    return "queued_waiting";
+                }
+                LivePaneState::Idle | LivePaneState::Waiting => {
+                    let chat_ref = resolved_chat_id.as_deref().unwrap_or("");
+                    self.suppress_direct_reply_sync(pid, 15_000);
+                    if self
+                        .push_bot_turn(
+                            &req.bot_slug,
+                            chat_ref,
+                            pid,
+                            &req.body,
+                            self.is_local_target(&req.host),
+                            req.timeout,
+                        )
+                        .is_ok()
+                    {
+                        self.mark_wake_delivered(
+                            &req.host,
+                            req.mail_id.as_deref(),
+                            pid,
+                            req.ack_on_push,
+                        );
+                        return "pushed";
+                    }
+                    if req.policy == WakePolicy::NudgeIfOpen {
+                        return "push_failed";
+                    }
+                }
+            }
+        } else if req.policy == WakePolicy::NudgeIfOpen {
+            return "no_open_pane";
+        }
+
+        // AutoOpen fallback when no live pane exists (or push to stale pane failed).
+        let prep_val = match self.route_rpc(
+            &req.host,
+            "bots.prepare_open_chat",
+            json!({
+                "slug": req.bot_slug,
+                "chat_id": req.target_chat_id,
+                "new_chat": false,
+                "initial_prompt": req.body,
+                "focus": false,
+            }),
+        ) {
+            Ok(v) => v,
+            Err(_) => return "open_failed",
+        };
+        let Ok(mut prep) = serde_json::from_value::<OpenChatPrepared>(prep_val) else {
+            return "open_failed";
+        };
+        if let UiCommandOp::OpenBotChat {
+            existing_pane_id,
+            focus,
+            ..
+        } = &mut prep.op
+        {
+            *existing_pane_id = None;
+            *focus = false;
+        }
+        match self.dispatch_prepared_chat(&req.host, prep) {
+            Ok(Some(pid)) => {
+                self.suppress_direct_reply_sync(pid, 15_000);
+                self.mark_wake_delivered(&req.host, req.mail_id.as_deref(), pid, req.ack_on_push);
+                "opened"
+            }
+            Ok(None) => "opened",
+            Err(_) => "open_failed",
+        }
+    }
+
+    pub fn flush_pending_wakes(self: &Arc<Self>) {
         if !self.has_bridge_subscriber() {
             return;
         }
+        let keys: Vec<(String, String)> = {
+            let map = self.pending_wakes.lock().unwrap();
+            if map.is_empty() {
+                return;
+            }
+            map.keys().cloned().collect()
+        };
+        for key in keys {
+            let (host, bot_slug) = key.clone();
+            if self.is_bot_paused(&host, &bot_slug) {
+                self.pending_wakes.lock().unwrap().remove(&key);
+                continue;
+            }
+            let (resolved_chat_id, preferred_pid) =
+                self.resolve_preferred_chat_pane(&host, &bot_slug, None);
+            let bound_panes = self.collect_bound_chat_panes(&host, &bot_slug);
+            let Some((pid, state)) =
+                self.find_live_bot_pane_state(&host, &bot_slug, preferred_pid, &bound_panes)
+            else {
+                continue;
+            };
+            if state != LivePaneState::Idle {
+                continue;
+            }
+            {
+                let mut flushing = self.flushing_bots.lock().unwrap();
+                if !flushing.insert(key.clone()) {
+                    continue;
+                }
+            }
+            let _guard = FlushGuard {
+                set: &self.flushing_bots,
+                key: key.clone(),
+            };
+            let drained = {
+                let mut map = self.pending_wakes.lock().unwrap();
+                map.remove(&key).unwrap_or_default()
+            };
+            if drained.is_empty() {
+                continue;
+            }
+            // Drop any items that were already acked while queued.
+            let pending: Vec<PendingWakeItem> = drained
+                .into_iter()
+                .filter(|item| {
+                    if let Some(mid) = item.mail_id.as_deref() {
+                        !self.is_wake_mail_acked(&host, mid)
+                    } else {
+                        true
+                    }
+                })
+                .collect();
+            if pending.is_empty() {
+                continue;
+            }
+            let body = if pending.len() == 1 {
+                pending[0].body.clone()
+            } else {
+                let parts: Vec<String> = pending
+                    .iter()
+                    .enumerate()
+                    .map(|(i, item)| format!("[{}/{} · {}]\n{}", i + 1, pending.len(), item.msg_type, item.body))
+                    .collect();
+                format!(
+                    "[Coalesced {} pending wake(s) while you were busy]\n\n{}",
+                    pending.len(),
+                    parts.join("\n\n---\n\n")
+                )
+            };
+            let chat_ref = pending
+                .iter()
+                .find_map(|item| item.target_chat_id.as_deref())
+                .or(resolved_chat_id.as_deref())
+                .unwrap_or("");
+            self.suppress_direct_reply_sync(pid, 15_000);
+            if self
+                .push_bot_turn(
+                    &bot_slug,
+                    chat_ref,
+                    pid,
+                    &body,
+                    self.is_local_target(&host),
+                    Duration::from_secs(6),
+                )
+                .is_ok()
+            {
+                for item in &pending {
+                    self.mark_wake_delivered(
+                        &host,
+                        item.mail_id.as_deref(),
+                        pid,
+                        item.ack_on_push,
+                    );
+                }
+            } else {
+                // Re-queue on transient failure without losing queued items.
+                let mut map = self.pending_wakes.lock().unwrap();
+                let q = map.entry(key).or_default();
+                let mut combined = pending;
+                combined.append(q);
+                if combined.len() > MAX_PENDING_WAKES_PER_BOT {
+                    let overflow = combined.len() - MAX_PENDING_WAKES_PER_BOT;
+                    combined.drain(0..overflow);
+                }
+                *q = combined;
+            }
+        }
+    }
+
+    fn deliver_item_answer_to_harness(self: &Arc<Self>, host: &str, answer_val: &Value) {
         if answer_val
             .get("skip_bot_nudge")
             .and_then(Value::as_bool)
@@ -317,53 +819,27 @@ impl Hub {
         else {
             return;
         };
-        let target_chat_id = answer_val.get("target_chat_id").and_then(Value::as_str);
-
-        let prep_val = match self.route_rpc(
-            host,
-            "bots.prepare_open_chat",
-            json!({
-                "slug": bot_slug,
-                "chat_id": target_chat_id,
-                "new_chat": false,
-                "initial_prompt": turn_body,
-                "focus": false,
-            }),
-        ) {
-            Ok(v) => v,
-            Err(_) => return,
-        };
-        let Ok(mut prep) = serde_json::from_value::<OpenChatPrepared>(prep_val) else {
-            return;
-        };
-
-        let bound_panes = self.collect_bound_chat_panes(host, bot_slug);
-        if let Some(pid) =
-            self.find_live_bot_pane(host, bot_slug, prep.chat.tern_pane_id, &bound_panes)
-            && self
-                .push_bot_turn(
-                    bot_slug,
-                    &prep.chat.id,
-                    pid,
-                    turn_body,
-                    self.is_local_target(host),
-                    Duration::from_secs(10),
-                )
-                .is_ok()
-        {
-            return;
-        }
-
-        if let UiCommandOp::OpenBotChat {
-            existing_pane_id,
-            focus,
-            ..
-        } = &mut prep.op
-        {
-            *existing_pane_id = None;
-            *focus = false;
-        }
-        let _ = self.dispatch_prepared_chat(host, prep);
+        let target_chat_id = answer_val
+            .get("target_chat_id")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let mail_id = answer_val
+            .get("mail_id")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let _ = self.deliver_bot_wake(WakeRequest {
+            host: host.to_string(),
+            bot_slug: bot_slug.to_string(),
+            target_chat_id,
+            mail_id,
+            msg_type: "item_answer".into(),
+            body: turn_body.to_string(),
+            policy: WakePolicy::AutoOpen,
+            ack_on_push: false,
+            queue_if_waiting: false,
+            hop_count: 0,
+            timeout: Duration::from_secs(10),
+        });
     }
 
     pub fn register_transport(&self, host_name: impl Into<String>, transport: Arc<dyn HostTransport>) {
@@ -534,19 +1010,36 @@ impl Hub {
             .unwrap_or(false)
     }
 
-    pub fn apply_fleet_snapshot(&self, snap: FleetSnapshot) {
+    pub fn apply_fleet_snapshot(self: &Arc<Self>, snap: FleetSnapshot) {
         for h in &snap.hosts {
             if h.kind == "local" && !h.name.trim().is_empty() {
                 self.engine.set_local_host_name(&h.name);
             } else if h.kind == "remote" {
                 let kind = classify_host_transport(h);
-                let _ = self.engine.db.upsert_remote_host(
-                    &h.name,
-                    h.address.as_deref(),
-                    Some(h.id),
-                    kind,
-                    &h.state,
-                );
+                let persist_key = RemoteHostPersistKey {
+                    address: h.address.clone(),
+                    tern_host_id: Some(h.id),
+                    transport: kind,
+                    state: h.state.clone(),
+                };
+                let changed = {
+                    let mut last = self.last_persisted_remotes.lock().unwrap();
+                    if last.get(&h.name) == Some(&persist_key) {
+                        false
+                    } else {
+                        last.insert(h.name.clone(), persist_key);
+                        true
+                    }
+                };
+                if changed {
+                    let _ = self.engine.db.upsert_remote_host(
+                        &h.name,
+                        h.address.as_deref(),
+                        Some(h.id),
+                        kind,
+                        &h.state,
+                    );
+                }
                 let mut cache = self.remote_cache.write().unwrap();
                 let entry = cache.entry(h.name.clone()).or_insert_with(|| RemoteHostCache {
                     host_name: h.name.clone(),
@@ -580,11 +1073,22 @@ impl Hub {
         for (pid, working) in agent_panes {
             let _ = self.sync_direct_session_reply_on_pane(pid, working);
         }
+        if !self.pending_wakes.lock().unwrap().is_empty() {
+            self.flush_pending_wakes();
+        }
         self.sync_seq.fetch_add(1, Ordering::Relaxed);
         self.broadcast_snapshot();
     }
 
     pub fn build_bots_snapshot(&self) -> BotsSnapshot {
+        self.build_bots_snapshot_inner(true)
+    }
+
+    pub fn build_bots_snapshot_for_bridge(&self) -> BotsSnapshot {
+        self.build_bots_snapshot_inner(false)
+    }
+
+    fn build_bots_snapshot_inner(&self, include_catalog: bool) -> BotsSnapshot {
         let fleet = self.fleet.read().unwrap().clone();
         let local_name = self.engine.local_host_name();
 
@@ -1069,7 +1573,7 @@ impl Hub {
             .filter(|i| i.status == tern_bot_proto::WorkItemStatus::NeedsYou)
             .count() as u32;
         let needs_you_total = item_needs_you + live_needs_you.len() as u32;
-        let runs = self.engine.db.list_runs(None, None).unwrap_or_default();
+        let runs = self.engine.db.list_runs_compact(None, None).unwrap_or_default();
         let groups = self.engine.db.list_groups().unwrap_or_default();
         let connectors = self
             .engine
@@ -1098,7 +1602,11 @@ impl Hub {
             .db
             .get_automation_defaults()
             .unwrap_or_else(|_| AutomationExecConfig::default_global());
-        let agent_catalog = self.catalog_cache.read().unwrap().clone();
+        let agent_catalog = if include_catalog {
+            self.agent_catalog()
+        } else {
+            Vec::new()
+        };
 
         BotsSnapshot {
             hosts,
@@ -1668,6 +2176,29 @@ impl Hub {
                                 };
                                 let _ = self.engine.db.update_chat_status_by_pane(pid, mapped);
                                 let _ = self.sync_direct_session_reply_on_pane(pid, mapped == "working");
+                                {
+                                    let mut fleet = self.fleet.write().unwrap();
+                                    for s in &mut fleet.sessions {
+                                        for t in &mut s.tabs {
+                                            for p in &mut t.panes {
+                                                if p.id == pid {
+                                                    p.agent_state = Some(st.clone());
+                                                    p.busy = st == "working";
+                                                    p.status = if st == "working" {
+                                                        Some("working".into())
+                                                    } else if st == "waiting_input" {
+                                                        Some("waiting".into())
+                                                    } else {
+                                                        Some("idle".into())
+                                                    };
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if st != "working" && !self.pending_wakes.lock().unwrap().is_empty() {
+                                    self.flush_pending_wakes();
+                                }
                             }
                         }
                         "agent_finished" => {
@@ -1678,6 +2209,23 @@ impl Hub {
                             };
                             let _ = self.engine.db.update_chat_status_by_pane(pid, st);
                             let _ = self.sync_direct_session_reply_on_pane(pid, false);
+                            {
+                                let mut fleet = self.fleet.write().unwrap();
+                                for s in &mut fleet.sessions {
+                                    for t in &mut s.tabs {
+                                        for p in &mut t.panes {
+                                            if p.id == pid {
+                                                p.agent_state = Some("idle".into());
+                                                p.busy = false;
+                                                p.status = Some("idle".into());
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if !self.pending_wakes.lock().unwrap().is_empty() {
+                                self.flush_pending_wakes();
+                            }
                         }
                         "pane_closed" => {
                             let _ = self.engine.db.clear_closed_pane_id(pid);
@@ -1963,7 +2511,7 @@ impl Hub {
                 for name in remote_names {
                     let _ = self.sync_remote_host(&name);
                 }
-                self.broadcast_snapshot();
+                self.force_broadcast_snapshot();
             }
             BridgeToHub::BotAddItem {
                 bot_ref,
@@ -2701,6 +3249,46 @@ impl Hub {
                 }
             }
         }
+        self.notify_mail_change();
+        if let Some(mail) = val.get("mail")
+            && let Some(to_addr) = mail.get("to_addr").and_then(Value::as_str)
+            && let Some(rest) = to_addr.strip_prefix("bot:")
+        {
+            let (host, slug) = rest
+                .split_once('/')
+                .unwrap_or(("local", rest));
+            let mail_id = mail.get("id").and_then(Value::as_str).map(ToString::to_string);
+            let dispatch_id = val
+                .get("dispatch")
+                .and_then(|d| d.get("id"))
+                .and_then(Value::as_str)
+                .unwrap_or("worker");
+            let outcome = params
+                .get("outcome")
+                .and_then(Value::as_str)
+                .unwrap_or("done");
+            let subject = mail
+                .get("subject")
+                .and_then(Value::as_str)
+                .unwrap_or("Worker done");
+            let body = mail.get("body").and_then(Value::as_str).unwrap_or("");
+            let wake_body = format!(
+                "[Worker {dispatch_id} settled ({outcome}): {subject}]\n{body}"
+            );
+            let _ = self.deliver_bot_wake(WakeRequest {
+                host: host.to_string(),
+                bot_slug: slug.to_string(),
+                target_chat_id: None,
+                mail_id,
+                msg_type: "worker_done".into(),
+                body: wake_body,
+                policy: WakePolicy::NudgeIfOpen,
+                ack_on_push: false,
+                queue_if_waiting: true,
+                hop_count: 0,
+                timeout: Duration::from_secs(6),
+            });
+        }
         self.broadcast_snapshot();
         Ok(val)
     }
@@ -2794,6 +3382,114 @@ impl Hub {
             "hub.snapshot" => {
                 let snap = self.build_bots_snapshot();
                 RpcResponse::ok(id, serde_json::to_value(snap).unwrap_or_default())
+            }
+            "hub.status" => {
+                let local_bots = self
+                    .engine
+                    .db
+                    .list_bot_records()
+                    .map(|v| v.len())
+                    .unwrap_or(0);
+                let (remote_bots, remote_needs_you): (usize, usize) = {
+                    let cache = self.remote_cache.read().unwrap();
+                    let bots: usize = cache.values().map(|c| c.bots.len()).sum();
+                    let ny: usize = cache
+                        .values()
+                        .filter(|c| c.online)
+                        .flat_map(|c| c.items.iter())
+                        .filter(|i| i.status == tern_bot_proto::WorkItemStatus::NeedsYou)
+                        .count();
+                    (bots, ny)
+                };
+                let hosts_count = {
+                    let rem_in_fleet = self
+                        .fleet
+                        .read()
+                        .unwrap()
+                        .hosts
+                        .iter()
+                        .filter(|h| h.kind == "remote")
+                        .count();
+                    let db_rem = self
+                        .engine
+                        .db
+                        .list_remote_host_records()
+                        .map(|v| v.len())
+                        .unwrap_or(0);
+                    1 + rem_in_fleet.max(db_rem)
+                };
+                let local_needs_you = self
+                    .engine
+                    .db
+                    .list_items(None, false)
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter(|i| i.status == tern_bot_proto::WorkItemStatus::NeedsYou)
+                            .count()
+                    })
+                    .unwrap_or(0);
+                RpcResponse::ok(
+                    id,
+                    json!({
+                        "daemon_running": true,
+                        "build_id": crate::version::BUILD_ID,
+                        "local_build_id": crate::version::BUILD_ID,
+                        "hosts": hosts_count,
+                        "bots": local_bots + remote_bots,
+                        "needs_you": local_needs_you + remote_needs_you,
+                    }),
+                )
+            }
+            "hub.mail_ask_wait" => {
+                let Some(msg_id) = req.params.get("id").and_then(Value::as_str) else {
+                    return RpcResponse::err(id, "invalid_params", "missing 'id'");
+                };
+                let timeout_ms = req
+                    .params
+                    .get("timeout_ms")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(60_000)
+                    .min(600_000);
+                match self.wait_for_mail_reply(msg_id, Duration::from_millis(timeout_ms)) {
+                    Ok(reply) => RpcResponse::ok(id, json!({ "reply": reply })),
+                    Err(e) => RpcResponse::err(id, "mail_wait_failed", e),
+                }
+            }
+            "hub.mail_wait" => {
+                let Some(to_raw) = req.params.get("to").and_then(Value::as_str) else {
+                    return RpcResponse::err(id, "invalid_params", "missing 'to'");
+                };
+                let to = self.engine.normalize_local_bot_addr(to_raw);
+                let types: Vec<String> = req
+                    .params
+                    .get("types")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(ToString::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let ack = req.params.get("ack").and_then(Value::as_str);
+                let limit = req.params.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
+                let timeout_ms = req
+                    .params
+                    .get("timeout_ms")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(30_000)
+                    .min(600_000);
+                match self.wait_for_mail_check(
+                    &to,
+                    &types,
+                    ack,
+                    limit,
+                    Duration::from_millis(timeout_ms),
+                ) {
+                    Ok(messages) => RpcResponse::ok(id, json!({ "messages": messages })),
+                    Err(e) => RpcResponse::err(id, "mail_wait_failed", e),
+                }
             }
             "hub.models" => {
                 let refresh = req
@@ -2921,21 +3617,58 @@ impl Hub {
                     .unwrap_or("local");
                 let res = self.route_rpc(target_host, "mail.send", req.params.clone());
                 if let Ok(val) = res {
+                    self.notify_mail_change();
                     if nudge
-                        && let Some(did) = to.strip_prefix("dispatch:")
-                        && let Ok(Some(d)) = self.engine.db.get_dispatch(did)
-                        && let Some(pid) = d.tern_pane_id
                         && let Some(body) = req.params.get("body").and_then(Value::as_str)
-                        && self.has_bridge_subscriber()
                     {
-                        let _ = self.execute_ui_command(
-                            UiCommandOp::SendToPane {
-                                pane_id: pid,
-                                text: body.to_string(),
-                                use_agent_ask: false,
-                            },
-                            Duration::from_secs(6),
-                        );
+                        if let Some(did) = to.strip_prefix("dispatch:") {
+                            if let Ok(Some(d)) = self.engine.db.get_dispatch(did)
+                                && let Some(pid) = d.tern_pane_id
+                                && self.has_bridge_subscriber()
+                            {
+                                let _ = self.execute_ui_command(
+                                    UiCommandOp::SendToPane {
+                                        pane_id: pid,
+                                        text: body.to_string(),
+                                        use_agent_ask: false,
+                                    },
+                                    Duration::from_secs(6),
+                                );
+                            }
+                        } else if let Some(rest) = to.strip_prefix("bot:") {
+                            let (b_host, b_slug) = rest
+                                .split_once('/')
+                                .unwrap_or((target_host, rest));
+                            let mail_id = val
+                                .get("mail")
+                                .and_then(|m| m.get("id"))
+                                .and_then(Value::as_str)
+                                .map(ToString::to_string);
+                            let msg_type = req
+                                .params
+                                .get("msg_type")
+                                .and_then(Value::as_str)
+                                .unwrap_or("note")
+                                .to_string();
+                            let target_chat_id = req
+                                .params
+                                .get("to_chat_id")
+                                .and_then(Value::as_str)
+                                .map(ToString::to_string);
+                            let _ = self.deliver_bot_wake(WakeRequest {
+                                host: b_host.to_string(),
+                                bot_slug: b_slug.to_string(),
+                                target_chat_id,
+                                mail_id,
+                                msg_type,
+                                body: body.to_string(),
+                                policy: WakePolicy::AutoOpen,
+                                ack_on_push: true,
+                                queue_if_waiting: true,
+                                hop_count: 0,
+                                timeout: Duration::from_secs(6),
+                            });
+                        }
                     }
                     self.broadcast_snapshot();
                     RpcResponse::ok(id, val)
@@ -3106,8 +3839,44 @@ impl Hub {
                     .unwrap_or(Value::Object(Default::default()));
                 match self.route_rpc(host, inner_method, inner_params) {
                     Ok(v) => {
+                        if matches!(
+                            inner_method,
+                            "mail.send"
+                                | "mail.deliver"
+                                | "mail.reply"
+                                | "items.answer"
+                                | "items.reassign"
+                                | "workers.settle"
+                                | "groups.deliver_mention"
+                        ) {
+                            self.notify_mail_change();
+                        }
                         if inner_method == "items.answer" {
                             self.deliver_item_answer_to_harness(host, &v);
+                        } else if inner_method == "items.reassign"
+                            && v.get("unchanged").and_then(Value::as_bool) != Some(true)
+                            && let (Some(slug), Some(body)) = (
+                                v.get("target_slug").and_then(Value::as_str),
+                                v.get("mail_body").and_then(Value::as_str),
+                            )
+                        {
+                            let mail_id = v
+                                .get("mail_id")
+                                .and_then(Value::as_str)
+                                .map(ToString::to_string);
+                            let _ = self.deliver_bot_wake(WakeRequest {
+                                host: host.to_string(),
+                                bot_slug: slug.to_string(),
+                                target_chat_id: None,
+                                mail_id,
+                                msg_type: "item".into(),
+                                body: body.to_string(),
+                                policy: WakePolicy::NudgeIfOpen,
+                                ack_on_push: true,
+                                queue_if_waiting: true,
+                                hop_count: 0,
+                                timeout: Duration::from_secs(5),
+                            });
                         }
                         let mutating = matches!(
                             inner_method,
@@ -3164,8 +3933,14 @@ impl Hub {
                 }
             }
             _ => {
+                let method = req.method.clone();
                 let resp = self.engine.handle_rpc(req);
                 if resp.ok {
+                    if method.starts_with("mail.")
+                        || matches!(method.as_str(), "items.answer" | "workers.settle" | "groups.deliver_mention")
+                    {
+                        self.notify_mail_change();
+                    }
                     self.broadcast_snapshot();
                 }
                 resp
@@ -3219,6 +3994,15 @@ fn is_pane_waiting(p: &FleetPane) -> bool {
         && (p.status.as_deref() == Some("waiting")
             || p.plan_pending
             || (p.status.is_none() && p.agent_state.as_deref() == Some("waiting_input")))
+}
+
+fn snapshot_fingerprint(snap: &BotsSnapshot) -> u64 {
+    let mut normalized = snap.clone();
+    normalized.generated_at = 0;
+    let bytes = serde_json::to_vec(&normalized).unwrap_or_default();
+    let mut hasher = DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    hasher.finish()
 }
 
 fn effective_waiting_kind(p: &FleetPane) -> String {

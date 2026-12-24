@@ -1038,27 +1038,45 @@ fn run(cli: Cli) -> Result<(), String> {
             Ok(())
         }
         Commands::Status => {
-            let daemon_up = call_daemon_rpc(&paths, "hub.snapshot", json!({})).ok();
-            if let Some(snap) = daemon_up {
-                let bots_count = snap
-                    .get("bots")
-                    .and_then(Value::as_array)
-                    .map(|a| a.len())
-                    .unwrap_or(0);
-                let ny = snap
-                    .get("needs_you_total")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                let hosts = snap
-                    .get("hosts")
-                    .and_then(Value::as_array)
-                    .map(|a| a.len())
-                    .unwrap_or(1);
+            let status_res = call_daemon_rpc(&paths, "hub.status", json!({}));
+            let daemon_up = match status_res {
+                Ok(v) => Some(v),
+                Err(e) if e.contains("unknown_method") => {
+                    call_daemon_rpc(&paths, "hub.snapshot", json!({})).ok().map(|snap| {
+                        let bots_count = snap
+                            .get("bots")
+                            .and_then(Value::as_array)
+                            .map(|a| a.len())
+                            .unwrap_or(0);
+                        let ny = snap
+                            .get("needs_you_total")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0);
+                        let hosts = snap
+                            .get("hosts")
+                            .and_then(Value::as_array)
+                            .map(|a| a.len())
+                            .unwrap_or(1);
+                        json!({
+                            "daemon_running": true,
+                            "local_build_id": snap.get("local_build_id").cloned().unwrap_or(json!(tern_bot::version::BUILD_ID)),
+                            "hosts": hosts,
+                            "bots": bots_count,
+                            "needs_you": ny,
+                        })
+                    })
+                }
+                Err(_) => None,
+            };
+            if let Some(st) = daemon_up {
+                let bots_count = st.get("bots").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let ny = st.get("needs_you").and_then(Value::as_u64).unwrap_or(0);
+                let hosts = st.get("hosts").and_then(Value::as_u64).unwrap_or(1) as usize;
                 let out = json!({
                     "ok": true,
                     "daemon_running": true,
                     "build_id": tern_bot::version::BUILD_ID,
-                    "local_build_id": snap.get("local_build_id").cloned().unwrap_or(json!(tern_bot::version::BUILD_ID)),
+                    "local_build_id": st.get("local_build_id").cloned().unwrap_or(json!(tern_bot::version::BUILD_ID)),
                     "hosts": hosts,
                     "bots": bots_count,
                     "needs_you": ny,
@@ -2119,26 +2137,56 @@ fn run(cli: Cli) -> Result<(), String> {
                                 .collect()
                         })
                         .unwrap_or_default();
-                    let sent = call_host_or_local(
-                        &paths,
-                        "local",
-                        "mail.send",
-                        json!({
-                            "from": from_addr,
-                            "to": to_addr,
-                            "dispatch_id": did,
-                            "msg_type": "question",
-                            "subject": "Question",
-                            "body": question,
-                            "options": opt_vec,
-                            "escalate_item": escalate_item,
-                        }),
-                    )?;
+                    let send_params = json!({
+                        "from": from_addr,
+                        "to": to_addr,
+                        "dispatch_id": did,
+                        "msg_type": "question",
+                        "subject": "Question",
+                        "body": question,
+                        "options": opt_vec,
+                        "escalate_item": escalate_item,
+                    });
+                    let sent = if read_daemon_endpoint(&paths).is_some() {
+                        call_daemon_rpc(&paths, "hub.mail_send", send_params)?
+                    } else {
+                        call_host_or_local(&paths, "local", "mail.send", send_params)?
+                    };
                     sent["mail"]["id"]
                         .as_str()
                         .ok_or_else(|| "missing question message id".to_string())?
                         .to_string()
                 };
+
+                if read_daemon_endpoint(&paths).is_some() {
+                    let wait_timeout =
+                        std::time::Duration::from_millis(timeout_ms.saturating_add(2_000));
+                    match tern_bot::daemon::call_daemon_rpc_with_timeout(
+                        &paths,
+                        "hub.mail_ask_wait",
+                        json!({ "id": msg_id, "timeout_ms": timeout_ms }),
+                        wait_timeout,
+                    ) {
+                        Ok(found) => {
+                            if !found["reply"].is_null() {
+                                let reply_body =
+                                    found["reply"]["body"].as_str().unwrap_or("").to_string();
+                                let out = json!({
+                                    "ok": true,
+                                    "message_id": msg_id,
+                                    "reply": reply_body,
+                                });
+                                print_val(&out, cli.json, || reply_body.clone());
+                                return Ok(());
+                            }
+                            return Err(format!(
+                                "ask_timeout: timed out waiting for reply to '{msg_id}'"
+                            ));
+                        }
+                        Err(e) if !e.contains("unknown_method") => return Err(e),
+                        Err(_) => {}
+                    }
+                }
 
                 let deadline =
                     std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
@@ -2182,6 +2230,31 @@ fn run(cli: Cli) -> Result<(), String> {
                             .collect()
                     })
                     .unwrap_or_default();
+                if wait && read_daemon_endpoint(&paths).is_some() {
+                    let wait_timeout =
+                        std::time::Duration::from_millis(timeout_ms.saturating_add(2_000));
+                    match tern_bot::daemon::call_daemon_rpc_with_timeout(
+                        &paths,
+                        "hub.mail_wait",
+                        json!({
+                            "to": to,
+                            "types": type_vec,
+                            "ack": ack,
+                            "timeout_ms": timeout_ms,
+                        }),
+                        wait_timeout,
+                    ) {
+                        Ok(res) => {
+                            let out = json!({ "ok": true, "messages": res["messages"] });
+                            print_val(&out, cli.json, || {
+                                serde_json::to_string_pretty(&out["messages"]).unwrap_or_default()
+                            });
+                            return Ok(());
+                        }
+                        Err(e) if !e.contains("unknown_method") => return Err(e),
+                        Err(_) => {}
+                    }
+                }
                 let deadline =
                     std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
                 loop {

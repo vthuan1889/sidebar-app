@@ -14,7 +14,7 @@ use crate::db::bots::BotRecord;
 use crate::db::mail::NewMailInput;
 use crate::engine::LocalEngine;
 use crate::home::{assert_bot_home_present, read_home_files};
-use crate::hub::Hub;
+use crate::hub::{Hub, WakePolicy, WakeRequest};
 use crate::paths::{atomic_write_text, now_unix_ms};
 use crate::preamble::{BOT_QUIET_MARKER, MEMORY_INDEX_LINE_CAP, materialize_preamble};
 
@@ -350,6 +350,7 @@ fn run_body(
                 payload_json: None,
                 reply_to_id: None,
             })?;
+            hub.notify_mail_change();
             state.lock().unwrap().look_around_fps.insert(auto.id.clone(), fp);
             dispatch_automation_execution(hub, auto, rec, arun_id, &prompt_body)?;
             Ok(("succeeded".into(), digest))
@@ -373,6 +374,7 @@ fn run_body(
                 payload_json: None,
                 reply_to_id: None,
             })?;
+            hub.notify_mail_change();
             dispatch_automation_execution(hub, auto, rec, arun_id, &body)?;
             Ok(("succeeded".into(), body))
         }
@@ -553,28 +555,33 @@ fn dispatch_automation_execution(
     Ok(())
 }
 
-/// If the bot's chat pane is open in a Tern window, types the message into it too.
-fn nudge_home_pane(hub: &Hub, rec: &BotRecord, new_chat: bool, title: &str, body: &str) {
-    if hub.has_bridge_subscriber()
-        && let Ok(prep) = hub.engine.prepare_open_chat(
-            &rec.slug,
-            rec.home_chat_id.as_deref(),
-            new_chat,
-            Some(title),
-            Some(body.to_string()),
-            false,
-        )
-        && let Some(pid) = prep.chat.tern_pane_id
-    {
-        hub.suppress_direct_reply_sync(pid, 15_000);
-        let _ = hub.push_bot_turn(&rec.slug, &prep.chat.id, pid, body, true, Duration::from_secs(6));
-    }
+/// If the bot's chat pane is open in a Tern window, routes the message through the unified wake engine.
+fn nudge_home_pane(hub: &Arc<Hub>, rec: &BotRecord, _new_chat: bool, _title: &str, body: &str) {
+    let host = if rec.host_name == "local" {
+        hub.engine.local_host_name()
+    } else {
+        rec.host_name.clone()
+    };
+    hub.notify_mail_change();
+    let _ = hub.deliver_bot_wake(WakeRequest {
+        host,
+        bot_slug: rec.slug.clone(),
+        target_chat_id: rec.home_chat_id.clone(),
+        mail_id: None,
+        msg_type: "item".into(),
+        body: body.to_string(),
+        policy: WakePolicy::NudgeIfOpen,
+        ack_on_push: true,
+        queue_if_waiting: true,
+        hop_count: 0,
+        timeout: Duration::from_secs(6),
+    });
 }
 
 /// Check-backs on note-only Waiting items, at most once per `WAITING_CHECK_BACK_TICK_MS`.
 const WAITING_CHECK_BACK_TICK_MS: i64 = 15 * 60 * 1000;
 
-fn run_waiting_check_backs(hub: &Hub, now: i64) {
+fn run_waiting_check_backs(hub: &Arc<Hub>, now: i64) {
     let Ok(checked) = hub.engine.db.run_waiting_check_backs(now) else {
         return;
     };

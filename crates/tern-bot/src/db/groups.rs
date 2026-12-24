@@ -207,25 +207,109 @@ impl Db {
     }
 
     pub fn list_groups(&self) -> Result<Vec<BotGroupSummary>, String> {
-        let ids: Vec<String> = {
-            let conn = self.conn();
+        let conn = self.conn();
+        let mut groups = {
             let mut stmt = conn
-                .prepare("SELECT id FROM bot_groups ORDER BY created_at DESC")
+                .prepare("SELECT id, name, host_name, created_at FROM bot_groups ORDER BY created_at DESC")
                 .map_err(|e| format!("prepare list groups failed: {e}"))?;
             let rows = stmt
-                .query_map([], |r| r.get(0))
+                .query_map([], |r| {
+                    Ok(BotGroupSummary {
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                        host_name: r.get(2)?,
+                        created_at: r.get(3)?,
+                        members: Vec::new(),
+                        messages: Vec::new(),
+                    })
+                })
                 .map_err(|e| format!("query list groups failed: {e}"))?;
             let mut out = Vec::new();
             for r in rows {
-                out.push(r.map_err(|e| format!("read group id: {e}"))?);
+                out.push(r.map_err(|e| format!("read group row: {e}"))?);
             }
             out
         };
-        let mut groups = Vec::with_capacity(ids.len());
-        for id in ids {
-            if let Some(g) = self.get_group(&id)? {
-                groups.push(g);
+        if groups.is_empty() {
+            return Ok(groups);
+        }
+        let mut members_by_group: std::collections::HashMap<String, Vec<BotGroupMemberSummary>> =
+            std::collections::HashMap::new();
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT group_id, host_name, bot_slug, bot_name, is_remote, joined_after_seq
+                     FROM bot_group_members
+                     ORDER BY is_remote ASC, bot_name ASC",
+                )
+                .map_err(|e| format!("prepare bulk group members failed: {e}"))?;
+            let rows = stmt
+                .query_map([], |r| {
+                    let rem: i64 = r.get(4)?;
+                    Ok(BotGroupMemberSummary {
+                        group_id: r.get(0)?,
+                        host_name: r.get(1)?,
+                        bot_slug: r.get(2)?,
+                        bot_name: r.get(3)?,
+                        is_remote: rem != 0,
+                        joined_after_seq: r.get(5)?,
+                    })
+                })
+                .map_err(|e| format!("query bulk group members failed: {e}"))?;
+            for r in rows {
+                let m = r.map_err(|e| format!("read bulk group member: {e}"))?;
+                members_by_group.entry(m.group_id.clone()).or_default().push(m);
             }
+        }
+        let mut msgs_by_group: std::collections::HashMap<String, Vec<BotGroupMessageSummary>> =
+            std::collections::HashMap::new();
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, group_id, seq, author_kind, author_ref, text, mentions_json, remote_asks_json, created_at
+                     FROM (
+                         SELECT id, group_id, seq, author_kind, author_ref, text, mentions_json, remote_asks_json, created_at,
+                                ROW_NUMBER() OVER (PARTITION BY group_id ORDER BY seq DESC) AS rn
+                         FROM bot_group_messages
+                     )
+                     WHERE rn <= 40
+                     ORDER BY group_id ASC, seq ASC",
+                )
+                .map_err(|e| format!("prepare bulk group messages failed: {e}"))?;
+            let rows = stmt
+                .query_map([], |r| {
+                    let m_raw: Option<String> = r.get(6)?;
+                    let meta_raw: Option<String> = r.get(7)?;
+                    let mentions: Vec<String> = m_raw
+                        .as_deref()
+                        .and_then(|s| serde_json::from_str(s).ok())
+                        .unwrap_or_default();
+                    let handoff_depth: u32 = meta_raw
+                        .as_deref()
+                        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                        .and_then(|v| v.get("handoff_depth").and_then(Value::as_u64))
+                        .unwrap_or(0) as u32;
+                    Ok(BotGroupMessageSummary {
+                        id: r.get(0)?,
+                        group_id: r.get(1)?,
+                        seq: r.get(2)?,
+                        author_kind: r.get(3)?,
+                        author_ref: r.get(4)?,
+                        text: r.get(5)?,
+                        mentions,
+                        handoff_depth,
+                        created_at: r.get(8)?,
+                    })
+                })
+                .map_err(|e| format!("query bulk group messages failed: {e}"))?;
+            for r in rows {
+                let msg = r.map_err(|e| format!("read bulk group message: {e}"))?;
+                msgs_by_group.entry(msg.group_id.clone()).or_default().push(msg);
+            }
+        }
+        for g in &mut groups {
+            g.members = members_by_group.remove(&g.id).unwrap_or_default();
+            g.messages = msgs_by_group.remove(&g.id).unwrap_or_default();
         }
         Ok(groups)
     }

@@ -115,12 +115,18 @@ impl Db {
         let base = "SELECT a.id, a.bot_id, b.host_name || '/' || b.slug, b.name, a.name, a.enabled,
                            a.trigger_kind, a.trigger_spec_json, a.target_chat_mode, a.prompt,
                            a.linked_item_id, a.next_run_at, a.expires_at, a.last_run_at,
-                           (SELECT status FROM automation_runs ar WHERE ar.automation_id=a.id ORDER BY ar.started_at DESC, ar.rowid DESC LIMIT 1),
-                           (SELECT summary FROM automation_runs ar WHERE ar.automation_id=a.id ORDER BY ar.started_at DESC, ar.rowid DESC LIMIT 1),
-                           a.exec_config_json,
-                           (SELECT chat_id FROM automation_runs ar WHERE ar.automation_id=a.id ORDER BY ar.started_at DESC, ar.rowid DESC LIMIT 1),
-                           (SELECT orch_run_id FROM automation_runs ar WHERE ar.automation_id=a.id ORDER BY ar.started_at DESC, ar.rowid DESC LIMIT 1)
-                    FROM automations a JOIN bots b ON b.id = a.bot_id";
+                           lr.status, lr.summary, a.exec_config_json, lr.chat_id, lr.orch_run_id
+                    FROM automations a
+                    JOIN bots b ON b.id = a.bot_id
+                    LEFT JOIN (
+                        SELECT automation_id, status, summary, chat_id, orch_run_id
+                        FROM (
+                            SELECT automation_id, status, summary, chat_id, orch_run_id,
+                                   ROW_NUMBER() OVER (PARTITION BY automation_id ORDER BY started_at DESC, rowid DESC) AS rn
+                            FROM automation_runs
+                        )
+                        WHERE rn = 1
+                    ) lr ON lr.automation_id = a.id";
         let mut out = Vec::new();
         if let Some(slug) = bot_slug {
             let mut stmt = conn

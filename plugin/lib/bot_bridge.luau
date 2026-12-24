@@ -15,6 +15,7 @@ local bot_child: Child? = nil
 local bot_restart_timestamps: { number } = {}
 local last_fleet_fp = ""
 local last_bots_snapshot: any = nil
+local last_agent_catalog: any = nil
 local home_files_cache: { [string]: { soul: string, memory: string, updated_at: number } } = {}
 local bot_launched_panes: { [number]: boolean } = {}
 local pending_open_agents: { [string]: { agent: string, expires: number } } = {}
@@ -860,6 +861,50 @@ local function serve_bot_ui_command(cx: WindowCx, cmd: { [string]: any })
 		else
 			ack_bot_ui(cmd_id, false, nil, nil, nil, "missing pane_id")
 		end
+	elseif kind == "remote_rpc_via_host_send" then
+		local host = tostring(op.host or "")
+		local method = tostring(op.method or "")
+		local timeout_ms = tonumber(op.timeout_ms) or 15000
+		if host == "" or method == "" then
+			ack_bot_ui(cmd_id, false, nil, nil, nil, "missing host or method")
+			return
+		end
+		local ok_s, awaitable = pcall(function()
+			return cx.hosts:send(host, {
+				kind = "tern_bot_rpc",
+				method = method,
+				params_b64 = if type(op.params_b64) == "string" then op.params_b64 else "",
+				remote_bin = if type(op.remote_bin) == "string" and op.remote_bin ~= "" then op.remote_bin else nil,
+				timeout_ms = timeout_ms,
+			}, { timeout_ms = timeout_ms })
+		end)
+		if not ok_s or not awaitable then
+			ack_bot_ui(cmd_id, false, nil, nil, nil, "host_send_failed: " .. tostring(awaitable))
+			return
+		end
+		awaitable:next(function(resp: any, err: string?, _scx: WindowCx?)
+			if err then
+				ack_bot_ui(cmd_id, false, nil, nil, nil, tostring(err))
+				return
+			end
+			if type(resp) == "table" then
+				local stdout = if type(resp.stdout) == "string" then resp.stdout else ""
+				local stderr = if type(resp.stderr) == "string" then resp.stderr else ""
+				if resp.ok == true and stdout ~= "" then
+					ack_bot_ui(cmd_id, true, nil, nil, stdout, nil)
+				else
+					local msg = if type(resp.error) == "string" and resp.error ~= ""
+						then resp.error
+						elseif stderr ~= "" then stderr
+						else "remote_rpc_failed"
+					ack_bot_ui(cmd_id, false, nil, nil, stdout, msg)
+				end
+			elseif type(resp) == "string" and resp ~= "" then
+				ack_bot_ui(cmd_id, true, nil, nil, resp, nil)
+			else
+				ack_bot_ui(cmd_id, false, nil, nil, nil, "empty_host_send_response")
+			end
+		end)
 	elseif kind == "remote_exec_via_tern_pane" then
 		local host = tostring(op.host or "")
 		local command = tostring(op.command or "")
@@ -938,8 +983,22 @@ end
 
 local function handle_msg(msg: { [string]: any }, cx: WindowCx)
 	local kind = msg.type
-	if kind == "bots_snapshot" then
-		last_bots_snapshot = msg.snapshot
+	if kind == "agent_catalog" then
+		last_agent_catalog = msg.catalog
+		if type(last_bots_snapshot) == "table" then
+			last_bots_snapshot.agent_catalog = last_agent_catalog
+			if on_bots_cb then
+				on_bots_cb(cx, last_bots_snapshot)
+			end
+		end
+	elseif kind == "bots_snapshot" then
+		local snap = msg.snapshot
+		if type(snap) == "table" then
+			if (snap.agent_catalog == nil or #snap.agent_catalog == 0) and type(last_agent_catalog) == "table" then
+				snap.agent_catalog = last_agent_catalog
+			end
+		end
+		last_bots_snapshot = snap
 		if on_bots_cb then
 			on_bots_cb(cx, last_bots_snapshot)
 		end
@@ -1039,6 +1098,7 @@ end
 function M.stop()
 	unloading = true
 	last_bots_snapshot = nil
+	last_agent_catalog = nil
 	home_files_cache = {}
 	bot_launched_panes = {}
 	pending_open_agents = {}

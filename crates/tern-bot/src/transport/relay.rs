@@ -101,6 +101,24 @@ impl HostTransport for TernRelayTransport {
     }
 
     fn call(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, String> {
+        let raw_params = serde_json::to_vec(&params).map_err(|e| format!("encode params: {e}"))?;
+        let params_b64 = base64_encode(&raw_params);
+
+        // Prefer native Tern `cx.hosts:send` -> host `tern.on("message", ...)` RPC without spawning a pane.
+        let native_op = UiCommandOp::RemoteRpcViaHostSend {
+            host: self.host_name.clone(),
+            method: method.to_string(),
+            params_b64,
+            remote_bin: self.remote_bin.clone(),
+            timeout_ms: Some(timeout.as_millis() as u64),
+        };
+        if let Ok(Some(text)) = (self.exec)(native_op, timeout)
+            && let Ok(resp) = extract_framed_rpc_response(&text)
+        {
+            return unwrap_rpc_response(resp);
+        }
+
+        // Seamless fallback to legacy pane-based relay exec when remote plugin/host doesn't answer.
         let cmd =
             build_relay_rpc_command_with_bin(method, &params, self.remote_bin.as_deref())?;
         let raw = (self.exec)(
@@ -114,14 +132,18 @@ impl HostTransport for TernRelayTransport {
         )?;
         let text = raw.unwrap_or_default();
         let resp = extract_framed_rpc_response(&text)?;
-        if resp.ok {
-            Ok(resp.result.unwrap_or(Value::Null))
-        } else {
-            let err = resp.error.unwrap_or(tern_bot_proto::RpcError {
-                code: "relay_remote_error".into(),
-                message: "unknown relay error".into(),
-            });
-            Err(format!("{}: {}", err.code, err.message))
-        }
+        unwrap_rpc_response(resp)
+    }
+}
+
+fn unwrap_rpc_response(resp: RpcResponse) -> Result<Value, String> {
+    if resp.ok {
+        Ok(resp.result.unwrap_or(Value::Null))
+    } else {
+        let err = resp.error.unwrap_or(tern_bot_proto::RpcError {
+            code: "relay_remote_error".into(),
+            message: "unknown relay error".into(),
+        });
+        Err(format!("{}: {}", err.code, err.message))
     }
 }

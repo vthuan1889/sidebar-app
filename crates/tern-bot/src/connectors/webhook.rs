@@ -73,7 +73,7 @@ pub fn bind_webhook_listener(config: &Value) -> Result<(TcpListener, SocketAddr)
 
 pub fn handle_webhook_http_connection(
     mut stream: TcpStream,
-    hub: &Hub,
+    hub: &Arc<Hub>,
     rec: &ConnectorRecord,
 ) -> Result<(), String> {
     stream.set_nonblocking(false).ok();

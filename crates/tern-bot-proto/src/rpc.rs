@@ -39,7 +39,7 @@ pub struct BotsSnapshot {
     pub daemon_connected: bool,
     #[serde(default)]
     pub automation_defaults: AutomationExecConfig,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub agent_catalog: Vec<AgentCatalogEntry>,
     #[serde(default)]
     pub local_build_id: Option<String>,
@@ -122,6 +122,15 @@ pub enum UiCommandOp {
         command: String,
         #[serde(default)]
         cwd: Option<String>,
+        #[serde(default)]
+        timeout_ms: Option<u64>,
+    },
+    RemoteRpcViaHostSend {
+        host: String,
+        method: String,
+        params_b64: String,
+        #[serde(default)]
+        remote_bin: Option<String>,
         #[serde(default)]
         timeout_ms: Option<u64>,
     },
@@ -340,6 +349,9 @@ pub enum BridgeToHub {
 pub enum HubToBridge {
     BotsSnapshot {
         snapshot: BotsSnapshot,
+    },
+    AgentCatalog {
+        catalog: Vec<AgentCatalogEntry>,
     },
     BotHomeFiles {
         bot_ref: String,

@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use tern_bot_proto::{BotGroupMemberSummary, BotGroupMessageSummary};
 
 use crate::db::mail::NewMailInput;
-use crate::hub::Hub;
+use crate::hub::{Hub, WakePolicy, WakeRequest};
 
 pub const MAX_GROUP_HANDOFFS: u32 = 4;
 
@@ -348,7 +348,37 @@ pub fn post_group_message(
                 "seq": msg.seq,
             });
             match hub.route_rpc(&target.host_name, "groups.deliver_mention", payload) {
-                Ok(_) => delivered_to.push(full_ref),
+                Ok(resp) => {
+                    hub.notify_mail_change();
+                    let mail_id = resp
+                        .get("mail_id")
+                        .or_else(|| resp.get("mail").and_then(|m| m.get("id")))
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string);
+                    let full_target_ref = format!("{}/{}", target.host_name, target.bot_slug);
+                    let body = group_mention_body(
+                        &grp.name,
+                        &grp.id,
+                        author_ref,
+                        next_depth as u64,
+                        text,
+                        &full_target_ref,
+                    );
+                    let _ = hub.deliver_bot_wake(WakeRequest {
+                        host: target.host_name.clone(),
+                        bot_slug: target.bot_slug.clone(),
+                        target_chat_id: None,
+                        mail_id,
+                        msg_type: "group_mention".into(),
+                        body,
+                        policy: WakePolicy::AutoOpen,
+                        ack_on_push: true,
+                        queue_if_waiting: true,
+                        hop_count: next_depth,
+                        timeout: Duration::from_secs(5),
+                    });
+                    delivered_to.push(full_ref);
+                }
                 Err(err) => {
                     delivery_errors.push(format!("{full_ref}: {err}"));
                 }
@@ -365,7 +395,7 @@ pub fn post_group_message(
     })
 }
 
-pub fn handle_local_group_mention(hub: &Hub, params: &Value) -> Result<Value, String> {
+pub fn handle_local_group_mention(hub: &Arc<Hub>, params: &Value) -> Result<Value, String> {
     let group_id = params
         .get("group_id")
         .and_then(Value::as_str)
@@ -411,15 +441,22 @@ pub fn handle_local_group_mention(hub: &Hub, params: &Value) -> Result<Value, St
         payload_json: Some(params.to_string()),
         reply_to_id: None,
     })?;
+    hub.notify_mail_change();
 
-    if hub.has_bridge_subscriber()
-        && let Some(cid) = &rec.home_chat_id
-        && let Ok(Some(chat)) = hub.engine.db.get_chat(cid)
-        && let Some(pid) = chat.tern_pane_id
-    {
-        hub.suppress_direct_reply_sync(pid, 15_000);
-        let _ = hub.push_bot_turn(&rec.slug, cid, pid, &body, true, Duration::from_secs(5));
-    }
+    let host = hub.engine.local_host_name();
+    let _ = hub.deliver_bot_wake(WakeRequest {
+        host,
+        bot_slug: rec.slug,
+        target_chat_id: rec.home_chat_id,
+        mail_id: Some(mail.id.clone()),
+        msg_type: "group_mention".into(),
+        body,
+        policy: WakePolicy::AutoOpen,
+        ack_on_push: true,
+        queue_if_waiting: true,
+        hop_count: next_depth as u32,
+        timeout: Duration::from_secs(5),
+    });
 
-    Ok(json!({ "ok": true, "mail_id": mail.id }))
+    Ok(json!({ "ok": true, "mail_id": mail.id, "mail": mail }))
 }

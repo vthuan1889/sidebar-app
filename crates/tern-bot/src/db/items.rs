@@ -183,10 +183,61 @@ impl Db {
             }
         }
         drop(stmt);
-        drop(conn);
+        if out.is_empty() {
+            return Ok(out);
+        }
+        // Bulk load links and latest unanswered ask for all matching items.
+        let mut links_by_item: std::collections::HashMap<i64, Vec<WorkItemLink>> =
+            std::collections::HashMap::new();
+        let mut asks_by_item: std::collections::HashMap<i64, NeedsYouAsk> =
+            std::collections::HashMap::new();
+        {
+            let mut lstmt = conn
+                .prepare("SELECT item_id, kind, ref_value, meta_json FROM item_links ORDER BY created_at ASC")
+                .map_err(|e| format!("prepare bulk item links failed: {e}"))?;
+            let lrows = lstmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        WorkItemLink {
+                            kind: r.get(1)?,
+                            ref_value: r.get(2)?,
+                            label: r.get(3)?,
+                        },
+                    ))
+                })
+                .map_err(|e| format!("query bulk item links failed: {e}"))?;
+            for r in lrows {
+                let (iid, lnk) = r.map_err(|e| format!("read bulk item link: {e}"))?;
+                links_by_item.entry(iid).or_default().push(lnk);
+            }
+            drop(lstmt);
+
+            let mut astmt = conn
+                .prepare(
+                    "SELECT item_id, ask_json
+                     FROM (
+                         SELECT item_id, ask_json,
+                                ROW_NUMBER() OVER (PARTITION BY item_id ORDER BY created_at DESC, rowid DESC) AS rn
+                         FROM item_comments
+                         WHERE ask_json IS NOT NULL AND answered_at IS NULL
+                     )
+                     WHERE rn = 1",
+                )
+                .map_err(|e| format!("prepare bulk pending asks failed: {e}"))?;
+            let arows = astmt
+                .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+                .map_err(|e| format!("query bulk pending asks failed: {e}"))?;
+            for r in arows {
+                let (iid, raw) = r.map_err(|e| format!("read bulk pending ask: {e}"))?;
+                if let Ok(ask) = serde_json::from_str::<NeedsYouAsk>(&raw) {
+                    asks_by_item.insert(iid, ask);
+                }
+            }
+        }
         for item in &mut out {
-            item.links = self.list_item_links(item.id)?;
-            item.pending_ask = self.pending_ask_for_item(item.id)?;
+            item.links = links_by_item.remove(&item.id).unwrap_or_default();
+            item.pending_ask = asks_by_item.remove(&item.id);
         }
         Ok(out)
     }
@@ -308,21 +359,6 @@ impl Db {
             out.push(r.map_err(|e| format!("read comment row: {e}"))?);
         }
         Ok(out)
-    }
-
-    fn pending_ask_for_item(&self, item_id: i64) -> Result<Option<NeedsYouAsk>, String> {
-        let conn = self.conn();
-        let raw: Option<String> = conn
-            .query_row(
-                "SELECT ask_json FROM item_comments
-                 WHERE item_id = ?1 AND ask_json IS NOT NULL AND answered_at IS NULL
-                 ORDER BY created_at DESC LIMIT 1",
-                [item_id],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(|e| format!("query pending ask failed: {e}"))?;
-        Ok(raw.and_then(|s| serde_json::from_str::<NeedsYouAsk>(&s).ok()))
     }
 
     pub fn update_item(&self, mut inp: UpdateItemInput) -> Result<WorkItemSummary, String> {

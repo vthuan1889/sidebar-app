@@ -486,11 +486,112 @@ impl Db {
 
     pub fn list_bots_summary(&self) -> Result<Vec<BotSummary>, String> {
         let records = self.list_bot_records()?;
+        if records.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut chats_by_bot: std::collections::HashMap<String, Vec<BotChatSummary>> =
+            std::collections::HashMap::new();
+        let mut workers_by_bot: std::collections::HashMap<String, Vec<BotWorkerSummary>> =
+            std::collections::HashMap::new();
+        let mut item_counts_by_bot: std::collections::HashMap<String, (u32, u32)> =
+            std::collections::HashMap::new();
+        {
+            let conn = self.conn();
+            // Bulk chats query (all non-closed chats, preserving per-bot sort order).
+            let mut cstmt = conn
+                .prepare(
+                    "SELECT id, bot_id, kind, title, tern_session_name, tern_pane_id, agent, status,
+                            last_ask, last_answer, updated_at
+                     FROM bot_chats
+                     WHERE status != 'closed'
+                     ORDER BY CASE WHEN kind='home' THEN 0 ELSE 1 END, updated_at DESC",
+                )
+                .map_err(|e| format!("prepare bulk chats failed: {e}"))?;
+            let crows = cstmt
+                .query_map([], row_to_chat_summary)
+                .map_err(|e| format!("query bulk chats failed: {e}"))?;
+            for r in crows {
+                let c = r.map_err(|e| format!("read bulk chat row failed: {e}"))?;
+                chats_by_bot.entry(c.bot_id.clone()).or_default().push(c);
+            }
+            drop(cstmt);
+
+            // Bulk workers query (top 30 dispatches per bot).
+            let mut wstmt = conn
+                .prepare(
+                    "SELECT bot_id, id, task_id, title, target_host, agent, status,
+                            tern_session_name, tern_pane_id, git_branch, progress_note, started_at
+                     FROM (
+                         SELECT r.bot_id AS bot_id,
+                                d.id, d.task_id, t.title, d.target_host, d.agent, d.status,
+                                d.tern_session_name, d.tern_pane_id, d.git_branch, d.progress_note, d.started_at,
+                                ROW_NUMBER() OVER (PARTITION BY r.bot_id ORDER BY d.started_at DESC) AS rn
+                         FROM dispatches d
+                         JOIN tasks t ON t.id = d.task_id
+                         JOIN runs r ON r.id = d.run_id
+                     )
+                     WHERE rn <= 30
+                     ORDER BY started_at DESC",
+                )
+                .map_err(|e| format!("prepare bulk workers failed: {e}"))?;
+            let wrows = wstmt
+                .query_map([], |r| {
+                    let bot_id: String = r.get(0)?;
+                    let pid: Option<i64> = r.get(8)?;
+                    Ok((
+                        bot_id,
+                        BotWorkerSummary {
+                            dispatch_id: r.get(1)?,
+                            task_id: r.get(2)?,
+                            title: r.get(3)?,
+                            host_name: r.get(4)?,
+                            agent: r.get(5)?,
+                            status: r.get(6)?,
+                            tern_session_name: r.get(7)?,
+                            tern_pane_id: pid.and_then(|v| u64::try_from(v).ok()),
+                            worktree_branch: r.get(9)?,
+                            progress_note: r.get(10)?,
+                            started_at: r.get(11)?,
+                        },
+                    ))
+                })
+                .map_err(|e| format!("query bulk workers failed: {e}"))?;
+            for r in wrows {
+                let (bid, w) = r.map_err(|e| format!("read bulk worker row failed: {e}"))?;
+                workers_by_bot.entry(bid).or_default().push(w);
+            }
+            drop(wstmt);
+
+            // Bulk item counts per bot.
+            let mut istmt = conn
+                .prepare(
+                    "SELECT owner_bot_id,
+                            SUM(CASE WHEN status = 'needs_you' THEN 1 ELSE 0 END),
+                            SUM(CASE WHEN status NOT IN ('done','canceled') THEN 1 ELSE 0 END)
+                     FROM work_items
+                     GROUP BY owner_bot_id",
+                )
+                .map_err(|e| format!("prepare bulk item counts failed: {e}"))?;
+            let irows = istmt
+                .query_map([], |r| {
+                    let bid: String = r.get(0)?;
+                    let ny: i64 = r.get(1)?;
+                    let open: i64 = r.get(2)?;
+                    Ok((bid, (ny.max(0) as u32, open.max(0) as u32)))
+                })
+                .map_err(|e| format!("query bulk item counts failed: {e}"))?;
+            for r in irows {
+                let (bid, counts) = r.map_err(|e| format!("read bulk item count row failed: {e}"))?;
+                item_counts_by_bot.insert(bid, counts);
+            }
+        }
+
         let mut out = Vec::with_capacity(records.len());
         for rec in records {
-            let chats = self.list_chats(&rec.id, false)?;
-            let workers = self.list_bot_workers(&rec.id)?;
-            let (needs_you_count, open_items_count) = self.count_bot_items(&rec.id)?;
+            let chats = chats_by_bot.remove(&rec.id).unwrap_or_default();
+            let workers = workers_by_bot.remove(&rec.id).unwrap_or_default();
+            let (needs_you_count, open_items_count) =
+                item_counts_by_bot.remove(&rec.id).unwrap_or((0, 0));
             let any_chat_working = chats.iter().any(|c| c.status == "working");
             let any_chat_waiting = chats.iter().any(|c| c.status == "waiting");
             let any_worker_working = workers.iter().any(|w| {

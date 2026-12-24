@@ -875,6 +875,54 @@ poll_host_status()
 schedule_status_poll()
 
 -- ---------------------------------------------------------------------------
+-- Native host RPC handler for `cx.hosts:send` relay transport (no pane spawn)
+-- ---------------------------------------------------------------------------
+tern.on("message", function(ev: HostMessage, _cx: EffectCx): any
+	local data = ev.data
+	if type(data) ~= "table" then
+		return nil
+	end
+	if data.kind == "tern_bot_ping" then
+		return {
+			ok = true,
+			protocol = 1,
+			os = tern.runtime.os,
+			arch = tern.runtime.arch,
+		}
+	end
+	if data.kind == "tern_bot_rpc" then
+		local method = data.method
+		if type(method) ~= "string" or method == "" then
+			return { ok = false, error = "invalid_params: missing method" }
+		end
+		local bin = if type(data.remote_bin) == "string" and data.remote_bin ~= ""
+			then data.remote_bin
+			else (resolve_bot_exe() or BOT_APP_NAME)
+		local argv: { string } = { bin, "rpc", "--framed", "--method", method }
+		if type(data.params_b64) == "string" and data.params_b64 ~= "" then
+			table.insert(argv, "--params-b64")
+			table.insert(argv, data.params_b64)
+		end
+		local timeout_ms = tonumber(data.timeout_ms) or 15000
+		local ok_run, run_err = pcall(function()
+			tern.process.run(argv, { timeout_ms = timeout_ms }, function(res: ProcessResult)
+				ev:reply({
+					ok = res.status == 0,
+					status = res.status,
+					stdout = res.stdout or "",
+					stderr = res.stderr or "",
+				})
+			end)
+		end)
+		if not ok_run then
+			ev:reply({ ok = false, error = tostring(run_err) })
+		end
+		return nil
+	end
+	return nil
+end)
+
+-- ---------------------------------------------------------------------------
 -- Command lens: pretty JSON summary for tern-bot CLI commands
 -- ---------------------------------------------------------------------------
 type BotLensState = {

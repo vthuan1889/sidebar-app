@@ -15,7 +15,7 @@ use tern_bot_proto::{AskOption, NeedsYouAsk, WorkItemStatus};
 use crate::db::connectors::ConnectorRecord;
 use crate::db::items::{NewItemInput, UpdateItemInput};
 use crate::db::mail::NewMailInput;
-use crate::hub::Hub;
+use crate::hub::{Hub, WakePolicy, WakeRequest};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExternalDispatchOutcome {
@@ -25,7 +25,7 @@ pub enum ExternalDispatchOutcome {
 }
 
 pub fn handle_incoming_external_message(
-    hub: &Hub,
+    hub: &Arc<Hub>,
     bot_id: &str,
     bot_ref: &str,
     source: &str,
@@ -160,14 +160,26 @@ pub fn handle_incoming_external_message(
         reply_to_id: None,
     })?;
 
-    if hub.has_bridge_subscriber()
-        && let Some(rec) = &rec
-        && let Some(cid) = chat_id
-        && let Ok(Some(chat)) = hub.engine.db.get_chat(&cid)
-        && let Some(pid) = chat.tern_pane_id
-    {
-        hub.suppress_direct_reply_sync(pid, 15_000);
-        let _ = hub.push_bot_turn(&rec.slug, &cid, pid, &safe_body, true, Duration::from_secs(5));
+    hub.notify_mail_change();
+    if let Some(rec) = &rec {
+        let host = if rec.host_name == "local" {
+            hub.engine.local_host_name()
+        } else {
+            rec.host_name.clone()
+        };
+        let _ = hub.deliver_bot_wake(WakeRequest {
+            host,
+            bot_slug: rec.slug.clone(),
+            target_chat_id: chat_id,
+            mail_id: Some(mail.id.clone()),
+            msg_type: "external_message".into(),
+            body: safe_body,
+            policy: WakePolicy::NudgeIfOpen,
+            ack_on_push: true,
+            queue_if_waiting: true,
+            hop_count: 0,
+            timeout: Duration::from_secs(5),
+        });
     }
 
     hub.broadcast_snapshot();

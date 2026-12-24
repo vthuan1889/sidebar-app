@@ -39,13 +39,162 @@ local function host_choices(bots_data: any): { any }
 				name = name,
 				kind = tostring(h.host_kind or "local"),
 				enabled = h.enabled ~= false,
+				online = h.online == true,
 			})
 		end
 	end
 	if #out == 0 then
-		table.insert(out, { name = "local", kind = "local", enabled = true })
+		table.insert(out, { name = "local", kind = "local", enabled = true, online = true })
 	end
 	return out
+end
+
+local function pick_default_host(choices: { any }): string
+	for _, h in ipairs(choices) do
+		if h.kind == "local" and h.enabled and h.online then
+			return h.name
+		end
+	end
+	for _, h in ipairs(choices) do
+		if h.enabled and h.online then
+			return h.name
+		end
+	end
+	return choices[1].name
+end
+
+local function host_status_dot_cls(h: any): string
+	if h.host_kind == "remote" and h.enabled == false then
+		return "sb-host-dot off"
+	end
+	local ist = string.lower(tostring(h.install_state or "disabled"))
+	if ist == "error" or (h.online ~= true and h.enabled ~= false) then
+		return "sb-host-dot err"
+	end
+	if ist == "installing" or ist == "updating" or ist == "outdated" or h.update_available == true then
+		return "sb-host-dot warn"
+	end
+	return "sb-host-dot ok"
+end
+
+local function render_hosts_mini_bar(kit: any, parent: any, hosts: { any }, expanded: boolean)
+	if #hosts == 0 then
+		return
+	end
+	local online_cnt = 0
+	local warn_cnt = 0
+	local err_cnt = 0
+	local has_upd = false
+	for _, h in ipairs(hosts) do
+		local is_rem = (h.host_kind == "remote")
+		local en = h.enabled ~= false
+		local ist = string.lower(tostring(h.install_state or "disabled"))
+		if h.online == true then
+			online_cnt += 1
+		end
+		if h.update_available == true then
+			has_upd = true
+		end
+		if is_rem and en then
+			if ist == "error" or h.online ~= true then
+				err_cnt += 1
+			elseif ist == "installing" or ist == "updating" or ist == "outdated" or h.update_available == true then
+				warn_cnt += 1
+			end
+		end
+	end
+
+	local wrap = kit.el(parent, "hosts_mini", "div", { class = "sb-bhosts-wrap" })
+	local hh = kit.el(wrap, "h", "div", { class = "sb-bhosts-h" })
+	local tg = kit.el(hh, "tg", "button", {
+		class = "sb-bhosts-tg",
+		title = if expanded then "Thu gọn danh sách Hosts" else "Mở rộng danh sách Hosts",
+		on = {
+			click = function(u)
+				shared.send(u, "toggle_bots_hosts_expanded", {})
+			end,
+		},
+	})
+	kit.el(tg, "cv", "span", { class = "sb-ico-sm", icon = if expanded then "chev" else "chev-r" })
+	local sum_dot = if err_cnt > 0
+		then "sb-host-dot err"
+		elseif warn_cnt > 0 then "sb-host-dot warn"
+		elseif online_cnt > 0 then "sb-host-dot ok"
+		else "sb-host-dot off"
+	kit.el(tg, "dot", "span", { class = sum_dot })
+	kit.el(tg, "lbl", "span", {
+		class = "sb-bhosts-lbl",
+		text = "HOSTS · " .. tostring(online_cnt) .. "/" .. tostring(#hosts) .. " online",
+	})
+
+	if err_cnt > 0 then
+		kit.el(hh, "eb", "span", { class = "sb-badge wait", text = tostring(err_cnt) .. " lỗi" })
+	elseif warn_cnt > 0 then
+		kit.el(hh, "wb", "span", { class = "sb-badge run", text = tostring(warn_cnt) })
+	end
+	if has_upd then
+		local ub = kit.el(hh, "upall", "button", {
+			class = "sb-mini-btn warn",
+			title = "Cập nhật tất cả host đã bật",
+			on = {
+				click = function(u)
+					shared.send(u, "bot_host_update_all", { force = false })
+				end,
+			},
+		})
+		kit.el(ub, "i", "span", { class = "sb-ico-sm", icon = "download" })
+	end
+
+	if not expanded then
+		return
+	end
+
+	local list = kit.el(wrap, "list", "div", { class = "sb-bhosts-list" })
+	for i, h in ipairs(hosts) do
+		local hn = tostring(h.host_name or "local")
+		local is_remote = (h.host_kind == "remote")
+		local inst_lbl, inst_tone = shared.install_state_info(h.install_state)
+		local row = kit.el(list, "h" .. tostring(i), "div", { class = "sb-bhost-mini" })
+		kit.el(row, "dot", "span", { class = host_status_dot_cls(h) })
+		kit.el(row, "hi", "span", { class = "sb-ico-sm", icon = if is_remote then "server" else "laptop" })
+		kit.el(row, "nm", "span", { class = "sb-bhost-nm", text = hn })
+		kit.el(row, "tr", "span", { class = "sb-bhost-tr", text = shared.host_transport_label(h.transport) })
+		kit.el(row, "cnt", "span", { class = "sb-badge total", text = tostring(tonumber(h.bots_count) or 0) })
+		if h.update_available then
+			local utitle = if h.plugin_update_available
+				then ("Cập nhật tern-bot / plugin trên " .. hn)
+				else ("Cập nhật tern-bot trên " .. hn)
+			local up = kit.el(row, "upd", "button", {
+				class = "sb-mini-btn warn",
+				title = utitle,
+				on = {
+					click = function(u)
+						shared.send(u, "bot_host_update", { host_name = hn, force = false })
+					end,
+				},
+			})
+			kit.el(up, "i", "span", { class = "sb-ico-sm", icon = "download" })
+		end
+		if is_remote then
+			kit.el(row, "en", "button", {
+				class = if h.enabled then "sb-switch on" else "sb-switch",
+				title = if h.enabled then "Tắt bot trên host này" else "Bật & cài bot trên host này",
+				on = {
+					click = function(u)
+						shared.send(u, "bot_host_set_enabled", { host_name = hn, enabled = not h.enabled })
+					end,
+				},
+			})
+		end
+		if h.last_error then
+			kit.el(list, "he" .. tostring(i), "div", { class = "sb-bhost-err", text = tostring(h.last_error) })
+		elseif is_remote and h.enabled ~= false and h.install_state ~= "ready" and h.install_state ~= "disabled" then
+			kit.el(list, "hi" .. tostring(i), "div", {
+				class = "sb-bhost-note " .. inst_tone,
+				text = inst_lbl .. (if h.install_step then (" · " .. h.install_step) else ""),
+			})
+		end
+	end
 end
 
 local function is_bot_folded(bot: any, fold_bots: { [string]: boolean }, q_lower: string): boolean
@@ -151,7 +300,7 @@ local function render_create_drawer(kit: any, parent: any, bots_data: any, st: a
 	local choices = host_choices(bots_data)
 	local cur_host = st.bot_create_host
 	if not cur_host or cur_host == "" then
-		cur_host = choices[1].name
+		cur_host = pick_default_host(choices)
 		st.bot_create_host = cur_host
 	end
 
@@ -198,7 +347,10 @@ local function render_create_drawer(kit: any, parent: any, bots_data: any, st: a
 	local hrow = kit.el(box, "hosts", "div", { class = "sb-fchips" })
 	for i, h in ipairs(choices) do
 		local active = (string.lower(cur_host) == string.lower(h.name))
-		local lbl = if h.kind == "remote" and not h.enabled then (h.name .. " (tắt)") else h.name
+		local lbl = if h.kind == "remote" and not h.enabled
+			then (h.name .. " (tắt)")
+			elseif not h.online then (h.name .. " (offline)")
+			else h.name
 		kit.el(hrow, "h" .. tostring(i), "button", {
 			class = if active then "sb-fchip on" else "sb-fchip",
 			text = lbl,
@@ -1048,6 +1200,7 @@ function M.render(kit: any, scope: any, parent: any, model: any, st: any, cb: an
 	end
 
 	if group_by == "status" then
+		render_hosts_mini_bar(kit, scroll, hosts, model.bots_hosts_expanded == true)
 		if #all_bots == 0 then
 			local box = kit.el(scroll, "nobots", "div", { class = "sb-empty-box" })
 			kit.el(box, "t", "div", { class = "sb-empty", text = "Chưa có bot nào." })
@@ -1203,7 +1356,7 @@ function M.render(kit: any, scope: any, parent: any, model: any, st: any, cb: an
 			local hbots = bots_by_host[hkey] or {}
 			local skip_host = (#hbots == 0) and (has_active_filter or hide_empty)
 			if not skip_host then
-				local hfolded = (fold_hosts[hname] == true) and (q_lower == "")
+				local hfolded = (fold_hosts[hname] == true or fold_hosts[hkey] == true) and (q_lower == "")
 				local is_remote = (h.host_kind == "remote")
 				local inst_lbl, inst_tone = shared.install_state_info(h.install_state)
 
@@ -1218,6 +1371,7 @@ function M.render(kit: any, scope: any, parent: any, model: any, st: any, cb: an
 					},
 				})
 				kit.el(tg, "cv", "span", { class = "sb-ico-sm", icon = if hfolded then "chev-r" else "chev" })
+				kit.el(tg, "dot", "span", { class = host_status_dot_cls(h) })
 				kit.el(tg, "hi", "span", {
 					class = "sb-ico-sm",
 					icon = if is_remote then "server" else "laptop",

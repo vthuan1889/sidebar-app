@@ -16,16 +16,13 @@ pub type RelayExecFn = Arc<dyn Fn(UiCommandOp, Duration) -> Result<Option<String
 pub struct TernRelayTransport {
     host_name: String,
     remote_bin: Option<String>,
+    allow_pane_fallback: bool,
     exec: RelayExecFn,
 }
 
 impl TernRelayTransport {
     pub fn new(host_name: String, exec: RelayExecFn) -> Self {
-        Self {
-            host_name,
-            remote_bin: None,
-            exec,
-        }
+        Self::with_remote_bin_and_fallback(host_name, None, true, exec)
     }
 
     pub fn with_remote_bin(
@@ -33,9 +30,19 @@ impl TernRelayTransport {
         remote_bin: Option<String>,
         exec: RelayExecFn,
     ) -> Self {
+        Self::with_remote_bin_and_fallback(host_name, remote_bin, true, exec)
+    }
+
+    pub fn with_remote_bin_and_fallback(
+        host_name: String,
+        remote_bin: Option<String>,
+        allow_pane_fallback: bool,
+        exec: RelayExecFn,
+    ) -> Self {
         Self {
             host_name,
             remote_bin: remote_bin.filter(|s| !s.trim().is_empty()),
+            allow_pane_fallback,
             exec,
         }
     }
@@ -116,6 +123,10 @@ impl HostTransport for TernRelayTransport {
             && let Ok(resp) = extract_framed_rpc_response(&text)
         {
             return unwrap_rpc_response(resp);
+        }
+
+        if !self.allow_pane_fallback {
+            return Err("relay_native_rpc_unavailable: host_send RPC did not answer".into());
         }
 
         // Seamless fallback to legacy pane-based relay exec when remote plugin/host doesn't answer.

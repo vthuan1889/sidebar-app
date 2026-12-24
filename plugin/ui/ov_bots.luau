@@ -34,13 +34,32 @@ local function host_list_choices(bdata: any): { any }
 		local hn = tostring(h.host_name or "")
 		if hn ~= "" and not seen[string.lower(hn)] then
 			seen[string.lower(hn)] = true
-			table.insert(out, { name = hn, kind = tostring(h.host_kind or "local"), enabled = h.enabled ~= false })
+			table.insert(out, {
+				name = hn,
+				kind = tostring(h.host_kind or "local"),
+				enabled = h.enabled ~= false,
+				online = h.online == true,
+			})
 		end
 	end
 	if #out == 0 then
-		table.insert(out, { name = "local", kind = "local", enabled = true })
+		table.insert(out, { name = "local", kind = "local", enabled = true, online = true })
 	end
 	return out
+end
+
+local function host_dot_cls(h: any): string
+	if h.host_kind == "remote" and h.enabled == false then
+		return "ov-dot st-none"
+	end
+	local ist = string.lower(tostring(h.install_state or "disabled"))
+	if ist == "error" or (h.online ~= true and h.enabled ~= false) then
+		return "ov-dot st-waiting"
+	end
+	if ist == "installing" or ist == "updating" or ist == "outdated" or h.update_available == true then
+		return "ov-dot st-working"
+	end
+	return "ov-dot st-read"
 end
 
 local function render_left_pane(kit: any, parent: any, bdata: any, st: any, redraw: (any) -> ())
@@ -79,15 +98,21 @@ local function render_left_pane(kit: any, parent: any, bdata: any, st: any, redr
 	-- Hosts strip
 	if #hosts > 0 then
 		local has_upd = false
+		local online_cnt = 0
 		for _, h in ipairs(hosts) do
 			if h.update_available then
 				has_upd = true
-				break
+			end
+			if h.online == true then
+				online_cnt += 1
 			end
 		end
 		local hsec = kit.el(scroll, "hsec", "div", { class = "ov-sec" })
 		local hh = kit.el(hsec, "h", "div", { class = "ov-sec-h" })
-		kit.el(hh, "t", "span", { class = "ov-lbl-xs", text = "HOSTS · " .. tostring(#hosts) })
+		kit.el(hh, "t", "span", {
+			class = "ov-lbl-xs",
+			text = "HOSTS · " .. tostring(online_cnt) .. "/" .. tostring(#hosts) .. " ONLINE",
+		})
 		if has_upd then
 			kit.el(hh, "upall", "button", {
 				class = "ov-link-btn",
@@ -99,13 +124,36 @@ local function render_left_pane(kit: any, parent: any, bdata: any, st: any, redr
 				},
 			})
 		end
+		local active_hfilter = if type(st.ov_bot_host_filter) == "string" and st.ov_bot_host_filter ~= ""
+			then string.lower(st.ov_bot_host_filter)
+			else nil
 		for i, h in ipairs(hosts) do
 			local hn = tostring(h.host_name or "local")
+			local hn_low = string.lower(hn)
+			local is_selected_host = (active_hfilter == hn_low)
 			local is_remote = (h.host_kind == "remote")
 			local inst_lbl, inst_tone = shared.install_state_info(h.install_state)
-			local hr = kit.el(hsec, "h" .. tostring(i), "div", { class = "ov-host-row" })
-			kit.el(hr, "ico", "span", { class = "ov-ico-sm", icon = if is_remote then "server" else "laptop" })
-			local hi = kit.el(hr, "i", "div", { class = "ov-host-info" })
+			local hwrap = kit.el(hsec, "hw" .. tostring(i), "div", { class = "ov-host-wrap" })
+			local hr = kit.el(hwrap, "r", "div", {
+				class = if is_selected_host then "ov-host-row on" else "ov-host-row",
+			})
+			local hmain = kit.el(hr, "m", "button", {
+				class = "ov-host-main",
+				title = if is_selected_host then "Bỏ lọc theo host" else ("Lọc bot trên " .. hn),
+				on = {
+					click = function(u)
+						if is_selected_host then
+							st.ov_bot_host_filter = nil
+						else
+							st.ov_bot_host_filter = hn
+						end
+						redraw(u)
+					end,
+				},
+			})
+			kit.el(hmain, "dot", "span", { class = host_dot_cls(h) })
+			kit.el(hmain, "ico", "span", { class = "ov-ico-sm", icon = if is_remote then "server" else "laptop" })
+			local hi = kit.el(hmain, "i", "div", { class = "ov-host-info" })
 			kit.el(hi, "nm", "span", { class = "ov-host-nm", text = hn })
 			local pv_short = if type(h.installed_plugin_version) == "string" and h.installed_plugin_version ~= ""
 				then (string.match(h.installed_plugin_version, "^([^+]+)") or h.installed_plugin_version)
@@ -116,6 +164,7 @@ local function render_left_pane(kit: any, parent: any, bdata: any, st: any, redr
 				.. (if pv_short then (" · v" .. pv_short) else "")
 				.. (if (h.active_workers or 0) > 0 then (" · " .. tostring(h.active_workers) .. " wk") else "")
 			kit.el(hi, "sb", "span", { class = "ov-host-sb " .. inst_tone, text = sub })
+			kit.el(hr, "cnt", "span", { class = "ov-badge total", text = tostring(tonumber(h.bots_count) or 0) })
 
 			if h.update_available then
 				local bot_outdated = (h.installed_build_id ~= bdata.local_build_id)
@@ -145,6 +194,11 @@ local function render_left_pane(kit: any, parent: any, bdata: any, st: any, redr
 						end,
 					},
 				})
+			end
+			if h.last_error then
+				kit.el(hwrap, "err", "div", { class = "ov-host-err", text = tostring(h.last_error) })
+			elseif is_remote and h.enabled ~= false and h.install_state ~= "ready" and h.install_state ~= "disabled" and h.install_step then
+				kit.el(hwrap, "step", "div", { class = "ov-host-sb " .. inst_tone, text = inst_lbl .. " · " .. tostring(h.install_step) })
 			end
 		end
 	end
@@ -180,9 +234,14 @@ local function render_left_pane(kit: any, parent: any, bdata: any, st: any, redr
 		})
 		local hrow = kit.el(drw, "hosts", "div", { class = "ov-chip-row" })
 		for i, h in ipairs(choices) do
+			local h_active = string.lower(tostring(st.ov_bot_create_host or "")) == string.lower(h.name)
+			local h_lbl = if h.kind == "remote" and not h.enabled
+				then (h.name .. " (tắt)")
+				elseif not h.online then (h.name .. " (offline)")
+				else h.name
 			kit.el(hrow, "h" .. tostring(i), "button", {
-				class = if st.ov_bot_create_host == h.name then "ov-chip on" else "ov-chip",
-				text = h.name,
+				class = if h_active then "ov-chip on" else "ov-chip",
+				text = h_lbl,
 				on = {
 					click = function(u)
 						st.ov_bot_create_host = h.name
@@ -268,14 +327,48 @@ local function render_left_pane(kit: any, parent: any, bdata: any, st: any, redr
 
 	-- Bots list
 	local bsec = kit.el(scroll, "bsec", "div", { class = "ov-sec" })
-	kit.el(bsec, "lbl", "div", { class = "ov-lbl-xs", text = "BOTS" })
-	if #bots == 0 then
-		kit.el(bsec, "empty", "div", { class = "ov-muted-note", text = "Chưa có bot nào." })
+	local filter_host = if type(st.ov_bot_host_filter) == "string" and st.ov_bot_host_filter ~= ""
+		then st.ov_bot_host_filter
+		else nil
+	local filtered_bots: { any } = {}
+	if filter_host then
+		local fl = string.lower(filter_host)
+		for _, b in ipairs(bots) do
+			if string.lower(tostring(b.host_name or "local")) == fl then
+				table.insert(filtered_bots, b)
+			end
+		end
 	else
-		for i, b in ipairs(bots) do
+		filtered_bots = bots
+	end
+	local bh = kit.el(bsec, "bh", "div", { class = "ov-sec-h" })
+	kit.el(bh, "lbl", "span", {
+		class = "ov-lbl-xs",
+		text = if filter_host then ("BOTS · " .. filter_host .. " (" .. tostring(#filtered_bots) .. ")") else ("BOTS · " .. tostring(#filtered_bots)),
+	})
+	if filter_host then
+		kit.el(bh, "clr", "button", {
+			class = "ov-link-btn",
+			text = "Tất cả",
+			on = {
+				click = function(u)
+					st.ov_bot_host_filter = nil
+					redraw(u)
+				end,
+			},
+		})
+	end
+	if #filtered_bots == 0 then
+		kit.el(bsec, "empty", "div", {
+			class = "ov-muted-note",
+			text = if filter_host then ("Chưa có bot trên host " .. filter_host .. ".") else "Chưa có bot nào.",
+		})
+	else
+		for i, b in ipairs(filtered_bots) do
 			local bref = tostring(b.bot_ref or "")
 			local selected = (st.selected_bot_ref == bref)
-			local st_lbl, st_cls = shared.bot_status_info(b.status, b.paused)
+			local live_st = string.lower(tostring(b.live_state or "standby"))
+			local st_lbl = shared.bot_live_status_label(b)
 			local row = kit.el(bsec, "b" .. tostring(i), "button", {
 				class = if selected then "ov-bot-item on" else "ov-bot-item",
 				on = {
@@ -298,14 +391,20 @@ local function render_left_pane(kit: any, parent: any, bdata: any, st: any, redr
 			local bi = kit.el(row, "i", "div", { class = "ov-bot-info" })
 			kit.el(bi, "nm", "span", { class = "ov-bot-nm", text = tostring(b.name or b.slug) })
 			kit.el(bi, "sb", "span", { class = "ov-bot-sb", text = tostring(b.host_name) .. " · " .. st_lbl })
-			if (b.needs_you_count or 0) > 0 then
-				kit.el(row, "ny", "span", { class = "ov-badge wait", text = tostring(b.needs_you_count) })
-			elseif #(b.workers or {}) > 0 then
-				kit.el(row, "wk", "span", { class = "ov-badge run", text = tostring(#b.workers) })
+			local wb_cnt = tonumber(b.waiting_badge_count) or tonumber(b.needs_you_count) or 0
+			local wk_cnt = tonumber(b.active_workers_count) or #(b.workers or {})
+			if wb_cnt > 0 then
+				kit.el(row, "ny", "span", { class = "ov-badge wait", text = tostring(wb_cnt) })
+			elseif wk_cnt > 0 then
+				kit.el(row, "wk", "span", { class = "ov-badge run", text = tostring(wk_cnt) })
 			end
-			kit.el(row, "d", "span", {
-				class = "ov-dot " .. (if st_cls == "working" then "st-working pulse" elseif st_cls == "waiting" then "st-waiting pulse" else "st-none"),
-			})
+			local dot_cls = if live_st == "working"
+				then "st-working pulse"
+				elseif b.has_needs_you == true then "st-waiting pulse"
+				elseif live_st == "unread" then "st-unread"
+				elseif live_st == "active" then "st-read"
+				else "st-none"
+			kit.el(row, "d", "span", { class = "ov-dot " .. dot_cls })
 		end
 	end
 end

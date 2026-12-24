@@ -94,6 +94,37 @@ pub fn local_host_name() -> String {
             }
         }
     }
+    #[cfg(unix)]
+    {
+        use std::sync::OnceLock;
+        static UNIX_HOST: OnceLock<Option<String>> = OnceLock::new();
+        let resolved = UNIX_HOST.get_or_init(|| {
+            if let Ok(raw) = fs::read_to_string("/proc/sys/kernel/hostname") {
+                let h = raw.trim();
+                if !h.is_empty() && !h.eq_ignore_ascii_case("local") {
+                    return Some(h.to_string());
+                }
+            }
+            if let Ok(raw) = fs::read_to_string("/etc/hostname")
+                && let Some(line) = raw.lines().map(str::trim).find(|l| !l.is_empty())
+                && !line.eq_ignore_ascii_case("local")
+            {
+                return Some(line.to_string());
+            }
+            if let Ok(out) = std::process::Command::new("hostname").output()
+                && out.status.success()
+            {
+                let h = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !h.is_empty() && !h.eq_ignore_ascii_case("local") {
+                    return Some(h);
+                }
+            }
+            None
+        });
+        if let Some(h) = resolved {
+            return h.clone();
+        }
+    }
     "local".to_string()
 }
 

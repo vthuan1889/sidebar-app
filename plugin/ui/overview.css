@@ -940,14 +940,48 @@
 	color: var(--t3);
 }
 
+.ov-host-wrap {
+	display: flex;
+	flex-direction: column;
+	gap: 3px;
+}
+
 .ov-host-row {
 	display: flex;
 	align-items: center;
-	gap: 7px;
-	padding: 6px 8px;
+	gap: 6px;
+	padding: 5px 8px;
 	border-radius: 7px;
 	background: var(--fill-1);
 	box-shadow: inset 0 0 0 1px var(--l1);
+}
+
+.ov-host-row.on {
+	background: var(--row-cur, var(--fill-3));
+	box-shadow: inset 0 0 0 1px var(--accent-ring, var(--l3));
+}
+
+.ov-host-main {
+	flex: 1 1 auto;
+	min-width: 0;
+	display: flex;
+	align-items: center;
+	gap: 7px;
+	padding: 0;
+	border: 0;
+	background: transparent;
+	color: var(--t1);
+	text-align: left;
+	cursor: pointer;
+	font-family: var(--sans);
+}
+
+.ov-host-err {
+	font-size: 10.5px;
+	color: var(--bad-ink, #e05252);
+	padding: 2px 8px;
+	border-radius: 6px;
+	background: var(--fill-2);
 }
 
 .ov-host-info,

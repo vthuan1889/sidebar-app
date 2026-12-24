@@ -12,6 +12,7 @@ local PLAN_SWEEP_MAX = 2
 local AGY_SCAN_MAX = 4
 local AGY_DB_MIN_INTERVAL_MS = 1800
 local ACP_UNKNOWN_RESCAN_MS = 10000
+local AGY_SCREEN_RESCAN_MS = 1000
 
 M.SIDEBAR_TITLE = SIDEBAR_TITLE
 M.OVERVIEW_SESSION = "Kanban Tổng quan"
@@ -1581,6 +1582,9 @@ local function resolve_agy_cache_from_inputs(
 			elseif hook_st == "idle" then
 				-- Hook Stop is authoritative; Tern's native agent state can stay waiting_input after agy finishes.
 				acp_st = "idle"
+			elseif hook == nil and scr and scr.screen_state ~= nil then
+				-- Without a hook file (remote hosts), the TUI footer/prompt shows real state while native state can stay waiting_input.
+				acp_st = scr.screen_state
 			elseif na_active and na and na.state == "waiting_input" then
 				acp_st = "waiting"
 			end
@@ -1592,6 +1596,10 @@ local function resolve_agy_cache_from_inputs(
 					acp_wkind = if type(hook.waiting_kind) == "string" and hook.waiting_kind ~= "" then hook.waiting_kind else "question"
 					acp_wprompt = if type(hook.waiting_prompt) == "string" and hook.waiting_prompt ~= "" then hook.waiting_prompt else nil
 					acp_woptions = extract_hook_options(hook.waiting_options)
+				elseif scr and scr.screen_state == "waiting" then
+					acp_wkind = if type(scr.waiting_kind) == "string" and scr.waiting_kind ~= "" then scr.waiting_kind else "question"
+					acp_wprompt = if type(scr.waiting_prompt) == "string" and scr.waiting_prompt ~= "" then scr.waiting_prompt else nil
+					acp_woptions = scr.waiting_options
 				else
 					acp_wkind = "waiting_input"
 				end
@@ -2264,6 +2272,17 @@ function M.refresh(cx: WindowCx)
 						table.insert(acp_candidates, pid)
 					end
 					seen_acp_cand[pid] = true
+				end
+				if explicit_agy and hk == nil then
+					local prev_scr = agy_screen_cache[pid]
+					if prev_scr == nil or (now - prev_scr.scanned_at) >= AGY_SCREEN_RESCAN_MS then
+						if pid == focused then
+							table.insert(candidates, 1, pid)
+						else
+							table.insert(candidates, pid)
+						end
+						seen_cand[pid] = true
+					end
 				end
 			else
 				local hk = if hkind == "local" then read_agy_hook_file(pid) else nil

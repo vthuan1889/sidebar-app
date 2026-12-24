@@ -674,4 +674,22 @@ check(#dev_bot.live_tabs == 2 and dev_bot.live_tabs[1].tab_id == 5000 and dev_bo
 check(#dup_tab_ids == 0, "no live tab is rendered under two bots")
 check(dev_bot.primary_live_target.pane_id == 5001, "bound tab remains the bot's primary focus target")
 
+-- 10. build_bot_index reads host_name, chat tern_session_name, worker tern_session_name; offline overrides paused live_state
+state.reset_for_test()
+local idx_bots = {
+	bots = {
+		{
+			id = "bi1", slug = "alpha", name = "Alpha", host_name = "devmain", agent = "omp",
+			status = "offline", paused = true, needs_you_count = 0, updated_at = 100,
+			chats = { { id = "ci1", tern_session_name = "custom:alpha-chat" } },
+			workers = { { dispatch_id = "wi1", host_name = "TTKK1", tern_session_name = "orch:run-9" } },
+		},
+	},
+}
+check(state.is_bot_session({ host_name = "devmain", host_kind = "remote", name = "custom:alpha-chat" }, idx_bots) == true, "is_bot_session matches chat tern_session_name")
+check(state.is_bot_session({ host_name = "TTKK1", host_kind = "remote", name = "orch:run-9" }, idx_bots) == true, "is_bot_session matches worker tern_session_name")
+local off_paused_model = state.build_sidebar_model({ hosts = {}, sessions = {} }, idx_bots)
+check(off_paused_model.bots.bots[1].live_state == "offline", "paused bot on offline host exposes live_state=offline")
+check(off_paused_model.bots.bots[1].status_col == "paused", "paused bot on offline host stays in paused column")
+
 print("ALL " .. tostring(passed) .. " STATE SPEC CHECKS PASSED")

@@ -1534,6 +1534,14 @@ fn install_ssh_posix(addr: &str, local_bin: &Path, _target_bin: &str) -> Result<
            *) rm -f \"$NEW\"; echo \"build_id_mismatch:$VER\" >&2; exit 2;;\n\
          esac\n\
          if [ -x \"$DST\" ]; then \"$DST\" rpc --method daemon.shutdown >/dev/null 2>&1 || true; fi\n\
+         if [ -f \"$HOME/.tern-bots/daemon.json\" ]; then\n\
+           DPID=$(sed -n 's/.*\"pid\"[[:space:]]*:[[:space:]]*\\([0-9][0-9]*\\).*/\\1/p' \"$HOME/.tern-bots/daemon.json\" 2>/dev/null | head -n 1 || true)\n\
+           if [ -n \"$DPID\" ] && ps -p \"$DPID\" -o args= 2>/dev/null | grep -q 'tern-bot.*daemon'; then\n\
+             kill -TERM \"$DPID\" 2>/dev/null || true\n\
+             sleep 0.25\n\
+           fi\n\
+           if [ -z \"$DPID\" ] || ! kill -0 \"$DPID\" 2>/dev/null; then rm -f \"$HOME/.tern-bots/daemon.json\"; fi\n\
+         fi\n\
          mv -f \"$NEW\" \"$DST\"\n\
          \"$DST\" init --json >/dev/null\n\
          if [ -f \"$HOME/.profile\" ] && ! grep -q \".tern-bots/bin\" \"$HOME/.profile\" 2>/dev/null; then\n\
@@ -1614,7 +1622,7 @@ fn install_via_relay(
         powershell_encoded_command(&script)
     } else {
         format!(
-            "sh -lc 'set -e; DIR=\"$HOME/.tern-bots/bin\"; mkdir -p \"$DIR\"; NEW=\"$DIR/tern-bot.new\"; DST=\"$DIR/tern-bot\"; if command -v curl >/dev/null 2>&1; then curl -fsSL \"{url}\" -o \"$NEW\"; else wget -qO \"$NEW\" \"{url}\"; fi; if command -v sha256sum >/dev/null 2>&1; then echo \"{expected_sha}  $NEW\" | sha256sum -c -; elif command -v shasum >/dev/null 2>&1; then echo \"{expected_sha}  $NEW\" | shasum -a 256 -c -; fi; chmod +x \"$NEW\"; if [ -x \"$DST\" ]; then \"$DST\" rpc --method daemon.shutdown >/dev/null 2>&1 || true; fi; mv -f \"$NEW\" \"$DST\"; \"$DST\" init --json >/dev/null; echo \"{INSTALL_OK_MARKER}\"'"
+            "sh -lc 'set -e; DIR=\"$HOME/.tern-bots/bin\"; mkdir -p \"$DIR\"; NEW=\"$DIR/tern-bot.new\"; DST=\"$DIR/tern-bot\"; if command -v curl >/dev/null 2>&1; then curl -fsSL \"{url}\" -o \"$NEW\"; else wget -qO \"$NEW\" \"{url}\"; fi; if command -v sha256sum >/dev/null 2>&1; then echo \"{expected_sha}  $NEW\" | sha256sum -c -; elif command -v shasum >/dev/null 2>&1; then echo \"{expected_sha}  $NEW\" | shasum -a 256 -c -; fi; chmod +x \"$NEW\"; if [ -x \"$DST\" ]; then \"$DST\" rpc --method daemon.shutdown >/dev/null 2>&1 || true; fi; if [ -f \"$HOME/.tern-bots/daemon.json\" ]; then DPID=$(sed -n \"s/.*\\\"pid\\\"[[:space:]]*:[[:space:]]*\\([0-9][0-9]*\\).*/\\1/p\" \"$HOME/.tern-bots/daemon.json\" 2>/dev/null | head -n 1 || true); if [ -n \"$DPID\" ] && ps -p \"$DPID\" -o args= 2>/dev/null | grep -q \"tern-bot.*daemon\"; then kill -TERM \"$DPID\" 2>/dev/null || true; sleep 0.25; fi; if [ -z \"$DPID\" ] || ! kill -0 \"$DPID\" 2>/dev/null; then rm -f \"$HOME/.tern-bots/daemon.json\"; fi; fi; mv -f \"$NEW\" \"$DST\"; \"$DST\" init --json >/dev/null; echo \"{INSTALL_OK_MARKER}\"'"
         )
     };
     let ack = hub.execute_ui_command(
@@ -2004,9 +2012,7 @@ pub fn provision_or_update_host_sync(
             None,
             Some(None),
         );
-        if probe.channel == InstallChannel::Ssh {
-            let _ = hub.sync_remote_host(host_name);
-        } else {
+        if hub.sync_remote_host(host_name).is_err() && probe.channel == InstallChannel::TernRelay {
             hub.mark_remote_cache_ready(
                 host_name,
                 version::BUILD_ID,

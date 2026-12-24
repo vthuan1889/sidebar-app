@@ -268,13 +268,35 @@ local function build_bot_index(bots_snap: any): ({ [string]: boolean }, { [strin
 	if type(bots_snap.bots) == "table" then
 		for _, b in ipairs(bots_snap.bots) do
 			if type(b) == "table" then
-				local host = if type(b.host) == "string" and b.host ~= "" then b.host else "local"
+				local host = if type(b.host_name) == "string" and b.host_name ~= ""
+					then b.host_name
+					elseif type(b.host) == "string" and b.host ~= "" then b.host
+					else "local"
 				if type(b.session_name) == "string" and b.session_name ~= "" then
 					names[host .. "::" .. b.session_name] = true
 					names[string.lower(b.session_name)] = true
 				end
 				if type(b.slug) == "string" and b.slug ~= "" then
-					names[string.lower("bot:" .. b.slug)] = true
+					local bs = "bot:" .. b.slug
+					names[host .. "::" .. bs] = true
+					names[string.lower(bs)] = true
+				end
+				if type(b.chats) == "table" then
+					for _, c in ipairs(b.chats) do
+						if type(c) == "table" and type(c.tern_session_name) == "string" and c.tern_session_name ~= "" then
+							names[host .. "::" .. c.tern_session_name] = true
+							names[string.lower(c.tern_session_name)] = true
+						end
+					end
+				end
+				if type(b.workers) == "table" then
+					for _, w in ipairs(b.workers) do
+						if type(w) == "table" and type(w.tern_session_name) == "string" and w.tern_session_name ~= "" then
+							local whost = if type(w.host_name) == "string" and w.host_name ~= "" then w.host_name else host
+							names[whost .. "::" .. w.tern_session_name] = true
+							names[string.lower(w.tern_session_name)] = true
+						end
+					end
 				end
 				if type(b.default_cwd) == "string" and b.default_cwd ~= "" then
 					local nc = normalize_cwd(b.default_cwd)
@@ -293,10 +315,19 @@ local function build_bot_index(bots_snap: any): ({ [string]: boolean }, { [strin
 	end
 	if type(bots_snap.workers) == "table" then
 		for _, w in ipairs(bots_snap.workers) do
-			if type(w) == "table" and type(w.session_name) == "string" and w.session_name ~= "" then
-				local host = if type(w.host) == "string" and w.host ~= "" then w.host else "local"
-				names[host .. "::" .. w.session_name] = true
-				names[string.lower(w.session_name)] = true
+			if type(w) == "table" then
+				local ws = if type(w.tern_session_name) == "string" and w.tern_session_name ~= ""
+					then w.tern_session_name
+					elseif type(w.session_name) == "string" and w.session_name ~= "" then w.session_name
+					else nil
+				if ws then
+					local host = if type(w.host_name) == "string" and w.host_name ~= ""
+						then w.host_name
+						elseif type(w.host) == "string" and w.host ~= "" then w.host
+						else "local"
+					names[host .. "::" .. ws] = true
+					names[string.lower(ws)] = true
+				end
 			end
 		end
 	end
@@ -2564,14 +2595,14 @@ local function project_bot_summary(
 	local live_state = "standby"
 	local status_col = "standby"
 	local sort_rank = 5
-	if b.paused == true then
+	if raw_status == "offline" then
+		live_state = "offline"
+		status_col = if b.paused == true then "paused" else "standby"
+		sort_rank = 8
+	elseif b.paused == true then
 		live_state = "paused"
 		status_col = "paused"
 		sort_rank = 7
-	elseif raw_status == "offline" then
-		live_state = "offline"
-		status_col = "standby"
-		sort_rank = 8
 	elseif raw_status == "working" or live_working_count > 0 or active_workers_count > 0 then
 		live_state = "working"
 		status_col = "working"

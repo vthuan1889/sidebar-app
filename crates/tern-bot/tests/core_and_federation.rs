@@ -577,3 +577,317 @@ fn daemon_ipc_roundtrip() {
         "expected ipc-bot in hub.snapshot: {snap}"
     );
 }
+
+#[test]
+fn dispatch_prepared_chat_overrides_local_and_alias_host() {
+    use std::sync::Mutex;
+    use tern_bot::engine::OpenChatPrepared;
+    use tern_bot_proto::{BotChatSummary, HubToBridge, UiCommandAck, UiCommandOp};
+
+    let local_paths = temp_paths("disp_override_local");
+    let remote_paths = temp_paths("disp_override_remote");
+    let local_eng = Arc::new(LocalEngine::open(local_paths.clone()).unwrap());
+    local_eng.set_local_host_name("TT-PC-2");
+    let hub = Arc::new(Hub::new(local_eng));
+
+    let bin = env!("CARGO_BIN_EXE_tern-bot");
+    let mut cmd = Command::new(bin);
+    cmd.arg("--data-dir").arg(&remote_paths.root).arg("serve-stdio");
+    // Simulate remote Linux bot reporting "local" or OS hostname different from Tern alias.
+    cmd.env("TERN_BOT_HOST_NAME", "vmdev1");
+    let tr: Arc<dyn HostTransport> =
+        Arc::new(SshStdioTransport::spawn_command("devmain".into(), cmd).unwrap());
+    hub.register_transport("devmain", tr);
+    hub.engine.db.set_remote_host_enabled("devmain", true).unwrap();
+
+    hub.apply_fleet_snapshot(FleetSnapshot {
+        hosts: vec![
+            FleetHost {
+                id: 0,
+                name: "TT-PC-2".into(),
+                kind: "local".into(),
+                state: "connected".into(),
+                current: true,
+                ..Default::default()
+            },
+            FleetHost {
+                id: 6,
+                name: "devmain".into(),
+                kind: "remote".into(),
+                address: Some("tieutinh@devmain".into()),
+                state: "connected".into(),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    });
+
+    hub.route_rpc(
+        "devmain",
+        "bots.create",
+        json!({ "host": "local", "name": "KKworkspace", "slug": "kkworkspace", "agent": "omp" }),
+    )
+    .unwrap();
+
+    let rx = hub.add_subscriber();
+    let seen_ops: Arc<Mutex<Vec<UiCommandOp>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_bg = Arc::clone(&seen_ops);
+    let hub_weak = Arc::downgrade(&hub);
+    std::thread::spawn(move || {
+        while let Ok(msg) = rx.recv() {
+            if let HubToBridge::UiCommand(c) = msg {
+                seen_bg.lock().unwrap().push(c.op);
+                if let Some(h) = hub_weak.upgrade() {
+                    h.handle_bridge_msg(BridgeToHub::UiCommandAck(UiCommandAck {
+                        id: c.id,
+                        ok: true,
+                        pane_id: Some(777),
+                        session_id: Some(12),
+                        output: None,
+                        error: None,
+                    }));
+                }
+            }
+        }
+    });
+
+    let mut env = std::collections::HashMap::new();
+    env.insert("TERN_BOT_HOST".into(), "local".into());
+    let prep = OpenChatPrepared {
+        chat: BotChatSummary {
+            id: "chat_poisoned".into(),
+            bot_id: "bot_1".into(),
+            kind: "home".into(),
+            title: "KKworkspace".into(),
+            ..Default::default()
+        },
+        op: UiCommandOp::OpenBotChat {
+            host: "local".into(),
+            bot_slug: "kkworkspace".into(),
+            chat_id: "chat_poisoned".into(),
+            session_name: "bot:kkworkspace".into(),
+            cwd: "/home/tieutinh/.tern-bots/bots/kkworkspace".into(),
+            program: "omp".into(),
+            args: vec![],
+            env,
+            use_tern_native_agent: true,
+            initial_prompt: None,
+            existing_pane_id: None,
+            focus: true,
+            tab_title: None,
+        },
+    };
+    hub.dispatch_prepared_chat("devmain", prep).unwrap();
+
+    let ops = seen_ops.lock().unwrap();
+    let open_op = ops
+        .iter()
+        .find(|o| matches!(o, UiCommandOp::OpenBotChat { .. }))
+        .expect("expected OpenBotChat command");
+    match open_op {
+        UiCommandOp::OpenBotChat { host, env, .. } => {
+            assert_eq!(host, "devmain", "must override remote 'local' host to canonical Tern host");
+            assert_eq!(env.get("TERN_BOT_HOST").map(String::as_str), Some("devmain"));
+        }
+        _ => unreachable!(),
+    }
+
+    drop(hub);
+    let _ = std::fs::remove_dir_all(&local_paths.root);
+    let _ = std::fs::remove_dir_all(&remote_paths.root);
+}
+
+#[test]
+fn remote_cache_case_insensitive_and_disable_clears_bots() {
+    let local_paths = temp_paths("ci_local");
+    let remote_paths = temp_paths("ci_remote");
+    let local_eng = Arc::new(LocalEngine::open(local_paths.clone()).unwrap());
+    local_eng.set_local_host_name("TT-PC-2");
+    let hub = Arc::new(Hub::new(local_eng));
+
+    let bin = env!("CARGO_BIN_EXE_tern-bot");
+    let mut cmd = Command::new(bin);
+    cmd.arg("--data-dir").arg(&remote_paths.root).arg("serve-stdio");
+    let tr: Arc<dyn HostTransport> =
+        Arc::new(SshStdioTransport::spawn_command("LINUX-PROD".into(), cmd).unwrap());
+    hub.register_transport("linux-prod", tr);
+    hub.engine.db.set_remote_host_enabled("LINUX-PROD", true).unwrap();
+
+    hub.apply_fleet_snapshot(FleetSnapshot {
+        hosts: vec![
+            FleetHost {
+                id: 0,
+                name: "TT-PC-2".into(),
+                kind: "local".into(),
+                state: "connected".into(),
+                current: true,
+                ..Default::default()
+            },
+            FleetHost {
+                id: 1,
+                name: "LINUX-PROD".into(),
+                kind: "remote".into(),
+                address: Some("ops@linux-prod".into()),
+                state: "connected".into(),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    });
+
+    hub.route_rpc(
+        "linux-prod",
+        "bots.create",
+        json!({ "host": "local", "name": "Ops", "slug": "ops", "agent": "omp" }),
+    )
+    .unwrap();
+    hub.sync_remote_host("linux-prod").unwrap();
+    hub.sync_remote_host("LINUX-PROD").unwrap();
+
+    let snap = hub.build_bots_snapshot();
+    assert_eq!(snap.hosts.len(), 2, "must not duplicate host with differing case");
+    assert_eq!(snap.bots.len(), 1, "must not duplicate bots with differing case");
+    assert_eq!(snap.bots[0].host_name, "LINUX-PROD");
+
+    hub.set_host_enabled("LINUX-PROD", false).unwrap();
+    let disabled_snap = hub.build_bots_snapshot();
+    assert_eq!(disabled_snap.bots.len(), 0, "disabling host must hide its bots immediately");
+    let status_resp = hub.handle_daemon_rpc(RpcRequest {
+        id: "st".into(),
+        method: "hub.status".into(),
+        params: json!({}),
+    });
+    assert_eq!(status_resp.result.unwrap()["bots"].as_u64(), Some(0));
+
+    drop(hub);
+    let _ = std::fs::remove_dir_all(&local_paths.root);
+    let _ = std::fs::remove_dir_all(&remote_paths.root);
+}
+
+#[test]
+fn relay_host_syncs_bots_via_native_host_send() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tern_bot_proto::{HubToBridge, UiCommandAck, UiCommandOp};
+
+    let local_paths = temp_paths("relay_sync_local");
+    let local_eng = Arc::new(LocalEngine::open(local_paths.clone()).unwrap());
+    local_eng.set_local_host_name("TT-PC-2");
+    let hub = Arc::new(Hub::new(local_eng));
+
+    let relay_id = format!("user@01{}", "b".repeat(64));
+    hub.engine.db.set_remote_host_enabled("relay-box", true).unwrap();
+    hub.engine
+        .db
+        .update_remote_host_install(
+            "relay-box",
+            tern_bot_proto::RemoteInstallState::Ready,
+            None,
+            Some("linux"),
+            Some("x86_64"),
+            Some("/home/u/.tern-bots/bin/tern-bot"),
+            Some(tern_bot::version::BUILD_ID),
+            None,
+            Some(None),
+        )
+        .unwrap();
+    hub.engine
+        .db
+        .update_remote_host_plugin("relay-box", None, Some(false), Some(true))
+        .unwrap();
+    hub.apply_fleet_snapshot(FleetSnapshot {
+        hosts: vec![
+            FleetHost {
+                id: 0,
+                name: "TT-PC-2".into(),
+                kind: "local".into(),
+                state: "connected".into(),
+                current: true,
+                ..Default::default()
+            },
+            FleetHost {
+                id: 2,
+                name: "relay-box".into(),
+                kind: "remote".into(),
+                address: Some(relay_id),
+                state: "connected".into(),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    });
+
+    let used_pane_fallback = Arc::new(AtomicBool::new(false));
+    let used_pane_bg = Arc::clone(&used_pane_fallback);
+    let rx = hub.add_subscriber();
+    let hub_weak = Arc::downgrade(&hub);
+    std::thread::spawn(move || {
+        while let Ok(msg) = rx.recv() {
+            if let HubToBridge::UiCommand(c) = msg {
+                let output = match c.op {
+                    UiCommandOp::RemoteRpcViaHostSend { method, .. } => {
+                        let res = match method.as_str() {
+                            "ping" => json!({
+                                "ok": true,
+                                "build_id": tern_bot::version::BUILD_ID,
+                                "version": tern_bot::version::PKG_VERSION,
+                                "os": "linux",
+                                "arch": "x86_64",
+                                "has_tern": false,
+                                "plugin_linked": true,
+                            }),
+                            "bots.list" => json!({
+                                "bots": [{
+                                    "id": "rb1",
+                                    "slug": "relay-worker",
+                                    "name": "Relay Worker",
+                                    "host_name": "local",
+                                    "agent": "omp",
+                                    "status": "idle",
+                                    "paused": false,
+                                    "chats": [],
+                                    "workers": [],
+                                    "needs_you_count": 0,
+                                    "open_items_count": 0,
+                                    "updated_at": 1
+                                }]
+                            }),
+                            "items.list" => json!({ "items": [] }),
+                            "auto.list" => json!({ "automations": [] }),
+                            _ => json!({}),
+                        };
+                        let framed = format!(
+                            "{RPC_BEGIN_MARKER}{}{RPC_END_MARKER}",
+                            serde_json::to_string(&RpcResponse::ok("r", res)).unwrap()
+                        );
+                        Some(framed)
+                    }
+                    UiCommandOp::RemoteExecViaTernPane { .. } => {
+                        used_pane_bg.store(true, Ordering::SeqCst);
+                        None
+                    }
+                    _ => None,
+                };
+                if let Some(h) = hub_weak.upgrade() {
+                    h.handle_bridge_msg(BridgeToHub::UiCommandAck(UiCommandAck {
+                        id: c.id,
+                        ok: output.is_some(),
+                        pane_id: None,
+                        session_id: None,
+                        output,
+                        error: None,
+                    }));
+                }
+            }
+        }
+    });
+
+    hub.sync_enabled_remote_hosts();
+    let snap = hub.build_bots_snapshot();
+    assert!(!used_pane_fallback.load(Ordering::SeqCst), "background relay sync must not spawn terminal panes");
+    assert_eq!(snap.bots.len(), 1);
+    assert_eq!(snap.bots[0].host_name, "relay-box");
+    assert_eq!(snap.bots[0].slug, "relay-worker");
+
+    drop(hub);
+    let _ = std::fs::remove_dir_all(&local_paths.root);
+}

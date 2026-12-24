@@ -1023,12 +1023,21 @@ fn run(cli: Cli) -> Result<(), String> {
                 }
                 None => Value::Object(Default::default()),
             };
-            let eng = LocalEngine::open(paths)?;
-            let resp = eng.handle_rpc(RpcRequest {
-                id: "relay".into(),
-                method,
-                params,
-            });
+            let resp = if method == "daemon.shutdown" {
+                let shutting_down = if read_daemon_endpoint(&paths).is_some() {
+                    call_daemon_rpc(&paths, "daemon.shutdown", params).is_ok()
+                } else {
+                    false
+                };
+                tern_bot_proto::RpcResponse::ok("relay", json!({ "shutting_down": shutting_down }))
+            } else {
+                let eng = LocalEngine::open(paths)?;
+                eng.handle_rpc(RpcRequest {
+                    id: "relay".into(),
+                    method,
+                    params,
+                })
+            };
             let encoded = serde_json::to_string(&resp)
                 .map_err(|e| format!("encode rpc response: {e}"))?;
             if framed {

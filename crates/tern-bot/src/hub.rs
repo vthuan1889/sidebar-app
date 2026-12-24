@@ -104,11 +104,27 @@ impl<'a> Drop for FlushGuard<'a> {
     }
 }
 
+struct HostSyncGuard<'a> {
+    set: &'a Mutex<HashSet<String>>,
+    key: String,
+}
+
+impl<'a> Drop for HostSyncGuard<'a> {
+    fn drop(&mut self) {
+        self.set.lock().unwrap().remove(&self.key);
+    }
+}
+
+fn cache_key(host_name: &str) -> String {
+    host_name.trim().to_ascii_lowercase()
+}
+
 pub struct Hub {
     pub engine: Arc<LocalEngine>,
     fleet: RwLock<FleetSnapshot>,
     transports: Mutex<HashMap<String, Arc<dyn HostTransport>>>,
     remote_cache: RwLock<HashMap<String, RemoteHostCache>>,
+    syncing_hosts: Mutex<HashSet<String>>,
     pending_ui: Mutex<HashMap<String, mpsc::Sender<UiCommandAck>>>,
     subscribers: Mutex<Vec<mpsc::Sender<HubToBridge>>>,
     sync_seq: AtomicU64,
@@ -132,7 +148,7 @@ impl Hub {
         if let Ok(saved) = engine.db.list_remote_hosts() {
             for h in saved {
                 cache.insert(
-                    h.host_name.clone(),
+                    cache_key(&h.host_name),
                     RemoteHostCache {
                         host_name: h.host_name,
                         address: h.address,
@@ -157,6 +173,7 @@ impl Hub {
             fleet: RwLock::new(FleetSnapshot::default()),
             transports: Mutex::new(HashMap::new()),
             remote_cache: RwLock::new(cache),
+            syncing_hosts: Mutex::new(HashSet::new()),
             pending_ui: Mutex::new(HashMap::new()),
             subscribers: Mutex::new(Vec::new()),
             sync_seq: AtomicU64::new(0),
@@ -295,8 +312,18 @@ impl Hub {
     pub fn dispatch_prepared_chat(
         self: &Arc<Self>,
         host: &str,
-        prep: OpenChatPrepared,
+        mut prep: OpenChatPrepared,
     ) -> Result<Option<u64>, String> {
+        let canonical_host = self.canonical_host_name(host);
+        if let UiCommandOp::OpenBotChat {
+            host: op_host,
+            env,
+            ..
+        } = &mut prep.op
+        {
+            *op_host = canonical_host.clone();
+            env.insert("TERN_BOT_HOST".into(), canonical_host.clone());
+        }
         let chat_id_opened = prep.chat.id.clone();
         let session_name = match &prep.op {
             UiCommandOp::OpenBotChat { session_name, .. } => session_name.clone(),
@@ -304,7 +331,7 @@ impl Hub {
         };
         let ack = self.execute_ui_command(prep.op, Duration::from_secs(12))?;
         let _ = self.route_rpc(
-            host,
+            &canonical_host,
             "bots.bind_chat_pane",
             json!({
                 "chat_id": chat_id_opened,
@@ -312,8 +339,8 @@ impl Hub {
                 "session_name": session_name,
             }),
         );
-        if !self.is_local_target(host) {
-            let _ = self.sync_remote_host(host);
+        if !self.is_local_target(&canonical_host) {
+            let _ = self.sync_remote_host(&canonical_host);
         }
         self.broadcast_snapshot();
         Ok(ack.pane_id)
@@ -842,23 +869,46 @@ impl Hub {
         });
     }
 
+    pub fn canonical_host_name(&self, host: &str) -> String {
+        let trimmed = host.trim();
+        if self.is_local_target(trimmed) {
+            let fleet = self.fleet.read().unwrap();
+            if let Some(lh) = fleet
+                .hosts
+                .iter()
+                .find(|h| h.kind == "local" && !h.name.trim().is_empty())
+            {
+                return lh.name.clone();
+            }
+            return self.engine.local_host_name();
+        }
+        {
+            let fleet = self.fleet.read().unwrap();
+            if let Some(fh) = fleet
+                .hosts
+                .iter()
+                .find(|h| h.name.eq_ignore_ascii_case(trimmed))
+            {
+                return fh.name.clone();
+            }
+        }
+        if let Ok(Some(rec)) = self.engine.db.get_remote_host(trimmed) {
+            return rec.name;
+        }
+        trimmed.to_string()
+    }
+
     pub fn register_transport(&self, host_name: impl Into<String>, transport: Arc<dyn HostTransport>) {
+        let name = host_name.into();
         self.transports
             .lock()
             .unwrap()
-            .insert(host_name.into(), transport);
+            .insert(cache_key(&name), transport);
     }
 
     pub fn invalidate_remote_transport(&self, host_name: &str) {
-        let mut map = self.transports.lock().unwrap();
-        let keys: Vec<String> = map
-            .keys()
-            .filter(|k| k.eq_ignore_ascii_case(host_name))
-            .cloned()
-            .collect();
-        for k in keys {
-            map.remove(&k);
-        }
+        let key = cache_key(host_name);
+        self.transports.lock().unwrap().remove(&key);
     }
 
     pub fn mark_remote_cache_ready(
@@ -867,13 +917,16 @@ impl Hub {
         build_id: &str,
         plugin_version: Option<&str>,
     ) {
+        let canonical = self.canonical_host_name(host_name);
+        let key = cache_key(&canonical);
         let mut cache = self.remote_cache.write().unwrap();
         let entry = cache
-            .entry(host_name.to_string())
+            .entry(key)
             .or_insert_with(|| RemoteHostCache {
-                host_name: host_name.to_string(),
+                host_name: canonical.clone(),
                 ..Default::default()
             });
+        entry.host_name = canonical;
         entry.online = true;
         entry.daemon_version = Some(build_id.to_string());
         if let Some(pv) = plugin_version {
@@ -884,10 +937,24 @@ impl Hub {
     }
 
     pub fn clear_remote_cache_online(&self, host_name: &str, err: Option<String>) {
+        let key = cache_key(host_name);
         let mut cache = self.remote_cache.write().unwrap();
-        if let Some(entry) = cache.get_mut(host_name) {
+        if let Some(entry) = cache.get_mut(&key) {
             entry.online = false;
             entry.last_error = err;
+        }
+    }
+
+    pub fn clear_remote_cache_disabled(&self, host_name: &str) {
+        let key = cache_key(host_name);
+        let mut cache = self.remote_cache.write().unwrap();
+        if let Some(entry) = cache.get_mut(&key) {
+            entry.online = false;
+            entry.last_error = None;
+            entry.synced_at = 0;
+            entry.bots.clear();
+            entry.items.clear();
+            entry.automations.clear();
         }
     }
 
@@ -1022,12 +1089,13 @@ impl Hub {
                     transport: kind,
                     state: h.state.clone(),
                 };
+                let hkey = cache_key(&h.name);
                 let changed = {
                     let mut last = self.last_persisted_remotes.lock().unwrap();
-                    if last.get(&h.name) == Some(&persist_key) {
+                    if last.get(&hkey) == Some(&persist_key) {
                         false
                     } else {
-                        last.insert(h.name.clone(), persist_key);
+                        last.insert(hkey.clone(), persist_key);
                         true
                     }
                 };
@@ -1041,10 +1109,11 @@ impl Hub {
                     );
                 }
                 let mut cache = self.remote_cache.write().unwrap();
-                let entry = cache.entry(h.name.clone()).or_insert_with(|| RemoteHostCache {
+                let entry = cache.entry(hkey).or_insert_with(|| RemoteHostCache {
                     host_name: h.name.clone(),
                     ..Default::default()
                 });
+                entry.host_name = h.name.clone();
                 entry.address = h.address.clone();
                 entry.transport = kind;
                 entry.rtt_ms = h.rtt_ms;
@@ -1093,21 +1162,28 @@ impl Hub {
         let local_name = self.engine.local_host_name();
 
         let mut hosts = Vec::new();
-        let active_by_host = self
+        let active_by_host: HashMap<String, u32> = self
             .engine
             .db
             .count_active_dispatches_by_host()
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .into_iter()
+            .fold(HashMap::new(), |mut acc, (k, v)| {
+                *acc.entry(cache_key(&k)).or_insert(0) += v;
+                acc
+            });
         let local_fleet = fleet.hosts.iter().find(|h| h.kind == "local");
         let resolved_local = local_fleet
             .map(|h| h.name.clone())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| local_name.clone());
-        let local_active = active_by_host
-            .get(&resolved_local)
-            .copied()
-            .unwrap_or(0)
-            + active_by_host.get("local").copied().unwrap_or(0);
+        let local_key = cache_key(&resolved_local);
+        let local_active = active_by_host.get(&local_key).copied().unwrap_or(0)
+            + if local_key != "local" {
+                active_by_host.get("local").copied().unwrap_or(0)
+            } else {
+                0
+            };
         let local_plugin_version = crate::remote_install::local_plugin_stamp_cached();
         hosts.push(HostBotStatus {
             host_name: resolved_local.clone(),
@@ -1168,11 +1244,12 @@ impl Hub {
             let cache = self.remote_cache.read().unwrap();
             let mut seen_remote = std::collections::HashSet::new();
             for fh in fleet.hosts.iter().filter(|h| h.kind == "remote") {
-                seen_remote.insert(fh.name.clone());
+                let fh_key = cache_key(&fh.name);
+                seen_remote.insert(fh_key.clone());
                 let transport = classify_host_transport(fh);
                 let tern_connected = fh.state == "connected";
-                let cached = cache.get(&fh.name);
-                let db_rec = db_remotes.get(&fh.name.to_ascii_lowercase());
+                let cached = cache.get(&fh_key);
+                let db_rec = db_remotes.get(&fh_key);
                 let enabled = db_rec.map(|r| r.enabled).unwrap_or(false);
                 let auto_update = db_rec.map(|r| r.auto_update).unwrap_or(true);
                 let remote_os = db_rec.and_then(|r| r.remote_os.clone());
@@ -1238,7 +1315,7 @@ impl Hub {
                     rtt_ms: fh.rtt_ms,
                     daemon_version,
                     max_concurrent_workers: db_rec.map(|r| r.max_concurrent_workers).unwrap_or(4),
-                    active_workers: active_by_host.get(&fh.name).copied().unwrap_or(0),
+                    active_workers: active_by_host.get(&fh_key).copied().unwrap_or(0),
                     last_error,
                     enabled,
                     auto_update,
@@ -1252,8 +1329,9 @@ impl Hub {
                     installed_plugin_version,
                     plugin_update_available,
                 });
-                if let Some(c) = cached {
+                if enabled && let Some(c) = cached {
                     for mut rb in c.bots.clone() {
+                        rb.host_name = fh.name.clone();
                         if !host_online {
                             rb.status = BotRunStatus::Offline;
                             rb.chats.clear();
@@ -1269,11 +1347,11 @@ impl Hub {
             }
 
             // Include previously synced remote hosts that aren't currently in Tern's fleet list as offline.
-            for (name, c) in cache.iter() {
-                if seen_remote.contains(name) {
+            for (key, c) in cache.iter() {
+                if seen_remote.contains(key) {
                     continue;
                 }
-                let db_rec = db_remotes.get(&name.to_ascii_lowercase());
+                let db_rec = db_remotes.get(key);
                 let enabled = db_rec.map(|r| r.enabled).unwrap_or(false);
                 let auto_update = db_rec.map(|r| r.auto_update).unwrap_or(true);
                 let installed_build_id = db_rec
@@ -1300,7 +1378,7 @@ impl Hub {
                         .unwrap_or(RemoteInstallState::Disabled)
                 };
                 hosts.push(HostBotStatus {
-                    host_name: name.clone(),
+                    host_name: c.host_name.clone(),
                     host_kind: "remote".into(),
                     address: c.address.clone(),
                     transport: c.transport,
@@ -1326,11 +1404,14 @@ impl Hub {
                     installed_plugin_version,
                     plugin_update_available,
                 });
-                for mut rb in c.bots.clone() {
-                    rb.status = BotRunStatus::Offline;
-                    rb.chats.clear();
-                    rb.workers.clear();
-                    bots.push(rb);
+                if enabled {
+                    for mut rb in c.bots.clone() {
+                        rb.host_name = c.host_name.clone();
+                        rb.status = BotRunStatus::Offline;
+                        rb.chats.clear();
+                        rb.workers.clear();
+                        bots.push(rb);
+                    }
                 }
             }
         }
@@ -1659,7 +1740,9 @@ impl Hub {
     fn resolve_or_connect_transport(
         self: &Arc<Self>,
         host_name: &str,
+        allow_relay_pane_fallback: bool,
     ) -> Result<Arc<dyn HostTransport>, String> {
+        let hkey = cache_key(host_name);
         let db_rec = self.engine.db.get_remote_host(host_name).ok().flatten();
         if let Some(rec) = &db_rec
             && !rec.enabled
@@ -1667,7 +1750,7 @@ impl Hub {
             return Err(format!("host_disabled: remote host '{host_name}' is toggled off"));
         }
 
-        if let Some(existing) = self.transports.lock().unwrap().get(host_name).cloned()
+        if let Some(existing) = self.transports.lock().unwrap().get(&hkey).cloned()
             && existing.is_online()
         {
             return Ok(existing);
@@ -1714,7 +1797,11 @@ impl Hub {
                     }
                     Err(ssh_err) => {
                         if self.has_bridge_subscriber() {
-                            let relay = self.make_relay_transport(fh.name.clone(), remote_bin);
+                            let relay = self.make_relay_transport(
+                                fh.name.clone(),
+                                remote_bin,
+                                allow_relay_pane_fallback,
+                            );
                             return Ok(relay);
                         }
                         return Err(ssh_err);
@@ -1724,7 +1811,7 @@ impl Hub {
         }
 
         if self.has_bridge_subscriber() {
-            Ok(self.make_relay_transport(fh.name, remote_bin))
+            Ok(self.make_relay_transport(fh.name, remote_bin, allow_relay_pane_fallback))
         } else {
             Err(format!(
                 "relay_unavailable: host '{host_name}' uses Tern Relay and no Tern window is connected"
@@ -1736,6 +1823,7 @@ impl Hub {
         self: &Arc<Self>,
         host_name: String,
         remote_bin: Option<String>,
+        allow_pane_fallback: bool,
     ) -> Arc<dyn HostTransport> {
         let hub = Arc::downgrade(self);
         let exec: RelayExecFn = Arc::new(move |op, timeout| {
@@ -1745,7 +1833,12 @@ impl Hub {
             let ack = h.execute_ui_command(op, timeout)?;
             Ok(ack.output)
         });
-        Arc::new(TernRelayTransport::with_remote_bin(host_name, remote_bin, exec))
+        Arc::new(TernRelayTransport::with_remote_bin_and_fallback(
+            host_name,
+            remote_bin,
+            allow_pane_fallback,
+            exec,
+        ))
     }
 
     pub fn route_rpc(
@@ -1753,6 +1846,16 @@ impl Hub {
         host_name: &str,
         method: &str,
         params: Value,
+    ) -> Result<Value, String> {
+        self.route_rpc_with_options(host_name, method, params, true)
+    }
+
+    pub fn route_rpc_with_options(
+        self: &Arc<Self>,
+        host_name: &str,
+        method: &str,
+        params: Value,
+        allow_relay_pane_fallback: bool,
     ) -> Result<Value, String> {
         if self.is_local_target(host_name) {
             let resp = self.engine.handle_rpc(RpcRequest {
@@ -1767,12 +1870,14 @@ impl Hub {
             return Err(format!("{}: {}", err.code, err.message));
         }
 
-        let transport = self.resolve_or_connect_transport(host_name)?;
+        let hkey = cache_key(host_name);
+        let transport = self.resolve_or_connect_transport(host_name, allow_relay_pane_fallback)?;
         match transport.call(method, params.clone(), Duration::from_secs(15)) {
             Ok(v) => Ok(v),
             Err(err) if err.starts_with("transport_closed") || err.starts_with("transport_offline") => {
-                self.transports.lock().unwrap().remove(host_name);
-                let retry_tr = self.resolve_or_connect_transport(host_name)?;
+                self.transports.lock().unwrap().remove(&hkey);
+                let retry_tr =
+                    self.resolve_or_connect_transport(host_name, allow_relay_pane_fallback)?;
                 retry_tr.call(method, params, Duration::from_secs(15))
             }
             Err(err) => Err(err),
@@ -1780,38 +1885,67 @@ impl Hub {
     }
 
     pub fn sync_remote_host(self: &Arc<Self>, host_name: &str) -> Result<(), String> {
-        let db_rec = self.engine.db.get_remote_host(host_name).ok().flatten();
+        self.sync_remote_host_with_options(host_name, true)
+    }
+
+    pub fn sync_remote_host_with_options(
+        self: &Arc<Self>,
+        host_name: &str,
+        allow_relay_pane_fallback: bool,
+    ) -> Result<(), String> {
+        let canonical = self.canonical_host_name(host_name);
+        let hkey = cache_key(&canonical);
+        {
+            let mut syncing = self.syncing_hosts.lock().unwrap();
+            if !syncing.insert(hkey.clone()) {
+                return Ok(());
+            }
+        }
+        let _sync_guard = HostSyncGuard {
+            set: &self.syncing_hosts,
+            key: hkey.clone(),
+        };
+
+        let db_rec = self.engine.db.get_remote_host(&canonical).ok().flatten();
         if db_rec.as_ref().map(|r| !r.enabled).unwrap_or(true) {
-            self.clear_remote_cache_online(host_name, None);
+            self.clear_remote_cache_disabled(&canonical);
             return Ok(());
         }
 
-        let ping_res = self.route_rpc(host_name, "ping", json!({}));
+        let mark_err = |err: &str| {
+            let mut cache = self.remote_cache.write().unwrap();
+            let entry = cache
+                .entry(hkey.clone())
+                .or_insert_with(|| RemoteHostCache {
+                    host_name: canonical.clone(),
+                    ..Default::default()
+                });
+            entry.host_name = canonical.clone();
+            entry.online = false;
+            entry.last_error = Some(err.to_string());
+        };
+
+        let ping_res = self.route_rpc_with_options(
+            &canonical,
+            "ping",
+            json!({}),
+            allow_relay_pane_fallback,
+        );
         let ping_val = match ping_res {
             Ok(v) => v,
             Err(err) => {
-                {
-                    let mut cache = self.remote_cache.write().unwrap();
-                    let entry = cache
-                        .entry(host_name.to_string())
-                        .or_insert_with(|| RemoteHostCache {
-                            host_name: host_name.to_string(),
-                            ..Default::default()
-                        });
-                    entry.online = false;
-                    entry.last_error = Some(err.clone());
-                }
+                mark_err(&err);
                 let target_key = crate::remote_install::combined_target_key();
                 if let Some(rec) = &db_rec
                     && rec.enabled
                     && rec.auto_update
                     && rec.last_failed_build_id.as_deref() != Some(target_key.as_str())
                     && rec.installed_build_id.as_deref() != Some(crate::version::BUILD_ID)
-                    && !self.install_coord.is_in_flight(host_name)
+                    && !self.install_coord.is_in_flight(&canonical)
                     && !err.starts_with("host_offline:")
                     && !err.starts_with("host_not_found:")
                 {
-                    spawn_provision_or_update(Arc::clone(self), host_name.to_string(), false);
+                    spawn_provision_or_update(Arc::clone(self), canonical.clone(), false);
                 }
                 return Err(err);
             }
@@ -1855,7 +1989,7 @@ impl Hub {
 
         if has_tern.is_some() || remote_plugin_version.is_some() || plugin_linked {
             let _ = self.engine.db.update_remote_host_plugin(
-                host_name,
+                &canonical,
                 Some(remote_plugin_version.as_deref()),
                 has_tern,
                 Some(plugin_linked),
@@ -1863,9 +1997,9 @@ impl Hub {
         }
 
         if bot_outdated || plugin_outdated {
-            if !self.install_coord.is_in_flight(host_name) {
+            if !self.install_coord.is_in_flight(&canonical) {
                 let _ = self.engine.db.update_remote_host_install(
-                    host_name,
+                    &canonical,
                     RemoteInstallState::Outdated,
                     None,
                     r_os,
@@ -1879,12 +2013,12 @@ impl Hub {
                     && rec.auto_update
                     && rec.last_failed_build_id.as_deref() != Some(target_key.as_str())
                 {
-                    spawn_provision_or_update(Arc::clone(self), host_name.to_string(), false);
+                    spawn_provision_or_update(Arc::clone(self), canonical.clone(), false);
                 }
             }
-        } else if !self.install_coord.is_in_flight(host_name) {
+        } else if !self.install_coord.is_in_flight(&canonical) {
             let _ = self.engine.db.update_remote_host_install(
-                host_name,
+                &canonical,
                 RemoteInstallState::Ready,
                 None,
                 r_os,
@@ -1896,49 +2030,77 @@ impl Hub {
             );
         }
 
-        let bots_val = self.route_rpc(host_name, "bots.list", json!({}))?;
+        let bots_val = match self.route_rpc_with_options(
+            &canonical,
+            "bots.list",
+            json!({}),
+            allow_relay_pane_fallback,
+        ) {
+            Ok(v) => v,
+            Err(err) => {
+                mark_err(&err);
+                return Err(err);
+            }
+        };
         let mut bots: Vec<BotSummary> = bots_val
             .get("bots")
             .cloned()
             .and_then(|v| serde_json::from_value(v).ok())
             .unwrap_or_default();
         for b in &mut bots {
-            b.host_name = host_name.to_string();
+            b.host_name = canonical.clone();
         }
 
-        let items_val = self.route_rpc(host_name, "items.list", json!({}))?;
+        let items_val = match self.route_rpc_with_options(
+            &canonical,
+            "items.list",
+            json!({}),
+            allow_relay_pane_fallback,
+        ) {
+            Ok(v) => v,
+            Err(err) => {
+                mark_err(&err);
+                return Err(err);
+            }
+        };
         let mut items: Vec<WorkItemSummary> = items_val
             .get("items")
             .cloned()
             .and_then(|v| serde_json::from_value(v).ok())
             .unwrap_or_default();
         for it in &mut items {
-            it.host_name = host_name.to_string();
+            it.host_name = canonical.clone();
             if let Some((_, slug)) = it.bot_ref.split_once('/') {
-                it.bot_ref = format!("{host_name}/{slug}");
+                it.bot_ref = format!("{canonical}/{slug}");
             }
         }
 
         let mut automations: Vec<AutomationSummary> = self
-            .route_rpc(host_name, "auto.list", json!({}))
+            .route_rpc_with_options(
+                &canonical,
+                "auto.list",
+                json!({}),
+                allow_relay_pane_fallback,
+            )
             .ok()
             .and_then(|v| v.get("automations").cloned())
             .and_then(|v| serde_json::from_value(v).ok())
             .unwrap_or_default();
         for a in &mut automations {
             if let Some((_, slug)) = a.bot_ref.split_once('/') {
-                a.bot_ref = format!("{host_name}/{slug}");
+                a.bot_ref = format!("{canonical}/{slug}");
             }
         }
 
         {
             let mut cache = self.remote_cache.write().unwrap();
             let entry = cache
-                .entry(host_name.to_string())
+                .entry(hkey)
                 .or_insert_with(|| RemoteHostCache {
-                    host_name: host_name.to_string(),
+                    host_name: canonical.clone(),
                     ..Default::default()
                 });
+            entry.host_name = canonical;
             entry.online = true;
             entry.daemon_version = version;
             entry.installed_plugin_version = remote_plugin_version;
@@ -1963,19 +2125,22 @@ impl Hub {
             .list_remote_host_records()
             .unwrap_or_default()
             .into_iter()
-            .map(|r| (r.name.to_ascii_lowercase(), r))
+            .map(|r| (cache_key(&r.name), r))
             .collect();
 
-        let (ssh_targets, relay_update_targets) = {
+        let (sync_targets, relay_update_targets) = {
             let fleet = self.fleet.read().unwrap();
             let registered = self.transports.lock().unwrap();
-            let mut ssh_names = Vec::new();
+            let mut targets = Vec::new();
+            let mut seen_low = HashSet::new();
             let mut relay_updates = Vec::new();
+            let has_bridge = self.has_bridge_subscriber();
             for h in &fleet.hosts {
                 if h.kind != "remote" || h.state != "connected" {
                     continue;
                 }
-                let Some(rec) = db_map.get(&h.name.to_ascii_lowercase()) else {
+                let hlow = cache_key(&h.name);
+                let Some(rec) = db_map.get(&hlow) else {
                     continue;
                 };
                 if !rec.enabled || self.install_coord.is_in_flight(&h.name) {
@@ -1999,34 +2164,48 @@ impl Hub {
                     && rec.has_tern.unwrap_or(true)
                     && !rec.plugin_linked
                     && rec.installed_plugin_version.as_deref() != local_pver.as_deref();
-                if kind == HostTransportKind::Ssh || registered.contains_key(&h.name) {
-                    ssh_names.push(h.name.clone());
-                } else if kind == HostTransportKind::TernRelay
-                    && rec.auto_update
-                    && (rec.installed_build_id.as_deref() != Some(crate::version::BUILD_ID)
-                        || plugin_outdated)
-                    && rec.last_failed_build_id.as_deref() != Some(target_key.as_str())
-                    && !self.install_coord.is_in_flight(&h.name)
-                {
-                    relay_updates.push(h.name.clone());
+                if kind == HostTransportKind::Ssh || registered.contains_key(&hlow) {
+                    if seen_low.insert(hlow) {
+                        targets.push(h.name.clone());
+                    }
+                } else if kind == HostTransportKind::TernRelay {
+                    if has_bridge && seen_low.insert(hlow) {
+                        targets.push(h.name.clone());
+                    }
+                    if has_bridge
+                        && rec.auto_update
+                        && (rec.installed_build_id.as_deref() != Some(crate::version::BUILD_ID)
+                            || plugin_outdated)
+                        && rec.last_failed_build_id.as_deref() != Some(target_key.as_str())
+                        && !self.install_coord.is_in_flight(&h.name)
+                    {
+                        relay_updates.push(h.name.clone());
+                    }
                 }
             }
             for k in registered.keys() {
-                let is_enabled = db_map
-                    .get(&k.to_ascii_lowercase())
-                    .map(|r| r.enabled)
-                    .unwrap_or(false);
-                if is_enabled && !ssh_names.iter().any(|n| n == k) {
-                    ssh_names.push(k.clone());
+                let klow = cache_key(k);
+                if let Some(rec) = db_map.get(&klow)
+                    && rec.enabled
+                    && seen_low.insert(klow)
+                {
+                    targets.push(rec.name.clone());
                 }
             }
-            (ssh_names, relay_updates)
+            (targets, relay_updates)
         };
 
-        let mut any = false;
-        for name in ssh_targets {
-            let _ = self.sync_remote_host(&name);
-            any = true;
+        let any = !sync_targets.is_empty();
+        if any {
+            std::thread::scope(|s| {
+                for name in &sync_targets {
+                    let h = Arc::clone(self);
+                    let target = name.clone();
+                    s.spawn(move || {
+                        let _ = h.sync_remote_host_with_options(&target, false);
+                    });
+                }
+            });
         }
         if self.has_bridge_subscriber() {
             for rname in relay_update_targets {
@@ -2056,7 +2235,7 @@ impl Hub {
             spawn_provision_or_update(Arc::clone(self), host_name.to_string(), false);
         } else {
             self.invalidate_remote_transport(host_name);
-            self.clear_remote_cache_online(host_name, None);
+            self.clear_remote_cache_disabled(host_name);
             self.broadcast_snapshot();
         }
         Ok(())
@@ -2142,7 +2321,7 @@ impl Hub {
                             != Some(crate::version::BUILD_ID)
                             || plugin_outdated;
                         let unsynced = cache
-                            .get(&h.name)
+                            .get(&cache_key(&h.name))
                             .map(|c| c.synced_at == 0 || !c.online)
                             .unwrap_or(true);
                         unsynced || outdated
@@ -2499,17 +2678,37 @@ impl Hub {
                 }
             }
             BridgeToHub::BotRefresh => {
+                let db_map: HashMap<String, crate::db::bots::RemoteHostRecord> = self
+                    .engine
+                    .db
+                    .list_remote_host_records()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|r| (cache_key(&r.name), r))
+                    .collect();
                 let remote_names: Vec<String> = self
                     .fleet
                     .read()
                     .unwrap()
                     .hosts
                     .iter()
-                    .filter(|h| h.kind == "remote" && h.state == "connected")
+                    .filter(|h| {
+                        h.kind == "remote"
+                            && h.state == "connected"
+                            && db_map.get(&cache_key(&h.name)).is_some_and(|r| r.enabled)
+                    })
                     .map(|h| h.name.clone())
                     .collect();
-                for name in remote_names {
-                    let _ = self.sync_remote_host(&name);
+                if !remote_names.is_empty() {
+                    std::thread::scope(|s| {
+                        for name in &remote_names {
+                            let h = Arc::clone(self);
+                            let target = name.clone();
+                            s.spawn(move || {
+                                let _ = h.sync_remote_host_with_options(&target, true);
+                            });
+                        }
+                    });
                 }
                 self.force_broadcast_snapshot();
             }
@@ -3390,13 +3589,27 @@ impl Hub {
                     .list_bot_records()
                     .map(|v| v.len())
                     .unwrap_or(0);
+                let db_remotes = self
+                    .engine
+                    .db
+                    .list_remote_host_records()
+                    .unwrap_or_default();
+                let enabled_low: HashSet<String> = db_remotes
+                    .iter()
+                    .filter(|r| r.enabled)
+                    .map(|r| cache_key(&r.name))
+                    .collect();
                 let (remote_bots, remote_needs_you): (usize, usize) = {
                     let cache = self.remote_cache.read().unwrap();
-                    let bots: usize = cache.values().map(|c| c.bots.len()).sum();
+                    let bots: usize = cache
+                        .iter()
+                        .filter(|(k, _)| enabled_low.contains(*k))
+                        .map(|(_, c)| c.bots.len())
+                        .sum();
                     let ny: usize = cache
-                        .values()
-                        .filter(|c| c.online)
-                        .flat_map(|c| c.items.iter())
+                        .iter()
+                        .filter(|(k, c)| enabled_low.contains(*k) && c.online)
+                        .flat_map(|(_, c)| c.items.iter())
                         .filter(|i| i.status == tern_bot_proto::WorkItemStatus::NeedsYou)
                         .count();
                     (bots, ny)
@@ -3410,13 +3623,7 @@ impl Hub {
                         .iter()
                         .filter(|h| h.kind == "remote")
                         .count();
-                    let db_rem = self
-                        .engine
-                        .db
-                        .list_remote_host_records()
-                        .map(|v| v.len())
-                        .unwrap_or(0);
-                    1 + rem_in_fleet.max(db_rem)
+                    1 + rem_in_fleet.max(db_remotes.len())
                 };
                 let local_needs_you = self
                     .engine
@@ -3838,7 +4045,11 @@ impl Hub {
                     .cloned()
                     .unwrap_or(Value::Object(Default::default()));
                 match self.route_rpc(host, inner_method, inner_params) {
-                    Ok(v) => {
+                    Ok(mut v) => {
+                        if !self.is_local_target(host) {
+                            let canonical = self.canonical_host_name(host);
+                            normalize_routed_host_value(inner_method, &canonical, &mut v);
+                        }
                         if matches!(
                             inner_method,
                             "mail.send"
@@ -4017,4 +4228,53 @@ fn effective_waiting_kind(p: &FleetPane) -> String {
                 "input".into()
             }
         })
+}
+
+fn normalize_routed_host_value(method: &str, canonical_host: &str, val: &mut Value) {
+    let rewrite_bot_obj = |obj: &mut serde_json::Map<String, Value>| {
+        obj.insert("host_name".into(), json!(canonical_host));
+    };
+    let rewrite_bot_ref_field = |obj: &mut serde_json::Map<String, Value>| {
+        if let Some(br) = obj.get("bot_ref").and_then(Value::as_str)
+            && let Some((_, slug)) = br.split_once('/')
+        {
+            obj.insert("bot_ref".into(), json!(format!("{canonical_host}/{slug}")));
+        }
+    };
+    match method {
+        "bots.list" => {
+            if let Some(arr) = val.get_mut("bots").and_then(Value::as_array_mut) {
+                for item in arr {
+                    if let Some(obj) = item.as_object_mut() {
+                        rewrite_bot_obj(obj);
+                    }
+                }
+            }
+        }
+        "bots.show" | "bots.create" | "bots.update" | "bots.set_paused" => {
+            if let Some(obj) = val.get_mut("bot").and_then(Value::as_object_mut) {
+                rewrite_bot_obj(obj);
+            }
+        }
+        "items.list" => {
+            if let Some(arr) = val.get_mut("items").and_then(Value::as_array_mut) {
+                for item in arr {
+                    if let Some(obj) = item.as_object_mut() {
+                        obj.insert("host_name".into(), json!(canonical_host));
+                        rewrite_bot_ref_field(obj);
+                    }
+                }
+            }
+        }
+        "auto.list" => {
+            if let Some(arr) = val.get_mut("automations").and_then(Value::as_array_mut) {
+                for item in arr {
+                    if let Some(obj) = item.as_object_mut() {
+                        rewrite_bot_ref_field(obj);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
 }

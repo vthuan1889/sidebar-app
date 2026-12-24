@@ -248,8 +248,10 @@ end
 
 local function build_launch_cmd_line(op: { [string]: any }, host_kind: string, cwd: string?, include_env: boolean?): string
 	local prog = tostring(op.program or "omp")
+	local env_home = if type(op.env) == "table" and type(op.env.TERN_BOT_HOME) == "string" then op.env.TERN_BOT_HOME else nil
 	local is_win = (host_kind == "local" and tern.runtime.os == "windows")
 		or (type(cwd) == "string" and string.match(cwd, "^[A-Za-z]:") ~= nil)
+		or (env_home ~= nil and string.match(env_home, "^[A-Za-z]:") ~= nil)
 	local parts: { string } = {}
 	if include_env == true and type(op.env) == "table" then
 		local keys: { string } = {}
@@ -404,6 +406,71 @@ local function schedule_late_shell_cleanup(sess_id: number, keep_pane: number, w
 	step(1)
 end
 
+local function pane_matches_target_host(cx: WindowCx, pane_id: number, target_host: string): boolean
+	local tid: number? = nil
+	local ok_to, found_tid = pcall(function()
+		return cx.session:tab_of(pane_id)
+	end)
+	if ok_to and type(found_tid) == "number" then
+		tid = found_tid
+	else
+		local ok_pi, pinfo = pcall(function()
+			return cx.session:pane(pane_id)
+		end)
+		if ok_pi and pinfo and type(pinfo.tab) == "number" then
+			tid = pinfo.tab
+		end
+	end
+	if not tid then
+		return false
+	end
+	local sid: number? = nil
+	local ok_t, tlist = pcall(function()
+		return cx.session:tabs()
+	end)
+	if ok_t and type(tlist) == "table" then
+		for _, t in ipairs(tlist) do
+			if t.id == tid then
+				sid = t.session
+				break
+			end
+		end
+	end
+	if not sid then
+		return false
+	end
+	local host_id: number? = nil
+	local ok_s, slist = pcall(function()
+		return cx.sessions:list()
+	end)
+	if ok_s and type(slist) == "table" then
+		for _, s in ipairs(slist) do
+			if s.id == sid then
+				host_id = s.host
+				break
+			end
+		end
+	end
+	if host_id == nil then
+		return false
+	end
+	local ok_h, hlist = pcall(function()
+		return cx.hosts:list()
+	end)
+	if ok_h and type(hlist) == "table" then
+		local want_low = string.lower(target_host)
+		for _, h in ipairs(hlist) do
+			if h.id == host_id then
+				if want_low == "" or want_low == "local" then
+					return h.kind == "local"
+				end
+				return string.lower(h.name or "") == want_low
+			end
+		end
+	end
+	return false
+end
+
 local function serve_bot_ui_command(cx: WindowCx, cmd: { [string]: any })
 	local cmd_id = tostring(cmd.id or "")
 	local op = cmd.op
@@ -425,12 +492,13 @@ local function serve_bot_ui_command(cx: WindowCx, cmd: { [string]: any })
 				op.use_tern_native_agent = false
 			end
 		end
+		local target_host = if type(op.host) == "string" and op.host ~= "" then op.host else "local"
 		local existing_pid = tonumber(op.existing_pane_id)
 		if existing_pid then
 			local ok_p, pinfo = pcall(function()
 				return cx.session:pane(existing_pid)
 			end)
-			if ok_p and pinfo then
+			if ok_p and pinfo and pane_matches_target_host(cx, existing_pid, target_host) then
 				if op.focus ~= false then
 					actions.focus_session_tab_pane(cx, nil, nil, existing_pid, notify_dirty)
 				end
@@ -438,7 +506,6 @@ local function serve_bot_ui_command(cx: WindowCx, cmd: { [string]: any })
 				return
 			end
 		end
-		local target_host = if type(op.host) == "string" and op.host ~= "" then op.host else "local"
 		local sess_name = tostring(op.session_name or ("bot:" .. tostring(op.bot_slug or "bot")))
 		local want_focus = (op.focus ~= false)
 		local prev_host_id: number? = nil
@@ -561,6 +628,12 @@ local function serve_bot_ui_command(cx: WindowCx, cmd: { [string]: any })
 				end
 			end
 
+			if not target_sid then
+				info.release_suppress()
+				ack_bot_ui(cmd_id, false, nil, nil, nil, "failed to create/find session on target host '" .. target_host .. "'")
+				return
+			end
+
 			local local_suppressed = false
 			local local_released = false
 			local function release_local_suppress()
@@ -582,6 +655,22 @@ local function serve_bot_ui_command(cx: WindowCx, cmd: { [string]: any })
 					pcall(function()
 						scx.sessions:switch(target_sid)
 					end)
+				end
+				local ok_ch2, ch2 = pcall(function()
+					return scx.hosts:current()
+				end)
+				if not ok_ch2 or not ch2 or ch2.id ~= info.target_id then
+					release_local_suppress()
+					info.release_suppress()
+					ack_bot_ui(
+						cmd_id,
+						false,
+						nil,
+						target_sid,
+						nil,
+						"host mismatch before launching tab (expected '" .. target_host .. "')"
+					)
+					return
 				end
 				local launched_pane: number? = nil
 				if info.target_kind == "local" then
@@ -778,8 +867,9 @@ local function serve_bot_ui_command(cx: WindowCx, cmd: { [string]: any })
 				end
 			end
 			if ok_s and type(slist) == "table" then
+				local hname_low = if hname then string.lower(hname) else ""
 				for _, s in ipairs(slist) do
-					if s.name == sname and (not hname or hname == "" or host_id_by_name[s.host] == hname) then
+					if s.name == sname and (hname_low == "" or string.lower(host_id_by_name[s.host] or "") == hname_low) then
 						found_sid = s.id
 						break
 					end

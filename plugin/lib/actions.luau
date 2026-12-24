@@ -133,8 +133,9 @@ function M.run_on_host(
 				end
 			end
 		else
+			local want_low = string.lower(want_host_name)
 			for _, h in ipairs(hlist) do
-				if h.name == want_host_name then
+				if string.lower(h.name) == want_low then
 					target = h
 					break
 				end

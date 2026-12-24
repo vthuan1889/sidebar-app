@@ -29,6 +29,7 @@ struct AuthHello {
 
 pub fn run_daemon(paths: Paths, listen: Option<&str>) -> Result<(), String> {
     let engine = Arc::new(LocalEngine::open(paths.clone())?);
+    let _ = crate::home::sync_builtin_global_skill();
     // Refresh preamble/AGENTS.md/CLAUDE.md for existing bots without recreating missing homes.
     for bot in engine.db.list_bot_records().unwrap_or_default() {
         let home_dir = engine.paths.bot_home(&bot.slug);

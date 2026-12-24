@@ -1014,6 +1014,7 @@ fn run(cli: Cli) -> Result<(), String> {
             params_b64,
             framed,
         } => {
+            let _ = tern_bot::home::sync_builtin_global_skill();
             let params = match params_b64 {
                 Some(b64) => {
                     let bytes = base64_decode(&b64)?;

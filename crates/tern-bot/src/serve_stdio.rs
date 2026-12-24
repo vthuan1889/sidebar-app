@@ -5,6 +5,7 @@ use tern_bot_proto::{RpcRequest, RpcResponse};
 use crate::engine::LocalEngine;
 
 pub fn run_serve_stdio(engine: &LocalEngine) -> Result<(), String> {
+    let _ = crate::home::sync_builtin_global_skill();
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
     let mut out = std::io::BufWriter::new(stdout.lock());

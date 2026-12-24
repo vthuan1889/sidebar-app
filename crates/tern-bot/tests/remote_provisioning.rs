@@ -206,6 +206,7 @@ fn minimal_source_tarball_excludes_sidebar_and_target() {
     assert!(root_cargo.contains("crates/tern-bot"));
     assert!(root_cargo.contains("crates/tern-bot-proto"));
     assert!(names.iter().any(|p| p == "crates/tern-bot/build.rs"));
+    assert!(names.iter().any(|p| p == "crates/tern-bot/skills/tern-bot/SKILL.md"));
     assert!(names.iter().any(|p| p == "crates/tern-bot-proto/Cargo.toml"));
     assert!(!names.iter().any(|p| p.contains("/target/")));
     assert!(!names.iter().any(|p| p == "src/main.rs"));

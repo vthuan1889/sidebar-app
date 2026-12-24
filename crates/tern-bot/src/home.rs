@@ -10,6 +10,47 @@ use crate::paths::{atomic_write_text, today_iso_date};
 
 pub const MEMORY_SEED_INTRO: &str =
     "<!-- TTbot long-term memory index. Keep lines concise and dated. Never store secrets. -->";
+pub const BUILTIN_TERN_BOT_SKILL: &str = include_str!("../skills/tern-bot/SKILL.md");
+
+const GLOBAL_SKILL_REL_PATHS: &[&str] = &[
+    ".agents/skills/tern-bot/SKILL.md",
+    ".gemini/skills/tern-bot/SKILL.md",
+    ".omp/agent/skills/tern-bot/SKILL.md",
+    ".claude/skills/tern-bot/SKILL.md",
+];
+
+/// Writes the embedded `tern-bot` SKILL.md (canonical LF) into all global harness skill dirs
+/// under `user_home`. Skips writing any target whose bytes already match (zero disk churn).
+pub fn sync_builtin_global_skill_into(user_home: &Path) -> Vec<String> {
+    let normalized = BUILTIN_TERN_BOT_SKILL.replace("\r\n", "\n");
+    let expected = normalized.as_bytes();
+    let mut warnings = Vec::new();
+    for rel in GLOBAL_SKILL_REL_PATHS {
+        let dest = user_home.join(rel);
+        if let Ok(cur) = fs::read(&dest)
+            && cur.as_slice() == expected
+        {
+            continue;
+        }
+        if let Err(e) = atomic_write_text(&dest, &normalized, false) {
+            warnings.push(format!("{rel}: {e}"));
+        }
+    }
+    warnings
+}
+
+pub fn sync_builtin_global_skill() -> Vec<String> {
+    if std::env::var_os("TERN_BOT_SKIP_GLOBAL_SKILL_SYNC").is_some() {
+        return Vec::new();
+    }
+    let Some(home) = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+    else {
+        return vec!["cannot resolve user home directory".into()];
+    };
+    sync_builtin_global_skill_into(&home)
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BotToml {

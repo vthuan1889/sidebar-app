@@ -109,7 +109,7 @@ Bot skills live in `<bot-home>/skills/<name>/SKILL.md` (`name` = kebab-case dir 
 
 ```sh
 tern-bot skill list <bot> --json
-tern-bot skill sync <bot>            # distribute to omp/agy + enabled online remote hosts
+tern-bot skill sync <bot>            # link <bot-home>/skills into .omp/.agents/.claude (global tern-bot skill auto-syncs across hosts with tern-bot updates)
 tern-bot host ls --json
 tern-bot host enable <host> / disable <host> / update <host>
 ```

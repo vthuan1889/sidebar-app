@@ -740,3 +740,38 @@ fn preamble_includes_event_driven_wake_guidance_for_all_roles() {
     assert!(orch_pre.contains("tern-bot fleet ls"));
     assert!(!worker_pre.contains("run create"));
 }
+
+#[test]
+fn builtin_global_skill_syncs_all_harnesses_idempotently_with_lf() {
+    let paths = temp_paths("builtin_skill");
+    let fake_home = paths.root.join("home");
+    std::fs::create_dir_all(&fake_home).unwrap();
+
+    let warnings = tern_bot::home::sync_builtin_global_skill_into(&fake_home);
+    assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+
+    let rels = [
+        ".agents/skills/tern-bot/SKILL.md",
+        ".gemini/skills/tern-bot/SKILL.md",
+        ".omp/agent/skills/tern-bot/SKILL.md",
+        ".claude/skills/tern-bot/SKILL.md",
+    ];
+    let mut contents = Vec::new();
+    for rel in rels {
+        let p = fake_home.join(rel);
+        assert!(p.is_file(), "missing synced skill: {}", p.display());
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert!(text.contains("Wake & Event-Driven Coordination"));
+        assert!(!text.contains("\r\n"), "skill should use canonical LF: {rel}");
+        contents.push(text);
+    }
+    assert!(contents.iter().all(|c| c == &contents[0]));
+
+    // Overwrite one target with stale content and re-sync: stale copy heals, others stay exact.
+    let stale_path = fake_home.join(".omp/agent/skills/tern-bot/SKILL.md");
+    std::fs::write(&stale_path, "stale content").unwrap();
+    let warnings2 = tern_bot::home::sync_builtin_global_skill_into(&fake_home);
+    assert!(warnings2.is_empty(), "unexpected warnings: {warnings2:?}");
+    let healed = std::fs::read_to_string(&stale_path).unwrap();
+    assert_eq!(healed, contents[0]);
+}

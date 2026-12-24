@@ -711,3 +711,32 @@ fn zero_bloat_snapshot_dedup_and_zero_wal_writes() {
     let st_json = serde_json::to_string(&st.result.unwrap()).unwrap();
     assert!(st_json.len() < 500, "hub.status too large: {st_json}");
 }
+
+#[test]
+fn preamble_includes_event_driven_wake_guidance_for_all_roles() {
+    let paths = temp_paths("preamble_wake");
+    let eng = LocalEngine::open(paths).unwrap();
+    eng.set_local_host_name("TT-PC-2");
+    let _ = create_bot(&eng, "TT-PC-2", "worker-a", "WorkerA", BotRole::WorkerBot);
+    let _ = create_bot(&eng, "TT-PC-2", "orch-a", "OrchA", BotRole::Orchestrator);
+
+    let worker = eng.db.get_bot_by_slug("worker-a").unwrap().unwrap();
+    let orch = eng.db.get_bot_by_slug("orch-a").unwrap().unwrap();
+
+    let worker_pre = tern_bot::preamble::build_preamble(&worker, "", "", "tern-bot");
+    let orch_pre = tern_bot::preamble::build_preamble(&orch, "", "", "tern-bot");
+
+    for (label, pre) in [("worker", &worker_pre), ("orch", &orch_pre)] {
+        assert!(pre.contains("mail send"), "{label} missing mail send");
+        assert!(pre.contains("--nudge"), "{label} missing --nudge");
+        assert!(pre.contains("mail check"), "{label} missing mail check");
+        assert!(pre.contains("--wait"), "{label} missing --wait");
+        assert!(pre.contains("max 4 handoff hops"), "{label} missing hop cap");
+        assert!(
+            pre.contains("never write `sleep` polling loops"),
+            "{label} missing no-sleep-loop rule"
+        );
+    }
+    assert!(orch_pre.contains("tern-bot fleet ls"));
+    assert!(!worker_pre.contains("run create"));
+}

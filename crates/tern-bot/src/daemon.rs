@@ -29,6 +29,13 @@ struct AuthHello {
 
 pub fn run_daemon(paths: Paths, listen: Option<&str>) -> Result<(), String> {
     let engine = Arc::new(LocalEngine::open(paths.clone())?);
+    // Refresh preamble/AGENTS.md/CLAUDE.md for existing bots without recreating missing homes.
+    for bot in engine.db.list_bot_records().unwrap_or_default() {
+        let home_dir = engine.paths.bot_home(&bot.slug);
+        if home_dir.is_dir() {
+            let _ = crate::preamble::materialize_preamble(&home_dir, &bot);
+        }
+    }
     let hub = Arc::new(Hub::new(engine));
 
     let bind_addr = listen.unwrap_or("127.0.0.1:0");

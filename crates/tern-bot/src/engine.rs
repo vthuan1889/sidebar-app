@@ -717,13 +717,13 @@ impl LocalEngine {
              - Report To: `{reply_to_addr}`\n\n\
              ## Task Specification\n\n{spec}\n\n\
              ## Required Lifecycle Commands\n\n\
-             - Ask a blocking question when unclear:\n\
+             - Ask a blocking question when unclear (event-driven long-poll — do not poll in a `sleep` loop):\n\
                `tern-bot mail ask --dispatch-id {dispatch_id} --question '...' --options 'a,b' --timeout-ms 600000 --json`\n\
              - Send heartbeat/progress:\n\
                `tern-bot mail send --from dispatch:{dispatch_id} --to {reply_to_addr} --msg-type heartbeat --body 'Progress...' --json`\n\
-             - Check your mailbox:\n\
+             - Check your mailbox (use `--wait --timeout-ms 30000` for event-driven long-poll instead of `sleep` loops):\n\
                `tern-bot mail check --to dispatch:{dispatch_id} --json`\n\
-             - Report completion ONCE before ending:\n\
+             - Report completion ONCE before ending (automatically settles the dispatch and wakes an open orchestrator pane):\n\
                `tern-bot mail done --dispatch-id {dispatch_id} --outcome succeeded --subject 'Done' --body 'Summary of changes and tests' --json`\n\
              - If your work is waiting on CI or a review, report completion now and say what is still pending; never end your turn silently waiting.\n\
              - Put text you pass as a flag value in single quotes: in double quotes the shell first runs any $(command) or `command` in it. In single quotes, {SHELL_QUOTING}.\n"

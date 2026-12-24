@@ -49,6 +49,10 @@ pub fn build_preamble(bot: &BotRecord, soul: &str, memory: &str, cli_bin: &str) 
         format!("- When an item only waits on something outside you, your workers and your owner (CI with no worker on it, a deploy, someone's review or reply), set it to Waiting with what it waits on: `{cli_bin} item set <id> --status waiting --note '<what it waits on>'`. Before you do, make sure something will wake you and link it to the item: `{cli_bin} auto add --bot {}/{} --name '<name>' --in <duration> --item <id> --prompt '<what to re-check>'`. A Waiting item with nothing linked to wake you gets one check-back after 3 days. An item with a live worker or an active linked wait cannot be closed without `--force --reason '...'`.", bot.host_name, bot.slug),
         format!("- Remove outdated memory facts properly: `{cli_bin} memory forget --bot {}/{} --fact '<words>'`.", bot.host_name, bot.slug),
         format!("- Manage your chats: `{cli_bin} chat list --bot {}/{}`.", bot.host_name, bot.slug),
+        format!(
+            "- Bot & Worker Mailbox (event-driven): wake/message another bot with `{cli_bin} mail send --from bot:{}/{} --to bot:<host>/<slug> --body '...' --nudge` (auto-pushes if idle, queues & coalesces if busy, opens unfocused chat if closed, skips paused bots); wait for mail/replies with `{cli_bin} mail check --to bot:{}/{} --wait --timeout-ms 30000 --json` or `{cli_bin} mail reply --id <msg> --body '...'` (Condvar long-poll — never write `sleep` polling loops).",
+            bot.host_name, bot.slug, bot.host_name, bot.slug
+        ),
     ];
 
     if bot.role == BotRole::Orchestrator {
@@ -59,16 +63,12 @@ pub fn build_preamble(bot: &BotRecord, soul: &str, memory: &str, cli_bin: &str) 
             "- Run & Task DAG orchestration: `{cli_bin} run create --bot {}/{} --objective ... --cwd .`, `{cli_bin} task create --run <id> --spec ... --deps ... --host <name>`, `{cli_bin} worker start --task <id> --worktree new --host <name>`, `{cli_bin} worker release --dispatch <d>`, `{cli_bin} run complete --id <run_id>`.",
             bot.host_name, bot.slug
         ));
-        tools.push(format!(
-            "- Worker & Bot Mailbox: `{cli_bin} mail check --to bot:{}/{}`, `{cli_bin} mail reply --id <msg> --body ...`, `{cli_bin} mail send --from bot:{}/{} --to <addr> --body ...`.",
-            bot.host_name, bot.slug, bot.host_name, bot.slug
-        ));
         tools.push(
             "- Orchestrator rule: inspect existing sessions before spawning duplicate work; run independent subtasks across isolated worktrees or target hosts (`--host <name>`), release settled workers, and summarize cleanly for your owner.".to_string()
         );
     }
     tools.push(format!(
-        "- Schedules & Cross-Host Groups: `{cli_bin} auto list --bot {}/{}`, `{cli_bin} group list`. In a group, only an `@name` in your final reply (`{cli_bin} group post`) hands work to that member, not one in interim progress; mention members only when you need them to act.",
+        "- Schedules & Cross-Host Groups: `{cli_bin} auto list --bot {}/{}`, `{cli_bin} group list`. In a group, only an `@name` in your final reply (`{cli_bin} group post`) hands work to that member (auto-wakes idle/closed bots, queues if busy, skips paused bots, max 4 handoff hops); mention members only when you need them to act.",
         bot.host_name, bot.slug
     ));
 

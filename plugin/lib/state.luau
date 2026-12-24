@@ -1782,6 +1782,7 @@ local BOT_STATUS_COLS = {
 	{ id = "working", label = "WORKING", auto_hide_empty = false },
 	{ id = "active", label = "ĐANG MỞ", auto_hide_empty = false },
 	{ id = "standby", label = "STANDBY", auto_hide_empty = false },
+	{ id = "paused", label = "TẠM DỪNG", auto_hide_empty = true },
 }
 
 local function index_live_snap(snap: any, bots_snap: any): {
@@ -1973,13 +1974,27 @@ end
 local function project_bot_summary(
 	b: any,
 	live_idx: any?,
-	ny_items_by_bot: { [string]: { any } }?
+	ny_items_by_bot: { [string]: { any } }?,
+	pane_owner: { [number]: string }?
 ): ({ [string]: any }, { [number]: any }, { [string]: number })
 	local hname = tostring(b.host_name or "local")
 	local hlower = string.lower(hname)
 	local slug = tostring(b.slug or "")
 	local slower = string.lower(slug)
 	local bref = hname .. "/" .. slug
+	local bref_lower = string.lower(bref)
+	local function tab_claimed_by_other(tab: any): boolean
+		if not pane_owner then
+			return false
+		end
+		for _, p in ipairs(tab.panes or {}) do
+			local owner = if type(p) == "table" then pane_owner[tonumber(p.id) or 0] else nil
+			if owner and owner ~= bref_lower then
+				return true
+			end
+		end
+		return false
+	end
 	local bot_is_local = (hlower == "local") or (live_idx ~= nil and live_idx.local_hosts[hlower] == true)
 	local ny_items = lookup_bot_ny_items(ny_items_by_bot, hname, slug, bot_is_local)
 
@@ -2188,18 +2203,26 @@ local function project_bot_summary(
 			if matches then
 				for _, entry in ipairs(matches) do
 					if hosts_match(entry.sess.host_name, entry.sess.host_kind, hname, bot_is_local) then
-						local sid = tonumber(entry.sess.id) or 0
-						if sid > 0 then
-							matched_sess_ids[sid] = true
-						end
-						if entry.skey ~= "" then
-							matched_skeys[entry.skey] = true
-						end
-						if entry.sess.current == true then
-							any_sess_current = true
-						end
+						local tabs_free: { any } = {}
 						for _, t in ipairs(entry.sess.tabs or {}) do
-							register_tab(entry.sess, entry.skey, t, nil, nil)
+							if not tab_claimed_by_other(t) then
+								table.insert(tabs_free, t)
+							end
+						end
+						if #tabs_free > 0 then
+							local sid = tonumber(entry.sess.id) or 0
+							if sid > 0 then
+								matched_sess_ids[sid] = true
+							end
+							if entry.skey ~= "" then
+								matched_skeys[entry.skey] = true
+							end
+							if entry.sess.current == true then
+								any_sess_current = true
+							end
+							for _, t in ipairs(tabs_free) do
+								register_tab(entry.sess, entry.skey, t, nil, nil)
+							end
 						end
 					end
 				end
@@ -2543,7 +2566,7 @@ local function project_bot_summary(
 	local sort_rank = 5
 	if b.paused == true then
 		live_state = "paused"
-		status_col = "standby"
+		status_col = "paused"
 		sort_rank = 7
 	elseif raw_status == "offline" then
 		live_state = "offline"
@@ -2626,12 +2649,25 @@ build_bot_sync_context = function(snap: any, bots_snap: any): any
 	end
 	local live_idx = index_live_snap(snap, bots_snap)
 	local ny_by_bot, all_ny_items = index_needs_you_items(bots_snap)
+	local pane_owner: { [number]: string } = {}
+	for _, b in ipairs(bots_snap.bots or {}) do
+		if type(b) == "table" and type(b.chats) == "table" then
+			local owner = string.lower(tostring(b.host_name or "local") .. "/" .. tostring(b.slug or ""))
+			for _, c in ipairs(b.chats) do
+				local pid = if type(c) == "table" then tonumber(c.tern_pane_id) else nil
+				if pid then
+					pane_owner[pid] = owner
+				end
+			end
+		end
+	end
 	local counts_by_host: { [string]: number } = {}
 	local bots_out: { any } = {}
 	local by_col: { [string]: { any } } = {
 		working = {},
 		active = {},
 		standby = {},
+		paused = {},
 	}
 	local bot_by_ref: { [string]: any } = {}
 	local bot_by_pane: { [number]: any } = {}
@@ -2643,7 +2679,7 @@ build_bot_sync_context = function(snap: any, bots_snap: any): any
 
 	for idx, b in ipairs(bots_snap.bots or {}) do
 		if type(b) == "table" then
-			local proj, b_bindings, b_ny_skeys = project_bot_summary(b, live_idx, ny_by_bot)
+			local proj, b_bindings, b_ny_skeys = project_bot_summary(b, live_idx, ny_by_bot, pane_owner)
 			proj.orig_idx = idx
 			table.insert(bots_out, proj)
 			local hkey = string.lower(proj.host_name)

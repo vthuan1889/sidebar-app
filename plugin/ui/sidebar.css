@@ -1823,6 +1823,7 @@
 	border: 1.5px solid var(--t4);
 	box-sizing: border-box;
 }
+.sb-stage-dot.bot-paused { background: var(--t3); }
 
 .sb-bots-col-empty {
 	padding: 5px 8px;

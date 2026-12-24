@@ -1,7 +1,7 @@
 --!strict
 -- [ui.sidebar] Redesigned native Bots tab:
 -- Status/Host view toggle, live interactive status filter strip, collapsible Hosts mini-bar,
--- 3 FLIP-animated status columns (WORKING -> ĐANG MỞ -> STANDBY), unmistakable
+-- Status columns (WORKING -> ĐANG MỞ -> STANDBY -> TẠM DỪNG), unmistakable
 -- solid-vs-hollow session state indicators, 1-click open & smart-confirm close session actions.
 
 local shared = require("ui_shared")
@@ -14,6 +14,7 @@ local COL_EMPTY_TEXT: { [string]: string } = {
 	working = "Không có bot đang chạy",
 	active = "Chưa có session bot nào đang mở",
 	standby = "Tất cả bot đều đang hoạt động",
+	paused = "Không có bot nào tạm dừng",
 }
 
 local function icon_btn(kit: any, parent: any, key: string, ico: string, title: string, active: boolean, on_click: (any, any) -> ())
@@ -638,7 +639,7 @@ local function render_bot_card(
 				local t_cls = "sb-bot-tab"
 					.. (if t.active == true then " on" else "")
 					.. (if t_status == "waiting" then " st-waiting" elseif t_status == "working" then " st-working" elseif t_status == "unread" then " st-unread" else " st-active")
-				local t_wrap = kit.place(scope, "bottab:" .. tostring(t.tab_id), tabs_box, "div", {
+				local t_wrap = kit.place(scope, "bottab:" .. bref .. ":" .. tostring(t.tab_id), tabs_box, "div", {
 					class = "sb-bot-tab-wrap",
 					drag = { payload = "bottab:" .. tostring(sid) .. ":" .. tostring(t.tab_id), axis = "y", threshold = 5 },
 					motion = CARD_MOTION,

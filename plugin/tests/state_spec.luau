@@ -306,7 +306,7 @@ local bots_fixture = {
 
 local sb_model = state.build_sidebar_model(live_snap_bots, bots_fixture)
 local bm = sb_model.bots
-check(#bm.status_groups == 3, "3 status groups generated")
+check(#bm.status_groups == 4, "4 status groups generated")
 check(bm.status_groups[1].id == "working" and bm.status_groups[1].count == 1, "working column has Orch")
 check(bm.status_groups[1].bots[1].is_current == true and bm.status_groups[1].bots[1].primary_live_target.pane_id == 2001, "focused working bot enriched")
 local orch_tabs = bm.status_groups[1].bots[1].live_tabs
@@ -320,10 +320,11 @@ check(rev_bot.slug == "reviewer" and rev_bot.status_col == "active" and rev_bot.
 local ops_bot = bm.status_groups[2].bots[2]
 check(ops_bot.live_tabs[1].title == "Ops Custom Name" and ops_bot.live_tabs[1].name == "Ops Custom Name", "user tab name always wins")
 check(ops_bot.live_state == "active" and ops_bot.has_active_work == false, "idle live bot has_active_work=false")
-check(bm.status_groups[3].id == "standby" and bm.status_groups[3].count == 3, "standby column has Empty Shell, Paused, Offline")
+check(bm.status_groups[3].id == "standby" and bm.status_groups[3].count == 2, "standby column has Empty Shell and Offline")
 check(bm.status_groups[3].bots[1].slug == "empty-shell" and bm.status_groups[3].bots[1].has_live_session == false and #bm.status_groups[3].bots[1].live_tabs == 0 and #bm.status_groups[3].bots[1].active_workers == 0, "0-tab shell treated as standby with zero live tabs/workers")
-check(bm.status_groups[3].bots[2].slug == "paused-bot" and bm.status_groups[3].bots[2].live_state == "paused", "paused sorts after ready standby")
-check(bm.status_groups[3].bots[3].slug == "gpu-trainer" and bm.status_groups[3].bots[3].live_state == "offline", "offline sorts last in standby")
+check(bm.status_groups[3].bots[2].slug == "gpu-trainer" and bm.status_groups[3].bots[2].live_state == "offline", "offline sorts last in standby")
+check(bm.status_groups[4].id == "paused" and bm.status_groups[4].count == 1, "paused column has Paused Bot")
+check(bm.status_groups[4].bots[1].slug == "paused-bot" and bm.status_groups[4].bots[1].status_col == "paused" and bm.status_groups[4].bots[1].live_state == "paused", "paused bot is split into its own column")
 check(#bm.attention.waiting == 1 and bm.attention.waiting[1].session_name == "Reviewer" and bm.attention.waiting[1].tab_title == "Review PR" and bm.attention.waiting[1].session_id == 10 and bm.attention.waiting[1].tab_id == 100 and bm.attention.waiting[1].pane_id == 1001 and bm.attention.waiting[1].is_plan == true, "bots.attention.waiting points directly to Reviewer waiting tab/pane")
 check(#bm.attention.unread == 1 and bm.attention.unread[1].session_name == "Orch" and bm.attention.unread[1].tab_title == "Second Tab" and bm.attention.unread[1].session_id == 20 and bm.attention.unread[1].tab_id == 202 and bm.attention.unread[1].pane_id == 2003, "bots.attention.unread points directly to Orch unread tab/pane")
 check(bm.needs_you_bots == 1 and sb_model.bots_summary.needs_you == 1, "needs_you_bots and bots_summary.needs_you match waiting alerts")
@@ -587,5 +588,90 @@ local dup_att = state.collect_attention(unread_dup_snap, sync_bots, nil)
 check(#dup_att.unread == 0, "unread row is suppressed for pane carrying active bot_item")
 local dup_sb = state.build_sidebar_model(unread_dup_snap, sync_bots, nil)
 check(#dup_sb.bots.attention.unread == 0, "bots.attention.unread suppresses duplicate row for pane carrying active bot_item")
+
+-- 9. A live tab bound to one bot's chat must not also match a same-slug bot on another host
+state.reset_for_test()
+local shared_slug_snap = {
+	hosts = {
+		{ id = 1, name = "TT-PC-2", kind = "local", state = "connected" },
+	},
+	sessions = {
+		{
+			id = 500,
+			name = "bot:kkworkspace",
+			host_name = "TT-PC-2",
+			host_kind = "local",
+			current = false,
+			tabs = {
+				{
+					id = 5000,
+					pos = 1,
+					title = "KKVID: Check KKVideo control on TTKK1",
+					active = false,
+					status = "unread",
+					panes = { { id = 5001, is_agent = true, status = "unread", focused = false } },
+				},
+				{
+					id = 5002,
+					pos = 2,
+					title = "KKV: Debug KKVideo upload",
+					active = false,
+					status = "unread",
+					panes = { { id = 5003, is_agent = true, status = "unread", focused = false } },
+				},
+			},
+		},
+	},
+}
+local shared_slug_bots = {
+	daemon_connected = true,
+	needs_you_total = 0,
+	active_workers_total = 0,
+	hosts = {
+		{ host_name = "TT-PC-2", host_kind = "local", transport = "local", online = true, enabled = true, install_state = "ready" },
+		{ host_name = "devmain", host_kind = "remote", transport = "relay", online = true, enabled = true, install_state = "ready" },
+	},
+	bots = {
+		{
+			id = "b-local", slug = "kkworkspace", name = "KKworkspace", host_name = "TT-PC-2", agent = "omp",
+			status = "paused", paused = true, needs_you_count = 0, updated_at = 100,
+			chats = { { id = "c-local", title = "KKworkspace Chat", tern_session_name = "bot:kkworkspace", updated_at = 100 } },
+			workers = {},
+		},
+		{
+			id = "b-dev", slug = "kkworkspace", name = "KKworkspace", host_name = "devmain", agent = "omp",
+			status = "idle", paused = false, needs_you_count = 0, updated_at = 200,
+			chats = {
+				{ id = "c-dev-1", title = "KKworkspace Chat", tern_session_name = "bot:kkworkspace", tern_pane_id = 5001, updated_at = 200 },
+				{ id = "c-dev-2", title = "New Task Chat", tern_session_name = "bot:kkworkspace", tern_pane_id = 5003, updated_at = 210 },
+			},
+			workers = {},
+		},
+	},
+}
+local shared_model = state.build_sidebar_model(shared_slug_snap, shared_slug_bots)
+local local_bot, dev_bot = nil, nil
+local seen_tab_ids: { [number]: number } = {}
+local dup_tab_ids: { number } = {}
+for _, grp in ipairs(shared_model.bots.status_groups) do
+	for _, b in ipairs(grp.bots) do
+		if b.host_name == "TT-PC-2" and b.slug == "kkworkspace" then
+			local_bot = b
+		elseif b.host_name == "devmain" and b.slug == "kkworkspace" then
+			dev_bot = b
+		end
+		for _, t in ipairs(b.live_tabs or {}) do
+			if seen_tab_ids[t.tab_id] then
+				table.insert(dup_tab_ids, t.tab_id)
+			end
+			seen_tab_ids[t.tab_id] = b.bot_ref
+		end
+	end
+end
+check(local_bot ~= nil and dev_bot ~= nil, "same-slug bots on two hosts both appear")
+check(#local_bot.live_tabs == 0 and local_bot.has_live_session == false, "local same-slug bot does not claim a tab bound to the remote bot's chat")
+check(#dev_bot.live_tabs == 2 and dev_bot.live_tabs[1].tab_id == 5000 and dev_bot.live_tabs[2].tab_id == 5002, "devmain bot keeps its bound live tabs")
+check(#dup_tab_ids == 0, "no live tab is rendered under two bots")
+check(dev_bot.primary_live_target.pane_id == 5001, "bound tab remains the bot's primary focus target")
 
 print("ALL " .. tostring(passed) .. " STATE SPEC CHECKS PASSED")

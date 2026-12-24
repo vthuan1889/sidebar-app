@@ -289,12 +289,13 @@ end
 -- ---------------------------------------------------------------------------
 M.BOT_AGENTS = { "omp", "agy", "claude", "codex", "opencode" }
 
-M.BOT_STATUS_COLS = { "working", "active", "standby" }
+M.BOT_STATUS_COLS = { "working", "active", "standby", "paused" }
 
 M.BOT_STATUS_META = {
 	working = { label = "WORKING", cls = "bot-working" },
 	active = { label = "ĐANG MỞ", cls = "bot-active" },
 	standby = { label = "STANDBY", cls = "bot-standby" },
+	paused = { label = "TẠM DỪNG", cls = "bot-paused" },
 }
 
 function M.bot_live_status_label(bot: any): string

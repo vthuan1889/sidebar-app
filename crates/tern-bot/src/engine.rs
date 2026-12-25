@@ -1597,6 +1597,40 @@ impl LocalEngine {
                     "skip_bot_nudge": skip_bot_nudge,
                 }))
             }
+            "items.direct_session_reply" => {
+                let slug = req_str(&params, "slug")?.trim().to_string();
+                let pane_id = params
+                    .get("pane_id")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| "invalid_params: missing numeric pane_id".to_string())?;
+                let min_age_ms = params
+                    .get("min_age_ms")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(3_000);
+                let mut live_pane_ids: std::collections::HashSet<u64> = params
+                    .get("live_pane_ids")
+                    .and_then(Value::as_array)
+                    .map(|ids| ids.iter().filter_map(Value::as_u64).collect())
+                    .unwrap_or_default();
+                live_pane_ids.insert(pane_id);
+                let Some(bot) = self.db.get_bot_by_slug(&slug)? else {
+                    return Ok(json!({ "changed": [] }));
+                };
+                let matched_chat_id = self
+                    .db
+                    .list_chats(&bot.id, false)?
+                    .into_iter()
+                    .find(|c| c.tern_pane_id == Some(pane_id))
+                    .map(|c| c.id);
+                let changed = self.db.sync_needs_you_direct_session_reply(
+                    &bot.id,
+                    matched_chat_id.as_deref(),
+                    &live_pane_ids,
+                    pane_id,
+                    min_age_ms,
+                )?;
+                Ok(json!({ "changed": changed }))
+            }
             "items.comment" => {
                 let item_id = params
                     .get("id")

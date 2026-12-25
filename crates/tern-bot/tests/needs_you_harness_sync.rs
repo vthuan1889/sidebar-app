@@ -6,7 +6,8 @@ use tern_bot::hub::Hub;
 use tern_bot::paths::Paths;
 use tern_bot_proto::{
     BotRole, BotRunStatus, BridgeToHub, CreateBotInput, FleetHost, FleetPane, FleetSession,
-    FleetSnapshot, FleetTab, HubToBridge, RpcRequest, UiCommandAck, UiCommandOp,
+    FleetSnapshot, FleetTab, HostTransportKind, HubToBridge, RpcRequest, UiCommandAck,
+    UiCommandOp,
 };
 
 fn temp_paths(tag: &str) -> Paths {
@@ -72,6 +73,37 @@ fn rpc(eng: &LocalEngine, method: &str, params: serde_json::Value) -> serde_json
     });
     assert!(resp.ok, "{method} failed: {:?}", resp.error);
     resp.result.unwrap_or(serde_json::Value::Null)
+}
+
+struct EngineTransport(Arc<LocalEngine>);
+
+impl tern_bot::transport::HostTransport for EngineTransport {
+    fn transport_kind(&self) -> HostTransportKind {
+        HostTransportKind::Ssh
+    }
+
+    fn is_online(&self) -> bool {
+        true
+    }
+
+    fn call(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+        _timeout: std::time::Duration,
+    ) -> Result<serde_json::Value, String> {
+        let resp = self.0.handle_rpc(RpcRequest {
+            id: uuid::Uuid::new_v4().to_string(),
+            method: method.into(),
+            params,
+        });
+        if resp.ok {
+            Ok(resp.result.unwrap_or(serde_json::Value::Null))
+        } else {
+            let err = resp.error.unwrap();
+            Err(format!("{}: {}", err.code, err.message))
+        }
+    }
 }
 
 fn daemon_rpc(hub: &Arc<Hub>, method: &str, params: serde_json::Value) -> serde_json::Value {
@@ -1405,6 +1437,137 @@ fn direct_terminal_reply_rising_edge_clears_needs_you_without_nudge() {
     assert!(
         bridge.take_cmds().is_empty(),
         "direct session reply must not push duplicate SendToPane/OpenBotChat commands"
+    );
+}
+
+#[test]
+fn remote_direct_terminal_reply_clears_needs_you_without_nudge() {
+    let local_paths = temp_paths("ny_remote_direct_local");
+    let remote_paths = temp_paths("ny_remote_direct_remote");
+    let remote_eng = Arc::new(LocalEngine::open(remote_paths).unwrap());
+    remote_eng.set_local_host_name("TTKK1");
+    let _remote_hub = Arc::new(Hub::new(Arc::clone(&remote_eng)));
+
+    let bot = remote_eng
+        .create_bot(CreateBotInput {
+            host: "local".into(),
+            name: "RemoteBot".into(),
+            slug: Some("remotebot".into()),
+            purpose: "Remote direct reply".into(),
+            template: Some("coder".into()),
+            agent: Some("agy".into()),
+            model: None,
+            effort: None,
+            role: Some(BotRole::WorkerBot),
+            default_cwd: None,
+        })
+        .unwrap();
+    let home_chat_id = bot.home_chat_id.expect("home chat exists");
+    // The Tern session was recreated, so the chat still points at the old pane id.
+    rpc(
+        &remote_eng,
+        "bots.bind_chat_pane",
+        json!({
+            "chat_id": home_chat_id,
+            "pane_id": 8599,
+            "session_name": "bot:remotebot",
+        }),
+    );
+    let added = rpc(
+        &remote_eng,
+        "items.add",
+        json!({ "slug": "remotebot", "title": "Remote ask" }),
+    );
+    let item_id = added["item"]["id"].as_i64().unwrap();
+    rpc(
+        &remote_eng,
+        "items.set",
+        json!({ "id": item_id, "status": "needs_you", "ask": "Ship?", "origin_chat_id": home_chat_id }),
+    );
+
+    let local_eng = Arc::new(LocalEngine::open(local_paths).unwrap());
+    local_eng.set_local_host_name("TT-PC-2");
+    let hub = Arc::new(Hub::new(Arc::clone(&local_eng)));
+    hub.set_direct_reply_min_age_ms(0);
+    hub.register_transport("TTKK1", Arc::new(EngineTransport(Arc::clone(&remote_eng))));
+    local_eng
+        .db
+        .set_remote_host_enabled("TTKK1", true)
+        .unwrap();
+
+    let remote_fleet = |working: bool| FleetSnapshot {
+        hosts: vec![
+            FleetHost {
+                id: 1,
+                name: "TT-PC-2".into(),
+                kind: "local".into(),
+                address: None,
+                state: "connected".into(),
+                current: true,
+                rtt_ms: None,
+            },
+            FleetHost {
+                id: 2,
+                name: "TTKK1".into(),
+                kind: "remote".into(),
+                address: Some("ops@ttkk1".into()),
+                state: "connected".into(),
+                current: false,
+                rtt_ms: Some(10.0),
+            },
+        ],
+        sessions: vec![FleetSession {
+            id: 700,
+            name: "bot:remotebot".into(),
+            host_id: 2,
+            host_name: "TTKK1".into(),
+            host_kind: "remote".into(),
+            host_state: "connected".into(),
+            current: false,
+            busy: working,
+            tabs: vec![FleetTab {
+                id: 7000,
+                pos: 1,
+                title: "Remote".into(),
+                name: None,
+                cwd: None,
+                active: false,
+                busy: working,
+                panes: vec![FleetPane {
+                    id: 8501,
+                    title: "Ask".into(),
+                    program: "agy".into(),
+                    kind: "agent".into(),
+                    is_agent: true,
+                    agent_kind: Some("agy".into()),
+                    agent_state: Some(if working { "working" } else { "idle" }.into()),
+                    status: Some(if working { "working" } else { "read" }.into()),
+                    busy: working,
+                    ..Default::default()
+                }],
+            }],
+        }],
+        focused_pane: None,
+        focused_tab: None,
+        focused_session: None,
+    };
+
+    hub.apply_fleet_snapshot(remote_fleet(false));
+    hub.apply_fleet_snapshot(remote_fleet(true));
+
+    let detail = remote_eng.db.get_item_detail(item_id).unwrap().unwrap();
+    assert_eq!(
+        detail.item.status,
+        tern_bot_proto::WorkItemStatus::InProgress
+    );
+    assert!(detail.item.pending_ask.is_none());
+    assert!(
+        detail
+            .comments
+            .iter()
+            .any(|c| c.body.contains("Owner replied directly in running session (pane #8501)")),
+        "direct remote reply records the owner comment: {:?}",
+        detail.comments
     );
 }
 

@@ -988,7 +988,7 @@ impl Hub {
         map.insert(pane_id, now.saturating_add(duration_ms.max(0)));
     }
 
-    fn sync_direct_session_reply_on_pane(&self, pane_id: u64, now_working: bool) -> bool {
+    fn sync_direct_session_reply_on_pane(self: &Arc<Self>, pane_id: u64, now_working: bool) -> bool {
         let is_rising_edge = {
             let mut st = self.pane_working_state.lock().unwrap();
             match st.get(&pane_id).copied() {
@@ -1061,6 +1061,35 @@ impl Hub {
             }
         }
         let Some((bot_id, matched_chat_id)) = resolved else {
+            for (sess_host, sess_name) in &target_session_is_agent {
+                let host = self.canonical_host_name(sess_host);
+                if self.is_local_target(&host) {
+                    continue;
+                }
+                let Some(slug) = bot_slug_from_session_name(sess_name, &host) else {
+                    continue;
+                };
+                let mut live_ids: Vec<u64> = live_pane_ids.iter().copied().collect();
+                live_ids.sort_unstable();
+                let params = json!({
+                    "slug": slug,
+                    "pane_id": pane_id,
+                    "live_pane_ids": live_ids,
+                    "min_age_ms": self.direct_reply_min_age_ms.load(Ordering::Relaxed) as i64,
+                });
+                let Ok(val) = self.route_rpc(&host, "items.direct_session_reply", params) else {
+                    continue;
+                };
+                let changed = val
+                    .get("changed")
+                    .and_then(Value::as_array)
+                    .is_some_and(|ids| !ids.is_empty());
+                if changed {
+                    let _ = self.sync_remote_host(&host);
+                    self.broadcast_snapshot();
+                    return true;
+                }
+            }
             return false;
         };
         let min_age_ms = self.direct_reply_min_age_ms.load(Ordering::Relaxed) as i64;
@@ -4192,6 +4221,25 @@ fn session_matches_bot(
     sname == format!("bot:{slug}")
         || sname == format!("bot:{norm_bot_host}/{slug}")
         || sname == format!("ttbot:{slug}")
+}
+
+fn bot_slug_from_session_name(sess_name: &str, host: &str) -> Option<String> {
+    let trimmed = sess_name.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let tail = if let Some(rest) = lower.strip_prefix("bot:") {
+        &trimmed[trimmed.len() - rest.len()..]
+    } else if let Some(rest) = lower.strip_prefix("ttbot:") {
+        &trimmed[trimmed.len() - rest.len()..]
+    } else {
+        return None;
+    };
+    if let Some((name_host, slug)) = tail.split_once('/') {
+        if !name_host.trim().eq_ignore_ascii_case(host.trim()) {
+            return None;
+        }
+        return (!slug.trim().is_empty()).then(|| slug.trim().to_string());
+    }
+    (!tail.trim().is_empty()).then(|| tail.trim().to_string())
 }
 
 fn is_pane_working(p: &FleetPane) -> bool {

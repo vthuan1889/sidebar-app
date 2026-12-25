@@ -59,7 +59,7 @@ export type PersistedState = {
 	fold_sessions: { [string]: boolean },
 	fold_tabs: { [string]: boolean },
 	marked_tabs: { [string]: boolean },
-	badge_vis: { total: boolean, running: boolean, idle: boolean, waiting: boolean, hide_zero: boolean },
+	badge_vis: { total: boolean, running: boolean, done: boolean, waiting: boolean, hide_zero: boolean },
 	stage_vis: { [string]: boolean },
 	hide_empty: boolean,
 	show_cmd_tabs: boolean,
@@ -73,7 +73,6 @@ export type PersistedState = {
 	fold_bot_stages: { [string]: boolean },
 	bot_order: { [string]: number },
 	bots_group_by: string,
-	bots_hosts_expanded: boolean,
 	bots_hide_empty: boolean,
 	overview_col_widths: { [string]: number },
 	overview_wait_width: number,
@@ -98,7 +97,7 @@ local function default_persisted(): PersistedState
 		badge_vis = {
 			total = true,
 			running = true,
-			idle = true,
+			done = true,
 			waiting = true,
 			hide_zero = false,
 		},
@@ -115,7 +114,6 @@ local function default_persisted(): PersistedState
 		fold_bot_stages = {},
 		bot_order = {},
 		bots_group_by = "status",
-		bots_hosts_expanded = false,
 		bots_hide_empty = false,
 		overview_col_widths = {},
 		overview_wait_width = M.OVERVIEW_WAIT_DEFAULT_W,
@@ -168,9 +166,6 @@ local function normalize_persisted(raw: { [string]: any }): PersistedState
 	if p.bots_group_by ~= "host" then
 		p.bots_group_by = "status"
 	end
-	if type(p.bots_hosts_expanded) ~= "boolean" then
-		p.bots_hosts_expanded = false
-	end
 	if type(p.bots_hide_empty) ~= "boolean" then
 		p.bots_hide_empty = false
 	end
@@ -180,7 +175,11 @@ local function normalize_persisted(raw: { [string]: any }): PersistedState
 	p.badge_vis = {
 		total = if type(bv.total) == "boolean" then bv.total else true,
 		running = if type(bv.running) == "boolean" then bv.running else true,
-		idle = if type(bv.idle) == "boolean" then bv.idle else true,
+		-- Older state used `idle` for the non-working badge; keep its visibility when migrating.
+		done = if type(bv.done) == "boolean"
+			then bv.done
+			elseif type(bv.idle) == "boolean" then bv.idle
+			else true,
 		waiting = if type(bv.waiting) == "boolean" then bv.waiting else true,
 		hide_zero = bv.hide_zero == true,
 	}
@@ -674,7 +673,7 @@ function M.is_bot_session(sess: any, bots_snap: any): boolean
 end
 
 local function new_counts()
-	return { total = 0, running = 0, idle = 0, unread = 0, waiting = 0, marked = 0 }
+	return { total = 0, running = 0, done = 0, unread = 0, waiting = 0, marked = 0 }
 end
 
 local function accumulate_counts(sess: any, gc: { [string]: number })
@@ -694,12 +693,11 @@ local function accumulate_counts(sess: any, gc: { [string]: number })
 						gc.running += 1
 					elseif st == "waiting" then
 						gc.waiting += 1
-						gc.idle += 1
 					elseif st == "unread" then
 						gc.unread += 1
-						gc.idle += 1
+						gc.done += 1
 					else
-						gc.idle += 1
+						gc.done += 1
 					end
 				end
 			end
@@ -1099,11 +1097,6 @@ function M.set_bots_group_by(mode: string)
 	M.save()
 end
 
-function M.toggle_bots_hosts_expanded()
-	M.persisted.bots_hosts_expanded = not M.persisted.bots_hosts_expanded
-	M.save()
-end
-
 function M.toggle_bots_hide_empty()
 	M.persisted.bots_hide_empty = not M.persisted.bots_hide_empty
 	M.save()
@@ -1228,23 +1221,43 @@ local function normalize_ask_options(raw_opts: any): { string }
 	return out
 end
 
+-- Work Item ids are per host (TTKK1 #4 and devmain #4 are different items), so
+-- attention/dismiss keys carry uid when present; host scoping covers old snapshots.
+local function bot_item_identity(it: any): string
+	local uid = if type(it) == "table" and type(it.uid) == "string" then it.uid else ""
+	if uid ~= "" then
+		return uid
+	end
+	local host = if type(it) == "table" then tostring(it.host_name or "") else ""
+	if host == "" and type(it) == "table" then
+		host = string.gsub(tostring(it.bot_ref or ""), "/", ":")
+	end
+	local iid = if type(it) == "table" then tostring(it.id or "") else ""
+	return host .. ":" .. iid
+end
+
 local function index_needs_you_items(bots_snap: any): ({ [string]: { any } }, { any })
 	local by_bot: { [string]: { any } } = {}
 	local all_ny: { any } = {}
 	if type(bots_snap) ~= "table" or type(bots_snap.items) ~= "table" then
 		return by_bot, all_ny
 	end
+	local seen: { [string]: boolean } = {}
 	for _, it in ipairs(bots_snap.items) do
 		if type(it) == "table" and it.status == "needs_you" then
-			table.insert(all_ny, it)
-			local bref = string.lower(tostring(it.bot_ref or ""))
-			if bref ~= "" then
-				local arr = by_bot[bref]
-				if not arr then
-					arr = {}
-					by_bot[bref] = arr
+			local ikey = bot_item_identity(it)
+			if not seen[ikey] then
+				seen[ikey] = true
+				table.insert(all_ny, it)
+				local bref = string.lower(tostring(it.bot_ref or ""))
+				if bref ~= "" then
+					local arr = by_bot[bref]
+					if not arr then
+						arr = {}
+						by_bot[bref] = arr
+					end
+					table.insert(arr, it)
 				end
-				table.insert(arr, it)
 			end
 		end
 	end
@@ -1482,6 +1495,7 @@ local function collect_attention_with_ctx(
 		for _, it in ipairs(ctx.all_ny_items) do
 			local iid = tonumber(it.id) or 0
 			if iid > 0 then
+				local ikey = bot_item_identity(it)
 				local bref = tostring(it.bot_ref or "")
 				local bname = tostring(it.bot_name or bref)
 				local ask = if type(it.pending_ask) == "table" then it.pending_ask else nil
@@ -1492,50 +1506,54 @@ local function collect_attention_with_ctx(
 				local opts = if ask then normalize_ask_options(ask.options) else {}
 				local rec_idx = if ask and type(ask.recommended) == "number" then ask.recommended else nil
 				local comment_id = if ask and type(ask.comment_id) == "string" and ask.comment_id ~= "" then ask.comment_id else nil
-				local dkey = "item:" .. tostring(iid) .. ":" .. tostring(comment_id or it.version or 1) .. ":" .. prompt_fingerprint(question)
-				local binding = ctx.item_bindings[iid]
-				local sess_running = (binding ~= nil and binding.session_running == true)
-				local in_foc_sess = sess_running
-					and (if focused_sid ~= nil then (binding.session_id == focused_sid) else (binding.sess_current == true))
-				local detail = if sess_running
-					then "cần duyệt"
-					else "session đã tắt · trả lời sẽ mở mới"
-				push_waiting({
-					key = "item:" .. tostring(iid),
-					dismiss_key = dkey,
-					source_kind = "bot_item",
-					host_id = if sess_running then (binding.host_id or 0) else 0,
-					host_name = tostring(it.host_name or (if binding then binding.host_name else "local")),
-					bot_ref = bref,
-					bot_name = bname,
-					agent = if binding and binding.agent then binding.agent else "omp",
-					item_id = iid,
-					item_title = tostring(it.title or ""),
-					comment_id = comment_id,
-					ask_context = ask_ctx,
-					recommended = rec_idx,
-					session_running = sess_running,
-					session_id = if sess_running then (binding.session_id or 0) else 0,
-					session_name = if sess_running and binding.session_name and binding.session_name ~= "" then binding.session_name else bname,
-					tab_id = if sess_running then (binding.tab_id or 0) else 0,
-					tab_pos = if sess_running then (binding.tab_pos or 1) else 1,
-					tab_title = "#" .. tostring(iid) .. " " .. tostring(it.title or ""),
-					live_tab_title = if sess_running then (binding.tab_title or "") else "",
-					pane_id = if sess_running then binding.pane_id else nil,
-					pane_focused = if sess_running then (binding.pane_focused == true) else false,
-					pane_working = if sess_running then (binding.pane_working == true) else false,
-					in_focused_session = in_foc_sess,
-					detail = detail,
-					is_plan = false,
-					is_bot = true,
-					icon = "list-checks",
-					agent_kind = "",
-					waiting_kind = "item",
-					waiting_prompt = question,
-					waiting_options = opts,
-					pushed_to_notif = (pushed_map ~= nil and pushed_map[dkey] == true),
-					overview_bot_ref = bref,
-				})
+				local dkey = "item:" .. ikey .. ":" .. tostring(comment_id or it.version or 1) .. ":" .. prompt_fingerprint(question)
+				local binding = ctx.item_bindings[ikey]
+				-- A bot asking mid-turn on its own working pane has not stopped to wait;
+				-- the ask resurfaces once that pane settles (hub reports status working too).
+				if not (binding ~= nil and binding.origin_working == true) then
+					local sess_running = (binding ~= nil and binding.session_running == true)
+					local in_foc_sess = sess_running
+						and (if focused_sid ~= nil then (binding.session_id == focused_sid) else (binding.sess_current == true))
+					local detail = if sess_running
+						then "cần duyệt"
+						else "session đã tắt · trả lời sẽ mở mới"
+					push_waiting({
+						key = "item:" .. ikey,
+						dismiss_key = dkey,
+						source_kind = "bot_item",
+						host_id = if sess_running then (binding.host_id or 0) else 0,
+						host_name = tostring(it.host_name or (if binding then binding.host_name else "local")),
+						bot_ref = bref,
+						bot_name = bname,
+						agent = if binding and binding.agent then binding.agent else "omp",
+						item_id = iid,
+						item_title = tostring(it.title or ""),
+						comment_id = comment_id,
+						ask_context = ask_ctx,
+						recommended = rec_idx,
+						session_running = sess_running,
+						session_id = if sess_running then (binding.session_id or 0) else 0,
+						session_name = if sess_running and binding.session_name and binding.session_name ~= "" then binding.session_name else bname,
+						tab_id = if sess_running then (binding.tab_id or 0) else 0,
+						tab_pos = if sess_running then (binding.tab_pos or 1) else 1,
+						tab_title = "#" .. tostring(iid) .. " " .. tostring(it.title or ""),
+						live_tab_title = if sess_running then (binding.tab_title or "") else "",
+						pane_id = if sess_running then binding.pane_id else nil,
+						pane_focused = if sess_running then (binding.pane_focused == true) else false,
+						pane_working = if sess_running then (binding.pane_working == true) else false,
+						in_focused_session = in_foc_sess,
+						detail = detail,
+						is_plan = false,
+						is_bot = true,
+						icon = "list-checks",
+						agent_kind = "",
+						waiting_kind = "item",
+						waiting_prompt = question,
+						waiting_options = opts,
+						pushed_to_notif = (pushed_map ~= nil and pushed_map[dkey] == true),
+						overview_bot_ref = bref,
+					})
+				end
 			end
 		end
 	end
@@ -2450,15 +2468,6 @@ local function project_bot_summary(
 	local raw_status = string.lower(tostring(b.status or "idle"))
 	local needs_you_count = tonumber(b.needs_you_count) or 0
 
-	local waiting_kind: string? = nil
-	if first_waiting_kind then
-		waiting_kind = first_waiting_kind
-	elseif any_worker_waiting then
-		waiting_kind = "question"
-	elseif needs_you_count > 0 then
-		waiting_kind = "item"
-	end
-
 	local primary_live_target: any = nil
 	if first_waiting_tab then
 		primary_live_target = {
@@ -2489,8 +2498,9 @@ local function project_bot_summary(
 	end
 
 	-- Match this bot's needs_you Work Items to its running session/tab/pane (never open closed sessions here).
-	local item_bindings: { [number]: any } = {}
+	local item_bindings: { [string]: any } = {}
 	local ny_skeys: { [string]: number } = {}
+	local ny_waiting_count = 0
 	if #ny_items > 0 then
 		local chat_by_id: { [string]: any } = {}
 		for _, c in ipairs(chats_out) do
@@ -2501,14 +2511,16 @@ local function project_bot_summary(
 		for _, it in ipairs(ny_items) do
 			local iid = tonumber(it.id) or 0
 			if iid > 0 then
-				local bound_hit: any = nil
+				local ikey = bot_item_identity(it)
+				local origin_hit: any = nil
 				local origin_cid = if type(it.origin_chat_id) == "string" and it.origin_chat_id ~= "" then it.origin_chat_id else nil
 				if origin_cid and live_idx ~= nil then
 					local oc = chat_by_id[origin_cid]
 					if oc and oc.tern_pane_id then
-						bound_hit = live_idx.pane_map[oc.tern_pane_id]
+						origin_hit = live_idx.pane_map[oc.tern_pane_id]
 					end
 				end
+				local bound_hit = origin_hit
 				if not bound_hit and primary_live_target and live_idx ~= nil then
 					if primary_live_target.pane_id then
 						bound_hit = live_idx.pane_map[primary_live_target.pane_id]
@@ -2517,14 +2529,20 @@ local function project_bot_summary(
 				if bound_hit then
 					local tid = tonumber(bound_hit.tab.id) or 0
 					local b_working = (bound_hit.pane.status == "working") or (bound_hit.pane.busy == true)
+					-- Only the origin chat's working pane means the hub also reports the bot Working;
+					-- a fallback-bound working pane belongs to another chat, so keep that ask visible.
+					local origin_working = (origin_hit ~= nil and b_working)
 					if not b_working and tid > 0 and live_tab_map[tid] then
 						live_tab_map[tid].has_item_needs_you = true
 						live_tab_map[tid].item_needs_you_count = (live_tab_map[tid].item_needs_you_count or 0) + 1
 					end
-					if bound_hit.skey and bound_hit.skey ~= "" then
-						ny_skeys[bound_hit.skey] = (ny_skeys[bound_hit.skey] or 0) + 1
+					if not origin_working then
+						ny_waiting_count += 1
+						if bound_hit.skey and bound_hit.skey ~= "" then
+							ny_skeys[bound_hit.skey] = (ny_skeys[bound_hit.skey] or 0) + 1
+						end
 					end
-					item_bindings[iid] = {
+					item_bindings[ikey] = {
 						session_running = true,
 						host_id = tonumber(bound_hit.sess.host_id) or 0,
 						host_name = tostring(bound_hit.sess.host_name or hname),
@@ -2538,12 +2556,14 @@ local function project_bot_summary(
 						pane_id = tonumber(bound_hit.pane.id),
 						pane_focused = bound_hit.pane.focused == true,
 						pane_working = b_working,
+						origin_working = origin_working,
 						agent = tostring(b.agent or "omp"),
 					}
 				elseif has_live_session and primary_live_target then
 					local fallback_tab = live_tab_map[tonumber(primary_live_target.tab_id) or 0]
 					local fb_skey = if fallback_tab then tostring(fallback_tab.skey or "") else ""
 					local fb_working = (fallback_tab ~= nil and fallback_tab.status == "working")
+					ny_waiting_count += 1
 					if not fb_working and fallback_tab then
 						fallback_tab.has_item_needs_you = true
 						fallback_tab.item_needs_you_count = (fallback_tab.item_needs_you_count or 0) + 1
@@ -2551,7 +2571,7 @@ local function project_bot_summary(
 					if fb_skey ~= "" then
 						ny_skeys[fb_skey] = (ny_skeys[fb_skey] or 0) + 1
 					end
-					item_bindings[iid] = {
+					item_bindings[ikey] = {
 						session_running = true,
 						host_id = 0,
 						host_name = hname,
@@ -2565,10 +2585,12 @@ local function project_bot_summary(
 						pane_id = tonumber(primary_live_target.pane_id),
 						pane_focused = false,
 						pane_working = fb_working,
+						origin_working = false,
 						agent = tostring(b.agent or "omp"),
 					}
 				else
-					item_bindings[iid] = {
+					ny_waiting_count += 1
+					item_bindings[ikey] = {
 						session_running = false,
 						host_name = hname,
 						agent = tostring(b.agent or "omp"),
@@ -2578,14 +2600,26 @@ local function project_bot_summary(
 		end
 	end
 
-	local has_needs_you = (raw_status == "needs_you")
-		or (needs_you_count > 0)
-		or (#ny_items > 0)
+	-- Items bound to a working pane are mid-turn, not awaiting the owner; they surface
+	-- once the pane settles. Subtract them from the daemon's combined needs_you count.
+	local ny_working_count = math.max(0, #ny_items - ny_waiting_count)
+	local effective_needs_you_count = math.max(0, needs_you_count - ny_working_count)
+	local has_needs_you = (effective_needs_you_count > 0)
+		or (ny_waiting_count > 0)
 		or (live_waiting_count > 0)
 		or any_worker_waiting
-	local waiting_badge_count = math.max(needs_you_count, live_waiting_count + waiting_workers_count + #ny_items)
+		or (raw_status == "needs_you" and ny_working_count == 0)
+	local waiting_badge_count = math.max(effective_needs_you_count, live_waiting_count + waiting_workers_count + ny_waiting_count)
 	if has_needs_you and waiting_badge_count == 0 then
 		waiting_badge_count = 1
+	end
+	local waiting_kind: string? = nil
+	if first_waiting_kind then
+		waiting_kind = first_waiting_kind
+	elseif any_worker_waiting then
+		waiting_kind = "question"
+	elseif effective_needs_you_count > 0 then
+		waiting_kind = "item"
 	end
 
 	local has_active_work = live_working_count > 0
@@ -2646,7 +2680,7 @@ local function project_bot_summary(
 		history_chats = history_chats,
 		workers = workers_out,
 		active_workers = active_workers,
-		needs_you_count = needs_you_count,
+		needs_you_count = effective_needs_you_count,
 		has_needs_you = has_needs_you,
 		waiting_badge_count = waiting_badge_count,
 		open_items_count = tonumber(b.open_items_count) or 0,
@@ -2670,7 +2704,7 @@ local function project_bot_summary(
 		waiting_kind = waiting_kind,
 		primary_live_target = primary_live_target,
 		live_tabs = live_tabs,
-		needs_you_items_count = #ny_items,
+		needs_you_items_count = ny_waiting_count,
 	}, item_bindings, ny_skeys
 end
 
@@ -2703,7 +2737,7 @@ build_bot_sync_context = function(snap: any, bots_snap: any): any
 	local bot_by_ref: { [string]: any } = {}
 	local bot_by_pane: { [number]: any } = {}
 	local bot_by_skey: { [string]: any } = {}
-	local item_bindings: { [number]: any } = {}
+	local item_bindings: { [string]: any } = {}
 	local ny_items_by_skey: { [string]: number } = {}
 	local live_sessions_total = 0
 	local needs_you_bots = 0
@@ -2739,8 +2773,8 @@ build_bot_sync_context = function(snap: any, bots_snap: any): any
 			for _, sk in ipairs(proj.live_skeys or {}) do
 				bot_by_skey[sk] = proj
 			end
-			for iid, bind in pairs(b_bindings) do
-				item_bindings[iid] = bind
+			for ikey, bind in pairs(b_bindings) do
+				item_bindings[ikey] = bind
 			end
 			for sk, cnt in pairs(b_ny_skeys) do
 				ny_items_by_skey[sk] = (ny_items_by_skey[sk] or 0) + cnt
@@ -2936,7 +2970,8 @@ local function build_sidebar_bots_model(
 			table.insert(hosts_out, project_host_status(h, counts_by_host[string.lower(hname)] or 0))
 		end
 	end
-	local needs_you_total = math.max(tonumber(bots_snap.needs_you_total) or 0, #bot_attention.waiting)
+	-- bot_attention already excludes needs_you items whose bound pane is still working.
+	local needs_you_total = #bot_attention.waiting
 	return {
 		available = true,
 		daemon_connected = bots_snap.daemon_connected == true,
@@ -3064,7 +3099,6 @@ function M.build_sidebar_model(snap: any, bots_snap: any, pushed_map: { [string]
 		fold_bot_hosts = M.persisted.fold_bot_hosts,
 		fold_bot_stages = M.persisted.fold_bot_stages,
 		bots_group_by = M.persisted.bots_group_by,
-		bots_hosts_expanded = M.persisted.bots_hosts_expanded,
 		bots_hide_empty = M.persisted.bots_hide_empty,
 		now_sec = os.time(),
 		focused_pane = if snap then snap.focused_pane else nil,

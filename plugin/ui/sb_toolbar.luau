@@ -286,9 +286,9 @@ function M.render(kit: any, parent: any, model: any, st: any, cb: any)
 			local bv = model.badge_vis or {}
 			local toggles = {
 				{ id = "total", label = "Tổng", on = bv.total ~= false, act = "toggle_badge_vis", arg = { field = "total" } },
-				{ id = "running", label = "Chạy", on = bv.running ~= false, act = "toggle_badge_vis", arg = { field = "running" } },
+				{ id = "running", label = "Đang làm", on = bv.running ~= false, act = "toggle_badge_vis", arg = { field = "running" } },
+				{ id = "done", label = "Đã xong", on = bv.done ~= false, act = "toggle_badge_vis", arg = { field = "done" } },
 				{ id = "waiting", label = "Chờ", on = bv.waiting ~= false, act = "toggle_badge_vis", arg = { field = "waiting" } },
-				{ id = "idle", label = "Rảnh", on = bv.idle ~= false, act = "toggle_badge_vis", arg = { field = "idle" } },
 				{ id = "hide_zero", label = "Ẩn 0", on = bv.hide_zero == true, act = "toggle_badge_vis", arg = { field = "hide_zero" } },
 				{ id = "hide_empty", label = "Ẩn cột trống", on = model.hide_empty == true, act = "toggle_hide_empty", arg = {} },
 				{ id = "cmd", label = "Tab terminal", on = model.show_cmd_tabs ~= false, act = "toggle_cmd_tabs", arg = {} },

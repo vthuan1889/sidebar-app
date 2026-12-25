@@ -825,8 +825,9 @@
 	color: var(--st-work);
 }
 
-.sb-badge.idle {
-	color: var(--t3);
+.sb-badge.done {
+	background: var(--st-done-bg);
+	color: var(--st-done);
 }
 
 .sb-badge.total {
@@ -1646,7 +1647,8 @@
 	background: var(--accent-ink);
 }
 
-.sb-dot.pulse {
+.sb-dot.pulse,
+.sb-badge.pulse {
 	animation: sbPulse 1.5s ease-in-out infinite;
 }
 
@@ -1867,73 +1869,7 @@
 	color: var(--accent-on, #fff);
 }
 
-/* ---------- Collapsible Hosts Mini-Bar */
-.sb-bhosts-wrap {
-	flex: none;
-	display: flex;
-	flex-direction: column;
-	gap: 4px;
-	padding: 4px 6px;
-	border-radius: 8px;
-	background: var(--fill-1);
-	box-shadow: inset 0 0 0 1px var(--l1);
-}
-
-.sb-bhosts-h {
-	display: flex;
-	align-items: center;
-	gap: 4px;
-	min-height: 22px;
-}
-
-.sb-bhosts-tg {
-	flex: 1 1 auto;
-	min-width: 0;
-	display: flex;
-	align-items: center;
-	gap: 5px;
-	border: 0;
-	background: transparent;
-	padding: 2px;
-	color: var(--t2);
-	font-family: var(--sans);
-	font-size: 11px;
-	font-weight: 600;
-	cursor: pointer;
-	text-align: left;
-}
-
-.sb-bhosts-tg:hover {
-	color: var(--t1);
-}
-
-.sb-bhosts-lbl {
-	overflow: hidden;
-	text-overflow: ellipsis;
-	white-space: nowrap;
-}
-
-.sb-bhosts-list {
-	display: flex;
-	flex-direction: column;
-	gap: 3px;
-	padding-top: 3px;
-	border-top: 1px solid var(--l1);
-}
-
-.sb-bhost-mini {
-	display: flex;
-	align-items: center;
-	gap: 5px;
-	min-height: 22px;
-	padding: 1px 2px;
-}
-
-.sb-bhost-mini .sb-bhost-nm {
-	flex: 1 1 auto;
-	min-width: 0;
-}
-
+/* ---------- Host Status Dots */
 .sb-host-dot {
 	flex: none;
 	width: 7px;

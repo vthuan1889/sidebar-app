@@ -145,6 +145,34 @@ check(#ph.todo.regular == 1 and #ph.todo.bots == 0, "hidden hides bot sessions")
 state.persisted.bot_session_mode = "mixed"
 local pm = state.partitioned_groups(snap_bot, nil)
 check(#pm.todo.regular == 2 and #pm.todo.bots == 0, "mixed merges bot sessions")
+check(pm.todo.regular_counts.total == 2 and pm.todo.regular_counts.running == 1 and pm.todo.regular_counts.waiting == 1 and pm.todo.regular_counts.done == 0, "counts split working, waiting, and done")
+local done_snap = {
+	sessions = {
+		{
+			id = 9,
+			name = "mix",
+			host_name = "local",
+			host_kind = "local",
+			status = "none",
+			tabs = {
+				{
+					id = 90,
+					pos = 1,
+					title = "mix",
+					panes = {
+						{ id = 901, is_agent = true, status = "working" },
+						{ id = 902, is_agent = true, status = "waiting" },
+						{ id = 903, is_agent = true, status = "unread" },
+						{ id = 904, is_agent = true, status = "read" },
+					},
+				},
+			},
+		},
+	},
+}
+local pd = state.partitioned_groups(done_snap, nil)
+local dc = pd.todo.regular_counts
+check(dc.total == 4 and dc.running == 1 and dc.waiting == 1 and dc.done == 2 and dc.unread == 1, "counts separate working, waiting, done, and unread")
 
 -- 5. Attention prioritization
 local att = state.collect_attention(snap_bot, nil)
@@ -156,7 +184,6 @@ check(type(state.persisted.fold_bots) == "table", "fold_bots initialized")
 check(type(state.persisted.fold_bot_hosts) == "table", "fold_bot_hosts initialized")
 check(type(state.persisted.fold_bot_stages) == "table", "fold_bot_stages initialized")
 check(state.persisted.bots_group_by == "status", "bots_group_by defaults to status")
-check(state.persisted.bots_hosts_expanded == false, "bots_hosts_expanded defaults false")
 check(state.persisted.bots_hide_empty == false, "bots_hide_empty defaults false")
 state.toggle_fold_bot("local/orch", false)
 check(state.persisted.fold_bots["local/orch"] == false, "toggle_fold_bot stores explicit false")
@@ -449,12 +476,12 @@ local sync_bots = {
 	},
 	items = {
 		{
-			id = 41, bot_ref = "local/alpha", bot_name = "Alpha", host_name = "TT-PC-2",
+			id = 41, uid = "it_alpha_41", bot_ref = "local/alpha", bot_name = "Alpha", host_name = "TT-PC-2",
 			status = "needs_you", title = "Deploy prod", origin_chat_id = "ca", version = 1,
 			pending_ask = { comment_id = "c41a", context = "Staging passed", question = "Approve deploy?", options = { { label = "Approve" }, { label = "Hold" } }, recommended = 1 },
 		},
 		{
-			id = 42, bot_ref = "TT-PC-2/closed-bot", bot_name = "Closed Bot", host_name = "TT-PC-2",
+			id = 42, uid = "it_closed_42", bot_ref = "TT-PC-2/closed-bot", bot_name = "Closed Bot", host_name = "TT-PC-2",
 			status = "needs_you", title = "Closed ask", version = 1,
 			pending_ask = { comment_id = "c42a", question = "Reopen to run?", options = { "Yes", "Later" } },
 		},
@@ -499,7 +526,7 @@ local sa_keys: { [string]: boolean } = {}
 for _, it in ipairs(sa1.items) do
 	sa_keys[it.key] = true
 end
-check(sa_keys["pane:10002"] == true and sa_keys["item:41"] == true and not sa_keys["pane:10001"] and not sa_keys["item:42"], "session_ask contains exact expected waiting items")
+check(sa_keys["pane:10002"] == true and sa_keys["item:it_alpha_41"] == true and not sa_keys["pane:10001"] and not sa_keys["item:it_closed_42"], "session_ask contains exact expected waiting items")
 
 local dmap = { [item41.dismiss_key] = true }
 local att_pushed = state.collect_attention(sync_snap, sync_bots, dmap)
@@ -514,7 +541,7 @@ check(#sa2.items == 1 and sa2.items[1].key == "pane:10002", "dismissed item is h
 local sync_bots_new_ask = table.clone(sync_bots)
 sync_bots_new_ask.items = {
 	{
-		id = 41, bot_ref = "local/alpha", bot_name = "Alpha", host_name = "TT-PC-2",
+		id = 41, uid = "it_alpha_41", bot_ref = "local/alpha", bot_name = "Alpha", host_name = "TT-PC-2",
 		status = "needs_you", title = "Deploy prod", origin_chat_id = "ca", version = 2,
 		pending_ask = { comment_id = "c41b", question = "Approve rollback?", options = { "Yes" } },
 	},
@@ -522,7 +549,7 @@ sync_bots_new_ask.items = {
 local sa3 = state.build_session_ask_model(sync_snap, sync_bots_new_ask, dmap, dmap, nil)
 local found_new_41 = false
 for _, it in ipairs(sa3.items) do
-	if it.key == "item:41" then found_new_41 = true end
+	if it.key == "item:it_alpha_41" then found_new_41 = true end
 end
 check(found_new_41, "new pending_ask changes dismiss_key and re-activates session_ask")
 
@@ -588,6 +615,136 @@ local dup_att = state.collect_attention(unread_dup_snap, sync_bots, nil)
 check(#dup_att.unread == 0, "unread row is suppressed for pane carrying active bot_item")
 local dup_sb = state.build_sidebar_model(unread_dup_snap, sync_bots, nil)
 check(#dup_sb.bots.attention.unread == 0, "bots.attention.unread suppresses duplicate row for pane carrying active bot_item")
+
+-- 8c. A needs_you Work Item mid-turn while its bound pane is working must not flag the bot
+state.reset_for_test()
+local function learn_bot_fixture(pane_status: string, bot_status: string)
+	return {
+		snap = {
+			hosts = {
+				{ id = 1, name = "TT-PC-2", kind = "local", state = "connected" },
+				{ id = 5, name = "TTKK1", kind = "remote", state = "connected" },
+			},
+			sessions = {
+				{
+					id = 600,
+					name = "bot:learn-hoc-lam-phim",
+					host_id = 5,
+					host_name = "TTKK1",
+					host_kind = "remote",
+					current = false,
+					status = pane_status,
+					tabs = {
+						{
+							id = 6000,
+							pos = 1,
+							title = "DAOLAO: Build Daoist virtual stage studio",
+							active = false,
+							status = pane_status,
+							panes = {
+								{
+									id = 6001,
+									is_agent = true,
+									agent_kind = "agy",
+									status = pane_status,
+									busy = (pane_status == "working"),
+									focused = false,
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+		bots = {
+			daemon_connected = true,
+			needs_you_total = 1,
+			active_workers_total = 0,
+			hosts = {
+				{ host_name = "TTKK1", host_kind = "remote", transport = "ssh", online = true, enabled = true, install_state = "ready" },
+			},
+			bots = {
+				{
+					id = "b-learn", slug = "learn-hoc-lam-phim", name = "Learn-Học làm Phim",
+					host_name = "TTKK1", agent = "agy", status = bot_status, paused = false,
+					needs_you_count = 1, updated_at = 300,
+					chats = {
+						{
+							id = "chat-home", title = "Learn-Học làm Phim Chat",
+							tern_session_name = "bot:learn-hoc-lam-phim", tern_pane_id = 6001,
+							status = (if pane_status == "working" then "working" else "open"),
+							updated_at = 300,
+						},
+					},
+					workers = {},
+				},
+			},
+			items = {
+				{
+					id = 4, uid = "it_95088517a5074fb4b84d8d683445293b",
+					bot_ref = "TTKK1/learn-hoc-lam-phim", bot_name = "Learn-Học làm Phim",
+					host_name = "TTKK1", status = "needs_you",
+					title = "Phim trường ảo Đạo Lão: Ải Hàm Cốc",
+					origin_chat_id = "chat-home", version = 4,
+					pending_ask = {
+						comment_id = "cmt_d878cfadfe694f96ab5e07c679b796c7",
+						question = "Duyệt chất hình cảnh 10 giây?",
+						options = { { label = "Duyệt" }, { label = "Chưa duyệt" } },
+					},
+				},
+			},
+		},
+	}
+end
+
+local working_case = learn_bot_fixture("working", "working")
+local wb_att = state.collect_attention(working_case.snap, working_case.bots, nil)
+check(#wb_att.bot_item_waiting == 0 and #wb_att.waiting == 0, "working bound pane suppresses needs_you item attention")
+local wb_model = state.build_sidebar_model(working_case.snap, working_case.bots, nil)
+local wb_bot: any = nil
+for _, b in ipairs(wb_model.bots.bots or {}) do
+	if b.slug == "learn-hoc-lam-phim" then wb_bot = b end
+end
+check(
+	wb_bot ~= nil and wb_bot.status_col == "working" and wb_bot.has_needs_you == false
+		and wb_bot.waiting_badge_count == 0 and wb_bot.needs_you_items_count == 0
+		and wb_bot.needs_you_count == 0,
+	"working bot with mid-turn item keeps working state without waiting badge"
+)
+check(
+	wb_model.bots.needs_you_bots == 0 and wb_model.bots.needs_you_total == 0
+		and wb_model.bots_summary.needs_you == 0,
+	"working-bound item is not counted as a needs_you bot or total"
+)
+local wb_sess_wait: any = nil
+for _, g in ipairs(wb_model.groups or {}) do
+	for _, s in ipairs(g.bots or {}) do
+		if s.name == "bot:learn-hoc-lam-phim" then wb_sess_wait = s.waiting_count end
+	end
+end
+check(wb_sess_wait == 0, "working-bound item does not add a waiting count on the Kanban bot session")
+
+local settled_case = learn_bot_fixture("unread", "needs_you")
+local st_att = state.collect_attention(settled_case.snap, settled_case.bots, nil)
+check(#st_att.bot_item_waiting == 1 and #st_att.waiting == 1, "settled pane exposes the needs_you item again")
+local st_model = state.build_sidebar_model(settled_case.snap, settled_case.bots, nil)
+local st_bot: any = nil
+for _, b in ipairs(st_model.bots.bots or {}) do
+	if b.slug == "learn-hoc-lam-phim" then st_bot = b end
+end
+check(
+	st_bot ~= nil and st_bot.has_needs_you == true and st_bot.waiting_badge_count == 1
+		and st_bot.needs_you_count == 1 and st_model.bots_summary.needs_you == 1,
+	"settled pane surfaces item as needs_you with badge"
+)
+
+local other_ask_case = learn_bot_fixture("working", "needs_you")
+other_ask_case.bots.items[1].origin_chat_id = "chat-other"
+local oa_att = state.collect_attention(other_ask_case.snap, other_ask_case.bots, nil)
+check(
+	#oa_att.bot_item_waiting == 1 and #oa_att.waiting == 1,
+	"ask from another chat stays visible while a different pane works"
+)
 
 -- 9. A live tab bound to one bot's chat must not also match a same-slug bot on another host
 state.reset_for_test()
@@ -691,5 +848,61 @@ check(state.is_bot_session({ host_name = "TTKK1", host_kind = "remote", name = "
 local off_paused_model = state.build_sidebar_model({ hosts = {}, sessions = {} }, idx_bots)
 check(off_paused_model.bots.bots[1].live_state == "offline", "paused bot on offline host exposes live_state=offline")
 check(off_paused_model.bots.bots[1].status_col == "paused", "paused bot on offline host stays in paused column")
+
+-- 9. Work Item ids are per host: colliding numeric ids across hosts must not share attention keys
+state.reset_for_test()
+local dup_host_snap = { hosts = {}, sessions = {} }
+local dup_host_bots = {
+	daemon_connected = true,
+	hosts = {},
+	bots = {},
+	items = {
+		{
+			id = 4, uid = "it_ttkk1_4", bot_ref = "TTKK1/learn", bot_name = "Learn", host_name = "TTKK1",
+			status = "needs_you", title = "Phim trường", version = 1,
+			pending_ask = { comment_id = "c_ttkk1", question = "Duyệt brief?", options = { "Đồng ý", "Cần chỉnh" } },
+		},
+		{
+			id = 4, uid = "it_devmain_4", bot_ref = "devmain/core-config", bot_name = "Core-Config", host_name = "devmain",
+			status = "needs_you", title = "Đồng bộ cấu hình", version = 1,
+			pending_ask = { comment_id = "c_devmain", question = "Duyệt PROD?", options = { "Có", "Không" } },
+		},
+	},
+}
+local dup_host_att = state.collect_attention(dup_host_snap, dup_host_bots, nil)
+check(#dup_host_att.bot_item_waiting == 2, "colliding item ids on two hosts both produce attention rows")
+local dup_seen: { [string]: boolean } = {}
+local dup_has_collision = false
+for _, it in ipairs(dup_host_att.bot_item_waiting) do
+	if dup_seen[it.key] then dup_has_collision = true end
+	dup_seen[it.key] = true
+end
+check(not dup_has_collision and dup_seen["item:it_ttkk1_4"] == true and dup_seen["item:it_devmain_4"] == true, "attention keys are uid-scoped across hosts")
+local dup_host_sb = state.build_sidebar_model(dup_host_snap, dup_host_bots, nil)
+local dup_sb_seen: { [string]: boolean } = {}
+local dup_sb_collision = false
+for _, it in ipairs(dup_host_sb.bots.attention.waiting) do
+	if dup_sb_seen[it.key] then dup_sb_collision = true end
+	dup_sb_seen[it.key] = true
+end
+check(not dup_sb_collision and #dup_host_sb.bots.attention.waiting == 2, "bots.attention waiting has unique keys for colliding item ids")
+
+local legacy_bots = {
+	daemon_connected = true,
+	hosts = {},
+	bots = {},
+	items = {
+		{ id = 7, bot_ref = "TTKK1/a", bot_name = "A", host_name = "TTKK1", status = "needs_you", title = "Legacy A", version = 1 },
+		{ id = 7, bot_ref = "devmain/b", bot_name = "B", host_name = "devmain", status = "needs_you", title = "Legacy B", version = 1 },
+	},
+}
+local legacy_att = state.collect_attention(dup_host_snap, legacy_bots, nil)
+local legacy_seen: { [string]: boolean } = {}
+local legacy_collision = false
+for _, it in ipairs(legacy_att.bot_item_waiting) do
+	if legacy_seen[it.key] then legacy_collision = true end
+	legacy_seen[it.key] = true
+end
+check(not legacy_collision and legacy_seen["item:TTKK1:7"] == true and legacy_seen["item:devmain:7"] == true, "attention keys fall back to host scope without uid")
 
 print("ALL " .. tostring(passed) .. " STATE SPEC CHECKS PASSED")

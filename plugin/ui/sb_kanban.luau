@@ -46,17 +46,18 @@ local function render_badges(kit: any, parent: any, counts: any, bv: any)
 			text = tostring(val),
 		})
 	end
-	if bv.waiting ~= false and (counts.waiting or 0) > 0 then
-		add("w", counts.waiting or 0, "wait", "Agent đang chờ")
-	end
-	if bv.running ~= false and ((counts.running or 0) > 0 or not hide_zero) then
-		add("r", counts.running or 0, "run", "Agent đang chạy")
-	end
-	if bv.idle ~= false and ((counts.idle or 0) > 0 or not hide_zero) then
-		add("i", counts.idle or 0, "idle", "Agent rảnh")
-	end
 	if bv.total ~= false and ((counts.total or 0) > 0 or not hide_zero) then
 		add("t", counts.total or 0, "total", "Tổng số agent")
+	end
+	if bv.running ~= false and ((counts.running or 0) > 0 or not hide_zero) then
+		add("r", counts.running or 0, "run", "Agent đang làm")
+	end
+	if bv.done ~= false and ((counts.done or 0) > 0 or not hide_zero) then
+		local unseen = (counts.unread or 0) > 0
+		add("d", counts.done or 0, "done" .. (if unseen then " pulse" else ""), if unseen then "Đã xong · chưa xem" else "Đã xong · đã xem hết")
+	end
+	if bv.waiting ~= false and (counts.waiting or 0) > 0 then
+		add("w", counts.waiting or 0, "wait", "Agent đang chờ")
 	end
 end
 

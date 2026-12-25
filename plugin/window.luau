@@ -714,9 +714,6 @@ on_ui_event = function(ev: { key: string, ev: string, value: string, [string]: a
 			state.set_bots_group_by(p.mode)
 			sync_views(cx, true)
 		end
-	elseif act == "toggle_bots_hosts_expanded" then
-		state.toggle_bots_hosts_expanded()
-		sync_views(cx, true)
 	elseif act == "toggle_bots_hide_empty" then
 		state.toggle_bots_hide_empty()
 		sync_views(cx, true)

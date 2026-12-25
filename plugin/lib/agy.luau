@@ -956,6 +956,15 @@ local function has_agy_needs_you_footer(line: string): boolean
 		or (string.find(line, "\226\154\145", 1, true) ~= nil and string.find(lower, "needs you", 1, true) ~= nil)
 end
 
+local function is_agy_bg_task_line(line: string): boolean
+	local lower = string.lower(line)
+	if string.find(lower, "waiting for subagents", 1, true) ~= nil then
+		return true
+	end
+	local n = tonumber(string.match(lower, "waiting for (%d+) background task") or "")
+	return n ~= nil and n > 0
+end
+
 local function inspect_agy_screen(cx: WindowCx, pid: number): AgyScreenInfo
 	local out: AgyScreenInfo = {
 		is_agy = false,
@@ -1005,7 +1014,14 @@ local function inspect_agy_screen(cx: WindowCx, pid: number): AgyScreenInfo
 			break
 		elseif string.find(txt, "? for shortcuts", 1, true) and has_markers then
 			out.is_agy = true
-			out.screen_state = "idle"
+			local bg_running = false
+			for j = k - 1, math.max(1, k - 3), -1 do
+				if is_agy_bg_task_line(non_empty[j].text) then
+					bg_running = true
+					break
+				end
+			end
+			out.screen_state = if bg_running then "working" else "idle"
 			footer_non_empty_idx = k
 			break
 		end
@@ -1807,11 +1823,15 @@ local function resolve_agy_cache_from_inputs(
 						end
 						woptions = extract_hook_options(hook.waiting_options)
 					end
+				elseif scr and scr.screen_state == "working" then
+					st = "working"
+				elseif hook_st == "working" then
+					-- Hook state aggregates the root conversation and its background subagents;
+					-- the TUI footer says "? for shortcuts" even while subagents run.
+					st = "working"
 				elseif scr and scr.screen_state ~= nil then
 					st = scr.screen_state
 				elseif db_row and db_row.status == "CASCADE_RUN_STATUS_RUNNING" then
-					st = "working"
-				elseif hook_st == "working" then
 					st = "working"
 				end
 				next_cache[pid] = {

@@ -687,6 +687,12 @@ fn compute_next_state(
     timestamp_ms: u64,
 ) -> AgyPaneHookState {
     let incoming_conv_id = non_empty_string(payload.get("conversationId")).or(env_conv_id);
+    let payload_root_id = non_empty_string(payload.get("rootConversationId"))
+        .or_else(|| non_empty_string(payload.get("root_conversation_id")));
+    let root_differs = match (&incoming_conv_id, &payload_root_id) {
+        (Some(cur), Some(root)) => cur != root,
+        _ => false,
+    };
     let prev_primary_cid = prev.and_then(|p| p.conversation_id.clone());
 
     let mut conversations: BTreeMap<String, AgyConvState> = BTreeMap::new();
@@ -731,12 +737,15 @@ fn compute_next_state(
             prev_marked_side
                 || is_side_ann
                 || has_child_marker
+                || root_differs
                 || (event != "SessionStart" && primary_active)
         }
-        _ => has_child_marker,
+        _ => has_child_marker || root_differs,
     };
 
-    let primary_cid: Option<String> = if is_side_or_child {
+    let primary_cid: Option<String> = if root_differs {
+        payload_root_id.clone()
+    } else if is_side_or_child {
         prev_primary_cid.clone().or_else(|| incoming_conv_id.clone())
     } else {
         incoming_conv_id.clone().or_else(|| prev_primary_cid.clone())
@@ -894,9 +903,18 @@ fn compute_next_state(
         }
         "Stop" => {
             let term_reason = non_empty_string(payload.get("terminationReason")).unwrap_or_default();
+            let fully_idle = payload
+                .get("fullyIdle")
+                .or_else(|| payload.get("fully_idle"))
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
             if term_reason == "USER_CANCELED" || term_reason == "ERROR" {
                 pending_terminal_wait = None;
-                ("idle".to_string(), None, None, None)
+                if fully_idle {
+                    ("idle".to_string(), None, None, None)
+                } else {
+                    ("working".to_string(), None, None, None)
+                }
             } else if let Some(ptw) = pending_terminal_wait.take() {
                 (
                     "waiting".to_string(),
@@ -910,6 +928,8 @@ fn compute_next_state(
                     detect_stop_waiting_from_transcript(payload, transcript_cid, app_data_dir)
                 {
                     ("waiting".to_string(), Some(wkind), wprompt, None)
+                } else if !fully_idle {
+                    ("working".to_string(), None, None, None)
                 } else {
                     ("idle".to_string(), None, None, None)
                 }
@@ -1038,8 +1058,12 @@ fn resolve_durable_session_conv_id(
         (Some(root), Some(cur)) => root != cur,
         _ => false,
     };
+    let differs_from_payload_root = match (&payload_root_id, &payload_conv_id) {
+        (Some(root), Some(cur)) => root != cur,
+        _ => false,
+    };
 
-    if has_parent || is_subagent_flag || differs_from_env_root {
+    if has_parent || is_subagent_flag || differs_from_env_root || differs_from_payload_root {
         return payload_root_id.or(env_root);
     }
 
@@ -1478,6 +1502,64 @@ mod tests {
     }
 
     #[test]
+    fn stop_stays_working_while_background_tasks_run() {
+        let pre = compute_next_state(
+            43,
+            "PreInvocation",
+            &json!({ "conversationId": "conv-bg" }),
+            None,
+            None,
+            None,
+            100,
+        );
+        assert_eq!(pre.state, "working");
+
+        let stop_bg = compute_next_state(
+            43,
+            "Stop",
+            &json!({
+                "conversationId": "conv-bg",
+                "terminationReason": "NO_TOOL_CALL",
+                "fullyIdle": false
+            }),
+            None,
+            None,
+            Some(&pre),
+            200,
+        );
+        assert_eq!(stop_bg.state, "working");
+
+        let stop_done = compute_next_state(
+            43,
+            "Stop",
+            &json!({
+                "conversationId": "conv-bg",
+                "terminationReason": "NO_TOOL_CALL",
+                "fullyIdle": true
+            }),
+            None,
+            None,
+            Some(&stop_bg),
+            300,
+        );
+        assert_eq!(stop_done.state, "idle");
+
+        let stop_legacy = compute_next_state(
+            43,
+            "Stop",
+            &json!({
+                "conversationId": "conv-bg",
+                "terminationReason": "NO_TOOL_CALL"
+            }),
+            None,
+            None,
+            Some(&pre),
+            400,
+        );
+        assert_eq!(stop_legacy.state, "idle");
+    }
+
+    #[test]
     fn merge_hooks_config_preserves_existing_and_is_idempotent() {
         let initial = json!({
             "orca-status": {
@@ -1875,6 +1957,72 @@ mod tests {
     }
 
     #[test]
+    fn subagent_root_conversation_id_keeps_main_primary_when_idle() {
+        let main_cid = "aaaaaaaa-1111-4111-8111-111111111111";
+        let sub_cid = "bbbbbbbb-2222-4222-8222-222222222222";
+
+        let main_pre = compute_next_state(
+            56,
+            "PreInvocation",
+            &json!({ "conversationId": main_cid }),
+            None,
+            None,
+            None,
+            100,
+        );
+        assert_eq!(main_pre.state, "working");
+        assert_eq!(main_pre.conversation_id.as_deref(), Some(main_cid));
+
+        let main_stop = compute_next_state(
+            56,
+            "Stop",
+            &json!({ "conversationId": main_cid, "terminationReason": "NO_TOOL_CALL" }),
+            None,
+            None,
+            Some(&main_pre),
+            200,
+        );
+        assert_eq!(main_stop.state, "idle");
+
+        // Subagent payload carries only rootConversationId (no parent/isSubagent marker).
+        let sub_pre = compute_next_state(
+            56,
+            "PreInvocation",
+            &json!({
+                "conversationId": sub_cid,
+                "rootConversationId": main_cid
+            }),
+            None,
+            None,
+            Some(&main_stop),
+            300,
+        );
+        assert_eq!(sub_pre.conversation_id.as_deref(), Some(main_cid));
+        assert_eq!(sub_pre.state, "working");
+        assert_eq!(
+            sub_pre.conversations.get(sub_cid).map(|c| c.state.as_str()),
+            Some("working")
+        );
+
+        let sub_stop = compute_next_state(
+            56,
+            "Stop",
+            &json!({
+                "conversationId": sub_cid,
+                "rootConversationId": main_cid,
+                "terminationReason": "NO_TOOL_CALL",
+                "fullyIdle": true
+            }),
+            None,
+            None,
+            Some(&sub_pre),
+            400,
+        );
+        assert_eq!(sub_stop.conversation_id.as_deref(), Some(main_cid));
+        assert_eq!(sub_stop.state, "idle");
+    }
+
+    #[test]
     fn stop_detects_plan_waiting_from_transcript_and_ignores_executed_or_status_report() {
         let dir = unique_temp_dir("plan_transcript");
 
@@ -2163,6 +2311,16 @@ mod tests {
         });
         assert_eq!(
             resolve_durable_session_conv_id(&sub_parent, Some(child_id), None).as_deref(),
+            Some(root_id)
+        );
+
+        // Real agy subagent payload: only rootConversationId, no parent/isSubagent/env root.
+        let sub_root_only = json!({
+            "conversationId": child_id,
+            "rootConversationId": root_id
+        });
+        assert_eq!(
+            resolve_durable_session_conv_id(&sub_root_only, Some(child_id), None).as_deref(),
             Some(root_id)
         );
 

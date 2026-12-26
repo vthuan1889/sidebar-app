@@ -1305,3 +1305,226 @@ fn cross_host_mail_reply_and_headless_first_plus_session_sync_zero_wal() {
     let wal_after = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
     assert_eq!(wal_after, wal_before, "100 identical snapshots with provider_session_id must cause 0 WAL writes");
 }
+
+#[test]
+fn gui_wake_does_not_double_deliver_when_flush_races_during_open() {
+    let paths = temp_paths("race_gui");
+    let eng = Arc::new(LocalEngine::open(paths).unwrap());
+    eng.set_local_host_name("TT-PC-2");
+    let hub = Arc::new(Hub::new(Arc::clone(&eng)));
+
+    let rec = eng
+        .create_bot(CreateBotInput {
+            host: "TT-PC-2".into(),
+            name: "RaceBot".into(),
+            slug: Some("race-bot".into()),
+            purpose: "test".into(),
+            template: None,
+            agent: Some("agy".into()),
+            model: None,
+            effort: None,
+            role: Some(BotRole::WorkerBot),
+            default_cwd: None,
+        })
+        .unwrap();
+    let _ = rec;
+
+    let rx = hub.add_subscriber();
+    let hub_weak = Arc::downgrade(&hub);
+    let cmds = Arc::new(Mutex::new(Vec::new()));
+    let cmds_bg = Arc::clone(&cmds);
+    let (opened_tx, opened_rx) = std::sync::mpsc::channel();
+    let bridge_handle = std::thread::spawn(move || {
+        while let Ok(msg) = rx.recv() {
+            if let HubToBridge::UiCommand(cmd) = msg {
+                let is_open = matches!(&cmd.op, UiCommandOp::OpenBotChat { .. });
+                let pane_id = match &cmd.op {
+                    UiCommandOp::OpenBotChat { .. } => Some(955),
+                    UiCommandOp::SendToPane { pane_id, .. } => Some(*pane_id),
+                    _ => None,
+                };
+                cmds_bg.lock().unwrap().push(cmd.op);
+                if is_open {
+                    let _ = opened_tx.send(());
+                    std::thread::sleep(Duration::from_millis(80));
+                }
+                if let Some(h) = hub_weak.upgrade() {
+                    h.handle_bridge_msg(BridgeToHub::UiCommandAck(UiCommandAck {
+                        id: cmd.id,
+                        ok: true,
+                        pane_id,
+                        session_id: None,
+                        output: None,
+                        error: None,
+                    }));
+                } else {
+                    break;
+                }
+            }
+        }
+    });
+
+    let mail = eng
+        .db
+        .send_mail(tern_bot::db::mail::NewMailInput {
+            from_addr: "owner".into(),
+            to_addr: "bot:TT-PC-2/race-bot".into(),
+            to_chat_id: None,
+            run_id: None,
+            dispatch_id: None,
+            item_id: None,
+            msg_type: "note".into(),
+            subject: "".into(),
+            body: "Ping GUI race test".into(),
+            payload_json: None,
+            reply_to_id: None,
+            thread_key: Some("thread:race-gui".into()),
+            wake_state: Some("pending".into()),
+            wake_mode: Some("gui".into()),
+        })
+        .unwrap();
+
+    let hub_flusher = Arc::clone(&hub);
+    let flush_thread = std::thread::spawn(move || {
+        let _ = opened_rx.recv_timeout(Duration::from_secs(2));
+        // Race mid-open and again immediately after OpenBotChat settles.
+        hub_flusher.flush_pending_wakes();
+        std::thread::sleep(Duration::from_millis(120));
+        hub_flusher.flush_pending_wakes();
+    });
+
+    let receipt = hub.deliver_bot_wake(WakeRequest {
+        host: "TT-PC-2".into(),
+        bot_slug: "race-bot".into(),
+        target_chat_id: None,
+        thread_key: Some("thread:race-gui".into()),
+        title: None,
+        mail_id: Some(mail.id.clone()),
+        mail_summary: Some(mail.clone()),
+        msg_type: "note".into(),
+        body: mail.body.clone(),
+        policy: WakePolicy::AutoOpen,
+        wake_mode: WakeMode::Gui,
+        ack_on_push: true,
+        queue_if_waiting: true,
+        hop_count: 0,
+        timeout: Duration::from_secs(6),
+    });
+    flush_thread.join().unwrap();
+    drop(hub);
+    let _ = bridge_handle.join();
+
+    assert_eq!(receipt.status, "opened");
+    assert_eq!(receipt.pane_id, Some(955));
+    let seen = cmds.lock().unwrap();
+    let open_count = seen
+        .iter()
+        .filter(|c| matches!(c, UiCommandOp::OpenBotChat { .. }))
+        .count();
+    let send_count = seen
+        .iter()
+        .filter(|c| matches!(c, UiCommandOp::SendToPane { .. }))
+        .count();
+    assert_eq!(open_count, 1, "expected exactly 1 OpenBotChat, got {seen:?}");
+    assert_eq!(send_count, 0, "expected 0 duplicate SendToPane pushes, got {seen:?}");
+
+    let row = eng.db.get_mail(&mail.id).unwrap().unwrap();
+    assert_eq!(row.wake_state.as_deref(), Some("delivered"));
+    assert!(row.acked_at.is_some(), "delivered GUI wake mail must be acked");
+}
+
+#[test]
+fn gui_wake_requeues_claimed_mail_when_open_fails() {
+    let paths = temp_paths("gui_open_fail");
+    let eng = Arc::new(LocalEngine::open(paths).unwrap());
+    eng.set_local_host_name("TT-PC-2");
+    let hub = Arc::new(Hub::new(Arc::clone(&eng)));
+
+    let _ = eng
+        .create_bot(CreateBotInput {
+            host: "TT-PC-2".into(),
+            name: "FailBot".into(),
+            slug: Some("fail-bot".into()),
+            purpose: "test".into(),
+            template: None,
+            agent: Some("agy".into()),
+            model: None,
+            effort: None,
+            role: Some(BotRole::WorkerBot),
+            default_cwd: None,
+        })
+        .unwrap();
+
+    let rx = hub.add_subscriber();
+    let hub_weak = Arc::downgrade(&hub);
+    let bridge_handle = std::thread::spawn(move || {
+        while let Ok(msg) = rx.recv() {
+            if let HubToBridge::UiCommand(cmd) = msg {
+                if let Some(h) = hub_weak.upgrade() {
+                    h.handle_bridge_msg(BridgeToHub::UiCommandAck(UiCommandAck {
+                        id: cmd.id,
+                        ok: false,
+                        pane_id: None,
+                        session_id: None,
+                        output: None,
+                        error: Some("mock_open_failed".into()),
+                    }));
+                } else {
+                    break;
+                }
+            }
+        }
+    });
+
+    let mail = eng
+        .db
+        .send_mail(tern_bot::db::mail::NewMailInput {
+            from_addr: "owner".into(),
+            to_addr: "bot:TT-PC-2/fail-bot".into(),
+            to_chat_id: None,
+            run_id: None,
+            dispatch_id: None,
+            item_id: None,
+            msg_type: "note".into(),
+            subject: "".into(),
+            body: "Ping GUI fail requeue".into(),
+            payload_json: None,
+            reply_to_id: None,
+            thread_key: Some("thread:fail-gui".into()),
+            wake_state: Some("pending".into()),
+            wake_mode: Some("gui".into()),
+        })
+        .unwrap();
+
+    let receipt = hub.deliver_bot_wake(WakeRequest {
+        host: "TT-PC-2".into(),
+        bot_slug: "fail-bot".into(),
+        target_chat_id: None,
+        thread_key: Some("thread:fail-gui".into()),
+        title: None,
+        mail_id: Some(mail.id.clone()),
+        mail_summary: Some(mail.clone()),
+        msg_type: "note".into(),
+        body: mail.body.clone(),
+        policy: WakePolicy::AutoOpen,
+        wake_mode: WakeMode::Gui,
+        ack_on_push: true,
+        queue_if_waiting: true,
+        hop_count: 0,
+        timeout: Duration::from_secs(6),
+    });
+    drop(hub);
+    let _ = bridge_handle.join();
+
+    assert_eq!(receipt.status, "open_failed");
+    let row = eng.db.get_mail(&mail.id).unwrap().unwrap();
+    assert_eq!(row.wake_state.as_deref(), Some("pending"));
+    assert_eq!(row.wake_attempts, 1);
+    assert!(
+        row.wake_error
+            .as_deref()
+            .is_some_and(|e| e.contains("mock_open_failed")),
+        "expected wake_error to contain mock_open_failed, got {:?}",
+        row.wake_error
+    );
+}

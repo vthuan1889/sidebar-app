@@ -772,17 +772,16 @@ impl Hub {
         }
     }
 
-    fn mark_wake_delivered(
+    fn mark_wake_delivered_tag(
         self: &Arc<Self>,
         host: &str,
         mail_id: Option<&str>,
-        pane_id: u64,
+        tag: &str,
         ack: bool,
     ) {
         let Some(mid) = mail_id else { return };
-        let tag = format!("pane:{pane_id}");
         if self.is_local_target(host) {
-            let _ = self.engine.db.mark_mail_delivered(mid, &tag, ack);
+            let _ = self.engine.db.mark_mail_delivered(mid, tag, ack);
         } else {
             let _ = self.route_rpc(
                 host,
@@ -791,6 +790,80 @@ impl Hub {
                     "mail_id": mid,
                     "delivery_tag": tag,
                     "ack": ack,
+                }),
+            );
+        }
+    }
+
+    fn mark_wake_delivered(
+        self: &Arc<Self>,
+        host: &str,
+        mail_id: Option<&str>,
+        pane_id: u64,
+        ack: bool,
+    ) {
+        self.mark_wake_delivered_tag(host, mail_id, &format!("pane:{pane_id}"), ack);
+    }
+
+    fn is_pending_wake_mail(
+        self: &Arc<Self>,
+        host: &str,
+        mail_id: &str,
+        mail_summary: Option<&MailMessageSummary>,
+    ) -> bool {
+        if let Some(m) = mail_summary {
+            return m.wake_state.as_deref() == Some("pending");
+        }
+        if self.is_local_target(host) {
+            return self
+                .engine
+                .db
+                .get_mail(mail_id)
+                .ok()
+                .flatten()
+                .is_some_and(|m| m.wake_state.as_deref() == Some("pending"));
+        }
+        false
+    }
+
+    fn claim_pending_wake_mail(
+        self: &Arc<Self>,
+        host: &str,
+        mail_id: &str,
+    ) -> Result<bool, String> {
+        if self.is_local_target(host) {
+            self.engine
+                .db
+                .claim_pending_wakes(&[mail_id.to_string()])
+                .map(|v| !v.is_empty())
+        } else {
+            let val = self.route_rpc(
+                host,
+                "mail.claim_wakes",
+                json!({ "mail_ids": [mail_id] }),
+            )?;
+            Ok(val
+                .get("messages")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty()))
+        }
+    }
+
+    fn requeue_wake_mail(self: &Arc<Self>, host: &str, mail_id: &str, error: &str) {
+        if self.is_local_target(host) {
+            let _ = self.engine.db.requeue_or_fail_wakes(
+                &[mail_id.to_string()],
+                error,
+                MAX_WAKE_ATTEMPTS,
+            );
+        } else {
+            let _ = self.route_rpc(
+                host,
+                "mail.requeue_wakes",
+                json!({
+                    "mail_ids": [mail_id],
+                    "error": error,
+                    "max_attempts": MAX_WAKE_ATTEMPTS,
                 }),
             );
         }
@@ -910,6 +983,21 @@ impl Hub {
         }
 
         let canonical_host = self.canonical_host_name(&req.host);
+        let lock_key = (
+            canonical_host.to_ascii_lowercase(),
+            req.bot_slug.to_ascii_lowercase(),
+            thread_key.to_ascii_lowercase(),
+        );
+        let _flush_guard = {
+            let mut flushing = self.flushing_threads.lock().unwrap();
+            flushing.insert(lock_key.clone()).then_some(FlushGuard {
+                set: &self.flushing_threads,
+                key: lock_key,
+            })
+        };
+        let needs_claim = req.mail_id.as_deref().is_some_and(|mid| {
+            self.is_pending_wake_mail(&canonical_host, mid, req.mail_summary.as_ref())
+        });
         let title_hint = req
             .title
             .clone()
@@ -1001,6 +1089,27 @@ impl Hub {
                             error: None,
                         };
                     }
+                    let claimed_for_push = if needs_claim
+                        && let Some(mid) = req.mail_id.as_deref()
+                    {
+                        match self.claim_pending_wake_mail(&canonical_host, mid) {
+                            Ok(true) => true,
+                            Ok(false) => {
+                                return WakeDeliveryReceipt {
+                                    status: "already_in_flight".into(),
+                                    mode: Some("deduped".into()),
+                                    thread_key: Some(thread_key),
+                                    chat_id,
+                                    pane_id: Some(pid),
+                                    provider_session_id: provider_sid,
+                                    error: None,
+                                };
+                            }
+                            Err(_) => false,
+                        }
+                    } else {
+                        false
+                    };
                     let chat_ref = chat_id.as_deref().unwrap_or("");
                     if self
                         .push_bot_turn(
@@ -1030,6 +1139,11 @@ impl Hub {
                         };
                     }
                     if effective_mode == WakeMode::NudgeIfOpen {
+                        if claimed_for_push
+                            && let Some(mid) = req.mail_id.as_deref()
+                        {
+                            self.requeue_wake_mail(&canonical_host, mid, "push_to_pane_failed");
+                        }
                         return WakeDeliveryReceipt {
                             status: "push_failed".into(),
                             mode: Some("pane".into()),
@@ -1039,6 +1153,13 @@ impl Hub {
                             provider_session_id: provider_sid,
                             error: Some("push_to_pane_failed".into()),
                         };
+                    }
+                    if claimed_for_push {
+                        self.ensure_mail_pending_in_db(
+                            &canonical_host,
+                            req.mail_id.as_deref(),
+                            effective_mode,
+                        );
                     }
                 }
             }
@@ -1123,6 +1244,27 @@ impl Hub {
         }
 
         // GUI AutoOpen fallback (explicit `--wake-mode gui`, unsupported agent, or headless unavailable).
+        let claimed_for_gui = if needs_claim
+            && let Some(mid) = req.mail_id.as_deref()
+        {
+            match self.claim_pending_wake_mail(&canonical_host, mid) {
+                Ok(true) => true,
+                Ok(false) => {
+                    return WakeDeliveryReceipt {
+                        status: "already_in_flight".into(),
+                        mode: Some("deduped".into()),
+                        thread_key: Some(thread_key),
+                        chat_id,
+                        pane_id: None,
+                        provider_session_id: provider_sid,
+                        error: None,
+                    };
+                }
+                Err(_) => false,
+            }
+        } else {
+            false
+        };
         let prep_val = match self.route_rpc(
             &canonical_host,
             "bots.prepare_open_chat",
@@ -1137,6 +1279,11 @@ impl Hub {
         ) {
             Ok(v) => v,
             Err(err) => {
+                if claimed_for_gui
+                    && let Some(mid) = req.mail_id.as_deref()
+                {
+                    self.requeue_wake_mail(&canonical_host, mid, &err);
+                }
                 return WakeDeliveryReceipt {
                     status: "open_failed".into(),
                     mode: Some("gui_open".into()),
@@ -1149,6 +1296,12 @@ impl Hub {
             }
         };
         let Ok(mut prep) = serde_json::from_value::<OpenChatPrepared>(prep_val) else {
+            let err = "decode_open_chat_failed".to_string();
+            if claimed_for_gui
+                && let Some(mid) = req.mail_id.as_deref()
+            {
+                self.requeue_wake_mail(&canonical_host, mid, &err);
+            }
             return WakeDeliveryReceipt {
                 status: "open_failed".into(),
                 mode: Some("gui_open".into()),
@@ -1156,7 +1309,7 @@ impl Hub {
                 chat_id,
                 pane_id: None,
                 provider_session_id: provider_sid,
-                error: Some("decode_open_chat_failed".into()),
+                error: Some(err),
             };
         };
         let opened_chat_id = prep.chat.id.clone();
@@ -1172,14 +1325,15 @@ impl Hub {
         }
         match self.dispatch_prepared_chat(&canonical_host, prep) {
             Ok(pid_opt) => {
-                if let Some(pid) = pid_opt {
-                    self.mark_wake_delivered(
-                        &canonical_host,
-                        req.mail_id.as_deref(),
-                        pid,
-                        req.ack_on_push,
-                    );
-                }
+                let tag = pid_opt
+                    .map(|p| format!("pane:{p}"))
+                    .unwrap_or_else(|| "gui_open".into());
+                self.mark_wake_delivered_tag(
+                    &canonical_host,
+                    req.mail_id.as_deref(),
+                    &tag,
+                    req.ack_on_push,
+                );
                 WakeDeliveryReceipt {
                     status: "opened".into(),
                     mode: Some("gui_open".into()),
@@ -1190,15 +1344,22 @@ impl Hub {
                     error: None,
                 }
             }
-            Err(err) => WakeDeliveryReceipt {
-                status: "open_failed".into(),
-                mode: Some("gui_open".into()),
-                thread_key: Some(thread_key),
-                chat_id: Some(opened_chat_id),
-                pane_id: None,
-                provider_session_id: opened_sid,
-                error: Some(err),
-            },
+            Err(err) => {
+                if claimed_for_gui
+                    && let Some(mid) = req.mail_id.as_deref()
+                {
+                    self.requeue_wake_mail(&canonical_host, mid, &err);
+                }
+                WakeDeliveryReceipt {
+                    status: "open_failed".into(),
+                    mode: Some("gui_open".into()),
+                    thread_key: Some(thread_key),
+                    chat_id: Some(opened_chat_id),
+                    pane_id: None,
+                    provider_session_id: opened_sid,
+                    error: Some(err),
+                }
+            }
         }
     }
 
@@ -1527,6 +1688,16 @@ impl Hub {
                                     &claimed_ids,
                                     &err,
                                     MAX_WAKE_ATTEMPTS,
+                                );
+                            } else {
+                                let _ = self.route_rpc(
+                                    &host,
+                                    "mail.requeue_wakes",
+                                    json!({
+                                        "mail_ids": claimed_ids,
+                                        "error": err,
+                                        "max_attempts": MAX_WAKE_ATTEMPTS,
+                                    }),
                                 );
                             }
                         }
@@ -4721,7 +4892,7 @@ impl Hub {
                     Ok(None) => return RpcResponse::err(id, "message_not_found", format!("'{orig_id}'")),
                     Err(e) => return RpcResponse::err(id, "db_error", e),
                 };
-                let local_reply = match self.engine.db.reply_to_mail(orig_id, from_raw, body) {
+                let mut local_reply = match self.engine.db.reply_to_mail(orig_id, from_raw, body) {
                     Ok(m) => m,
                     Err(e) => {
                         let (c, m) = e.split_once(':').unwrap_or(("mail_reply_failed", &e));
@@ -4759,6 +4930,7 @@ impl Hub {
                             Some(wake_mode.as_str()),
                             None,
                         );
+                        local_reply.wake_state = Some("pending".into());
                     }
                     if nudge {
                         let wake_mail = remote_mail.unwrap_or_else(|| local_reply.clone());

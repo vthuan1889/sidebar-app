@@ -182,9 +182,8 @@ pub fn build_launch_spec_with_overrides(
             ("claude".to_string(), false)
         }
         BotAgent::Codex => {
-            if let Some(sid) = session_id {
+            if session_id.is_some() {
                 args.push("resume".into());
-                args.push(sid.to_string());
             }
             if let Some(m) = model {
                 args.push("-m".into());
@@ -193,6 +192,9 @@ pub fn build_launch_spec_with_overrides(
             if let Some(e) = effort {
                 args.push("-c".into());
                 args.push(format!("model_reasoning_effort={e}"));
+            }
+            if let Some(sid) = session_id {
+                args.push(sid.to_string());
             }
             if let Some(prompt) = clean_prompt_arg(initial_prompt.as_deref()) {
                 args.push(prompt);
@@ -288,7 +290,6 @@ pub fn build_headless_launch_spec(
             "omp".to_string()
         }
         BotAgent::Agy => {
-            args.push("-p".into());
             args.push("--output-format".into());
             args.push("json".into());
             args.push("--dangerously-skip-permissions".into());
@@ -304,7 +305,7 @@ pub fn build_headless_launch_spec(
                 args.push("--effort".into());
                 args.push(e.to_string());
             }
-            args.push(prompt.to_string());
+            args.push(format!("-p={prompt}"));
             "agy".to_string()
         }
         BotAgent::Claude => {
@@ -335,12 +336,12 @@ pub fn build_headless_launch_spec(
         }
         BotAgent::Codex => {
             args.push("exec".into());
-            if let Some(sid) = session_id {
+            if session_id.is_some() {
                 args.push("resume".into());
-                args.push(sid.to_string());
             }
             args.push("--json".into());
             args.push("--dangerously-bypass-approvals-and-sandbox".into());
+            args.push("--skip-git-repo-check".into());
             if let Some(m) = model {
                 args.push("-m".into());
                 args.push(m.to_string());
@@ -348,6 +349,9 @@ pub fn build_headless_launch_spec(
             if let Some(e) = effort {
                 args.push("-c".into());
                 args.push(format!("model_reasoning_effort={e}"));
+            }
+            if let Some(sid) = session_id {
+                args.push(sid.to_string());
             }
             args.push(prompt.to_string());
             "codex".to_string()
@@ -790,13 +794,17 @@ mod tests {
         let agy_bot = sample_bot("agy", Some("g1"), Some("high"));
         let mut agy_chat = sample_chat("agy");
         let agy_hl_new = build_headless_launch_spec(&agy_bot, &agy_chat, home, pre, data, "hello", true, &LaunchOverrides::default()).unwrap();
-        assert_eq!(agy_hl_new.args[..4], ["-p", "--output-format", "json", "--dangerously-skip-permissions"]);
+        assert_eq!(agy_hl_new.args[..3], ["--output-format", "json", "--dangerously-skip-permissions"]);
+        assert!(!agy_hl_new.args.iter().any(|a| a == "-p"));
         assert!(!agy_hl_new.args.iter().any(|a| a == "--resume"));
+        assert_eq!(agy_hl_new.args.last().map(String::as_str), Some("-p=hello"));
         agy_chat.provider_session_id = Some("conv-abc-123".into());
         let agy_gui = build_launch_spec(&agy_bot, &agy_chat, home, pre, data, Some("hi".into()));
         assert_eq!(agy_gui.args[..2], ["--resume", "conv-abc-123"]);
         let agy_hl_res = build_headless_launch_spec(&agy_bot, &agy_chat, home, pre, data, "hi2", false, &LaunchOverrides::default()).unwrap();
-        assert!(agy_hl_res.args.windows(2).any(|w| w == ["--resume", "conv-abc-123"]));
+        let resume_pos = agy_hl_res.args.windows(2).position(|w| w == ["--resume", "conv-abc-123"]).unwrap();
+        assert!(resume_pos + 1 < agy_hl_res.args.len() - 1);
+        assert_eq!(agy_hl_res.args.last().map(String::as_str), Some("-p=hi2"));
 
         // CLAUDE: GUI new/resume + headless new/resume
         let cl_bot = sample_bot("claude", Some("sonnet"), Some("medium"));
@@ -815,16 +823,230 @@ mod tests {
         let cx_bot = sample_bot("codex", Some("o3"), Some("high"));
         let mut cx_chat = sample_chat("codex");
         let cx_hl_new = build_headless_launch_spec(&cx_bot, &cx_chat, home, pre, data, "go", true, &LaunchOverrides::default()).unwrap();
-        assert_eq!(cx_hl_new.args[..3], ["exec", "--json", "--dangerously-bypass-approvals-and-sandbox"]);
+        assert_eq!(cx_hl_new.args[..4], ["exec", "--json", "--dangerously-bypass-approvals-and-sandbox", "--skip-git-repo-check"]);
+        assert_eq!(cx_hl_new.args.last().map(String::as_str), Some("go"));
         cx_chat.provider_session_id = Some(sid.into());
         let cx_gui_res = build_launch_spec(&cx_bot, &cx_chat, home, pre, data, Some("cont".into()));
-        assert_eq!(cx_gui_res.args[..2], ["resume", sid]);
+        assert_eq!(cx_gui_res.args[0], "resume");
+        assert_eq!(cx_gui_res.args[cx_gui_res.args.len() - 2..], [sid, "cont"]);
         let cx_hl_res = build_headless_launch_spec(&cx_bot, &cx_chat, home, pre, data, "cont", false, &LaunchOverrides::default()).unwrap();
-        assert_eq!(cx_hl_res.args[..5], ["exec", "resume", sid, "--json", "--dangerously-bypass-approvals-and-sandbox"]);
+        assert_eq!(cx_hl_res.args[..5], ["exec", "resume", "--json", "--dangerously-bypass-approvals-and-sandbox", "--skip-git-repo-check"]);
+        let cx_m_pos = cx_hl_res.args.iter().position(|a| a == "-m").unwrap();
+        let cx_c_pos = cx_hl_res.args.iter().position(|a| a == "-c").unwrap();
+        let cx_sid_pos = cx_hl_res.args.iter().position(|a| a == sid).unwrap();
+        assert!(cx_m_pos < cx_sid_pos && cx_c_pos < cx_sid_pos);
+        assert_eq!(cx_hl_res.args[cx_hl_res.args.len() - 2..], [sid, "cont"]);
 
         // Unsupported agent returns headless_unsupported.
         assert!(!supports_headless(&BotAgent::Opencode));
         assert!(build_headless_launch_spec(&sample_bot("opencode", None, None), &sample_chat("opencode"), home, pre, data, "x", true, &LaunchOverrides::default()).unwrap_err().starts_with("headless_unsupported"));
+    }
+
+    #[test]
+    fn headless_cli_flag_contracts_prevent_option_swallowing() {
+        let home = Path::new("/tmp/bot");
+        let pre = Path::new("/tmp/bot/runtime/preamble.md");
+        let data = Path::new("/tmp/data");
+        let sid = "11111111-2222-3333-4444-555555555555";
+
+        for tricky_prompt in ["--output-format json", "- bullet item", "hello world"] {
+            let agy_spec = build_headless_launch_spec(
+                &sample_bot("agy", Some("g1"), Some("low")),
+                &sample_chat("agy"),
+                home,
+                pre,
+                data,
+                tricky_prompt,
+                true,
+                &LaunchOverrides::default(),
+            )
+            .unwrap();
+            assert!(!agy_spec.args.iter().any(|a| a == "-p"), "agy must never emit bare -p: {:?}", agy_spec.args);
+            assert_eq!(
+                agy_spec.args.last().map(String::as_str),
+                Some(format!("-p={tricky_prompt}").as_str()),
+                "agy prompt must be attached via -p=<prompt> at end: {:?}",
+                agy_spec.args
+            );
+        }
+
+        let mut cx_chat = sample_chat("codex");
+        for resume in [false, true] {
+            cx_chat.provider_session_id = resume.then(|| sid.to_string());
+            let cx_spec = build_headless_launch_spec(
+                &sample_bot("codex", Some("o3"), Some("medium")),
+                &cx_chat,
+                home,
+                pre,
+                data,
+                "do work",
+                !resume,
+                &LaunchOverrides::default(),
+            )
+            .unwrap();
+            assert!(
+                cx_spec.args.iter().any(|a| a == "--skip-git-repo-check"),
+                "codex headless must pass --skip-git-repo-check: {:?}",
+                cx_spec.args
+            );
+            let prompt_pos = cx_spec.args.len() - 1;
+            let opt_limit = if resume { prompt_pos - 1 } else { prompt_pos };
+            assert_eq!(cx_spec.args[prompt_pos], "do work");
+            for (idx, arg) in cx_spec.args.iter().enumerate() {
+                if arg.starts_with('-') {
+                    assert!(idx < opt_limit, "codex option '{arg}' must appear before session_id/prompt: {:?}", cx_spec.args);
+                }
+            }
+        }
+
+        let omp_spec = build_headless_launch_spec(
+            &sample_bot("omp", Some("m1"), Some("low")),
+            &sample_chat("omp"),
+            home,
+            pre,
+            data,
+            "omp task",
+            true,
+            &LaunchOverrides::default(),
+        )
+        .unwrap();
+        assert_eq!(omp_spec.args[..2], ["-p", "--mode=json"]);
+        assert_eq!(omp_spec.args.last().map(String::as_str), Some("omp task"));
+
+        let cl_spec = build_headless_launch_spec(
+            &sample_bot("claude", Some("sonnet"), Some("low")),
+            &sample_chat("claude"),
+            home,
+            pre,
+            data,
+            "claude task",
+            true,
+            &LaunchOverrides::default(),
+        )
+        .unwrap();
+        assert_eq!(cl_spec.args[..3], ["-p", "--output-format", "json"]);
+        assert_eq!(cl_spec.args.last().map(String::as_str), Some("claude task"));
+    }
+
+    fn resolve_cli_for_test(program: &str) -> Option<PathBuf> {
+        let path_env = std::env::var_os("PATH")?;
+        #[cfg(windows)]
+        let exts: Vec<String> = std::env::var("PATHEXT")
+            .unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string())
+            .split(';')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .collect();
+        for dir in std::env::split_paths(&path_env) {
+            #[cfg(windows)]
+            {
+                for ext in &exts {
+                    let cand = dir.join(format!("{program}{ext}"));
+                    if cand.is_file() {
+                        return Some(cand);
+                    }
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let cand = dir.join(program);
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+        }
+        None
+    }
+
+    fn help_mentions_flag(help: &str, flag: &str) -> bool {
+        if help.contains(flag) {
+            return true;
+        }
+        // Claude's --help abbreviates --append-system-prompt-file as --append-system-prompt[-file].
+        if flag == "--append-system-prompt-file" && help.contains("--append-system-prompt[-file]") {
+            return true;
+        }
+        false
+    }
+
+    #[test]
+    fn installed_agent_clis_recognize_all_emitted_flags() {
+        let home = Path::new("/tmp/bot");
+        let pre = Path::new("/tmp/bot/runtime/preamble.md");
+        let data = Path::new("/tmp/data");
+        let sid = "11111111-2222-3333-4444-555555555555";
+
+        let cases: &[(&str, bool, &[&str])] = &[
+            ("agy", false, &["--help"]),
+            ("omp", false, &["--help"]),
+            ("claude", false, &["--help"]),
+            ("codex", false, &["exec", "--help"]),
+            ("codex", true, &["exec", "resume", "--help"]),
+        ];
+
+        for &(agent, resume, help_args) in cases {
+            let Some(bin) = resolve_cli_for_test(agent) else {
+                continue;
+            };
+            let mut cmd = {
+                #[cfg(windows)]
+                {
+                    let ext = bin
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    if ext == "cmd" || ext == "bat" {
+                        let mut c = std::process::Command::new("cmd.exe");
+                        c.arg("/C").arg(&bin);
+                        c
+                    } else {
+                        std::process::Command::new(&bin)
+                    }
+                }
+                #[cfg(not(windows))]
+                {
+                    std::process::Command::new(&bin)
+                }
+            };
+            let out = match cmd.args(help_args).output() {
+                Ok(o) => o,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => panic!("failed to run {agent} {help_args:?}: {e}"),
+            };
+            let help = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let mut chat = sample_chat(agent);
+            if resume {
+                chat.provider_session_id = Some(sid.into());
+            }
+            let spec = build_headless_launch_spec(
+                &sample_bot(agent, Some("test-model"), Some("low")),
+                &chat,
+                home,
+                pre,
+                data,
+                "ping",
+                !resume,
+                &LaunchOverrides::default(),
+            )
+            .unwrap();
+            for arg in &spec.args {
+                if !arg.starts_with("--") {
+                    continue;
+                }
+                let flag = arg.split('=').next().unwrap_or(arg);
+                assert!(
+                    help_mentions_flag(&help, flag),
+                    "{agent} {help_args:?} does not mention emitted flag '{flag}' (full args: {:?})",
+                    spec.args
+                );
+            }
+        }
     }
 }
 

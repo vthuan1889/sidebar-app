@@ -1852,6 +1852,19 @@ mod tests {
     }
 
     #[test]
+    fn extract_session_id_and_preview_from_live_agy_164_json() {
+        let live_json = r#"{"conversation_id":"65c006ad-93fe-4855-9910-cd841cb77494","status":"SUCCESS","response":"OK\n","duration_seconds":37.7540286,"num_turns":1,"usage":{"input_tokens":15475,"output_tokens":2,"thinking_tokens":0,"cache_read_tokens":0,"total_tokens":15477}}"#;
+        assert_eq!(
+            extract_provider_session_id(&BotAgent::Agy, live_json).as_deref(),
+            Some("65c006ad-93fe-4855-9910-cd841cb77494")
+        );
+        assert_eq!(
+            extract_assistant_preview(&BotAgent::Agy, live_json).as_deref(),
+            Some("OK")
+        );
+    }
+
+    #[test]
     fn headless_loop_captures_session_retries_stale_and_drains_new_mail() {
         let eng = temp_engine("loop");
         let bot = eng

@@ -25,7 +25,6 @@ local st: { [string]: any } = {
 	kanban_att_open = false,
 	query = "",
 	reply_drafts = {} :: { [number]: string },
-	item_drafts = {} :: { [number]: string },
 	grp_drafts = {} :: { [string]: string },
 	col_resize = nil :: any,
 	split_bp = 7600,
@@ -76,13 +75,6 @@ local cb = {
 	end,
 	set_reply_draft = function(_u: any, pid: number, txt: string)
 		st.reply_drafts[pid] = txt
-	end,
-	clear_item_reply = function(u: any, iid: number)
-		st.item_drafts[iid] = ""
-		draw(u)
-	end,
-	set_item_draft = function(_u: any, iid: number, txt: string)
-		st.item_drafts[iid] = txt
 	end,
 	open_bot_detail = function(u: any, bref: string, detail_tab: string?)
 		st.tab = "bots"

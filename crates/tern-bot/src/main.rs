@@ -2,9 +2,7 @@ use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
-use tern_bot_proto::{
-    AskOption, BotRef, BotRole, CreateBotInput, RpcRequest, WorkItemStatus,
-};
+use tern_bot_proto::{AskOption, BotRef, BotRole, CreateBotInput, RpcRequest};
 
 use tern_bot::bridge::run_bridge_stdio;
 use tern_bot::daemon::{call_daemon_rpc, read_daemon_endpoint, run_daemon};
@@ -236,6 +234,14 @@ enum Commands {
         chat: String,
         #[arg(long)]
         thread: String,
+    },
+    /// Internal: live-tail an active headless session and seamlessly hand off to interactive CLI
+    #[command(hide = true)]
+    HeadlessAttach {
+        #[arg(long)]
+        slug: String,
+        #[arg(long)]
+        chat: String,
     },
     // [omp-persistent:start]
     /// Internal callback used by the embedded OMP persistent-mode extension
@@ -918,27 +924,36 @@ enum ItemCommands {
 }
 
 fn main() {
-    let cli = Cli::parse();
-    let json_mode = cli.json;
-    let res = run(cli);
-    if let Err(err) = res {
-        let exit_code = if err.starts_with("ask_timeout:") {
-            124
-        } else if err.starts_with("consumer_fenced:") {
-            2
-        } else {
-            1
-        };
-        if json_mode {
-            let (code, msg) = err.split_once(':').unwrap_or(("error", &err));
-            println!(
-                "{}",
-                json!({ "ok": false, "error": code.trim(), "message": msg.trim() })
-            );
-        } else {
-            eprintln!("tern-bot: {err}");
-        }
-        std::process::exit(exit_code);
+    let handle = std::thread::Builder::new()
+        .name("tern-bot-main".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            let cli = Cli::parse();
+            let json_mode = cli.json;
+            let res = run(cli);
+            if let Err(err) = res {
+                let exit_code = if err.starts_with("ask_timeout:") {
+                    124
+                } else if err.starts_with("consumer_fenced:") {
+                    2
+                } else {
+                    1
+                };
+                if json_mode {
+                    let (code, msg) = err.split_once(':').unwrap_or(("error", &err));
+                    println!(
+                        "{}",
+                        json!({ "ok": false, "error": code.trim(), "message": msg.trim() })
+                    );
+                } else {
+                    eprintln!("tern-bot: {err}");
+                }
+                std::process::exit(exit_code);
+            }
+        })
+        .expect("spawn main thread");
+    if handle.join().is_err() {
+        std::process::exit(101);
     }
 }
 
@@ -1139,11 +1154,7 @@ fn run(cli: Cli) -> Result<(), String> {
             } else {
                 let eng = LocalEngine::open(paths)?;
                 let bots = eng.list_bots()?;
-                let items = eng.db.list_items(None, false)?;
-                let ny = items
-                    .iter()
-                    .filter(|i| i.status == WorkItemStatus::NeedsYou)
-                    .count();
+                let ny: usize = 0;
                 let out = json!({
                     "ok": true,
                     "daemon_running": false,
@@ -3152,6 +3163,11 @@ fn run(cli: Cli) -> Result<(), String> {
                     summary.stopped_reason, summary.turns
                 )
             });
+            Ok(())
+        }
+        Commands::HeadlessAttach { slug, chat } => {
+            let eng = LocalEngine::open(paths.clone())?;
+            tern_bot::headless::run_headless_attach(&eng, &slug, &chat)?;
             Ok(())
         }
     }

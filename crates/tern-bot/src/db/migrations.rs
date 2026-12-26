@@ -337,6 +337,16 @@ const MIGRATION_V7_INDEXES: &[(&str, &str, &str)] = &[
     ("idx_mail_thread", "mail_messages", "thread_key, created_at DESC"),
 ];
 
+const MIGRATION_V8_COLUMNS: &[(&str, &str, &str)] = &[
+    ("bot_chats", "last_headless_at", "INTEGER"),
+    ("bot_chats", "last_headless_status", "TEXT"),
+    ("bot_chats", "last_headless_error", "TEXT"),
+];
+
+const MIGRATION_V8_INDEXES: &[(&str, &str, &str)] = &[
+    ("idx_bot_chats_headless", "bot_chats", "bot_id, last_headless_at DESC"),
+];
+
 fn ensure_index_if_table_exists(
     conn: &Connection,
     index_name: &str,
@@ -464,6 +474,30 @@ pub fn apply_all(conn: &Connection) -> rusqlite::Result<()> {
         }
         conn.execute(
             "INSERT INTO schema_migrations(version, applied_at) VALUES (7, ?1)",
+            [now_unix_ms()],
+        )?;
+    }
+    if current < 8 {
+        for &(table, col, col_type) in MIGRATION_V8_COLUMNS {
+            ensure_column_if_table_exists(conn, table, col, col_type)?;
+        }
+        for &(index_name, table, cols) in MIGRATION_V8_INDEXES {
+            ensure_index_if_table_exists(conn, index_name, table, cols)?;
+        }
+        let has_bot_chats: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='bot_chats'",
+            [],
+            |r| r.get(0),
+        )?;
+        if has_bot_chats > 0 {
+            conn.execute_batch(
+                "UPDATE bot_chats
+                 SET last_headless_at = updated_at, last_headless_status = 'completed'
+                 WHERE kind = 'thread' AND tern_pane_id IS NULL AND last_headless_at IS NULL;",
+            )?;
+        }
+        conn.execute(
+            "INSERT INTO schema_migrations(version, applied_at) VALUES (8, ?1)",
             [now_unix_ms()],
         )?;
     }

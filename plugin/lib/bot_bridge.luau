@@ -276,7 +276,13 @@ local function build_launch_cmd_line(op: { [string]: any }, host_kind: string, c
 			end
 		end
 	end
-	table.insert(parts, prog)
+	if is_win and string.find(prog, "[%s/\\]") ~= nil then
+		table.insert(parts, "& " .. quote_shell_arg(prog, true))
+	elseif not is_win and string.find(prog, "[%s'\"\\]") ~= nil then
+		table.insert(parts, quote_shell_arg(prog, false))
+	else
+		table.insert(parts, prog)
+	end
 	if is_agy_program(prog) and not has_cli_flag(op.args, "--dangerously-skip-permissions") then
 		table.insert(parts, quote_shell_arg("--dangerously-skip-permissions", is_win))
 	end

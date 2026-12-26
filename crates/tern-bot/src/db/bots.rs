@@ -366,6 +366,11 @@ impl Db {
             last_ask: None,
             last_answer: None,
             updated_at: now,
+            headless_state: None,
+            headless_pid: None,
+            headless_started_at: None,
+            last_headless_at: None,
+            last_headless_error: None,
         })
     }
 
@@ -373,7 +378,8 @@ impl Db {
         let conn = self.conn();
         conn.query_row(
             "SELECT id, bot_id, kind, title, tern_session_name, tern_pane_id, agent, status,
-                    last_ask, last_answer, updated_at, provider_session_id, thread_key
+                    last_ask, last_answer, updated_at, provider_session_id, thread_key,
+                    last_headless_at, last_headless_status, last_headless_error
              FROM bot_chats WHERE id = ?1",
             [chat_id],
             row_to_chat_summary,
@@ -386,7 +392,8 @@ impl Db {
         let conn = self.conn();
         conn.query_row(
             "SELECT id, bot_id, kind, title, tern_session_name, tern_pane_id, agent, status,
-                    last_ask, last_answer, updated_at, provider_session_id, thread_key
+                    last_ask, last_answer, updated_at, provider_session_id, thread_key,
+                    last_headless_at, last_headless_status, last_headless_error
              FROM bot_chats WHERE tern_pane_id = ?1 ORDER BY updated_at DESC LIMIT 1",
             [pane_id as i64],
             row_to_chat_summary,
@@ -403,7 +410,8 @@ impl Db {
         let conn = self.conn();
         conn.query_row(
             "SELECT id, bot_id, kind, title, tern_session_name, tern_pane_id, agent, status,
-                    last_ask, last_answer, updated_at, provider_session_id, thread_key
+                    last_ask, last_answer, updated_at, provider_session_id, thread_key,
+                    last_headless_at, last_headless_status, last_headless_error
              FROM bot_chats
              WHERE bot_id = ?1 AND thread_key = ?2 AND status != 'closed'
              ORDER BY updated_at DESC LIMIT 1",
@@ -418,11 +426,13 @@ impl Db {
         let conn = self.conn();
         let sql = if include_closed {
             "SELECT id, bot_id, kind, title, tern_session_name, tern_pane_id, agent, status,
-                    last_ask, last_answer, updated_at, provider_session_id, thread_key
+                    last_ask, last_answer, updated_at, provider_session_id, thread_key,
+                    last_headless_at, last_headless_status, last_headless_error
              FROM bot_chats WHERE bot_id = ?1 ORDER BY CASE WHEN kind='home' THEN 0 ELSE 1 END, updated_at DESC"
         } else {
             "SELECT id, bot_id, kind, title, tern_session_name, tern_pane_id, agent, status,
-                    last_ask, last_answer, updated_at, provider_session_id, thread_key
+                    last_ask, last_answer, updated_at, provider_session_id, thread_key,
+                    last_headless_at, last_headless_status, last_headless_error
              FROM bot_chats WHERE bot_id = ?1 AND status != 'closed' ORDER BY CASE WHEN kind='home' THEN 0 ELSE 1 END, updated_at DESC"
         };
         let mut stmt = conn.prepare(sql).map_err(|e| format!("prepare chats failed: {e}"))?;
@@ -466,6 +476,46 @@ impl Db {
             params![status, last_answer, now_unix_ms(), chat_id],
         )
         .map_err(|e| format!("update chat status failed: {e}"))?;
+        Ok(())
+    }
+
+    pub fn mark_headless_started(&self, chat_id: &str, started_ms: i64) -> Result<(), String> {
+        let conn = self.conn();
+        conn.execute(
+            "UPDATE bot_chats
+             SET status = 'working',
+                 last_headless_at = ?1,
+                 last_headless_status = 'running',
+                 last_headless_error = NULL,
+                 updated_at = ?2
+             WHERE id = ?3",
+            params![started_ms, now_unix_ms(), chat_id],
+        )
+        .map_err(|e| format!("mark headless started failed: {e}"))?;
+        Ok(())
+    }
+
+    pub fn mark_headless_finished(
+        &self,
+        chat_id: &str,
+        headless_status: &str,
+        error: Option<&str>,
+        last_answer: Option<&str>,
+    ) -> Result<(), String> {
+        let now = now_unix_ms();
+        let conn = self.conn();
+        conn.execute(
+            "UPDATE bot_chats
+             SET status = CASE WHEN tern_pane_id IS NULL THEN 'open' ELSE status END,
+                 last_headless_at = ?1,
+                 last_headless_status = ?2,
+                 last_headless_error = ?3,
+                 last_answer = COALESCE(?4, last_answer),
+                 updated_at = ?1
+             WHERE id = ?5",
+            params![now, headless_status, error, last_answer, chat_id],
+        )
+        .map_err(|e| format!("mark headless finished failed: {e}"))?;
         Ok(())
     }
 
@@ -633,7 +683,8 @@ impl Db {
             let mut cstmt = conn
                 .prepare(
                     "SELECT id, bot_id, kind, title, tern_session_name, tern_pane_id, agent, status,
-                            last_ask, last_answer, updated_at, provider_session_id, thread_key
+                            last_ask, last_answer, updated_at, provider_session_id, thread_key,
+                            last_headless_at, last_headless_status, last_headless_error
                      FROM bot_chats
                      WHERE status != 'closed'
                      ORDER BY CASE WHEN kind='home' THEN 0 ELSE 1 END, updated_at DESC",
@@ -694,11 +745,10 @@ impl Db {
             }
             drop(wstmt);
 
-            // Bulk item counts per bot.
+            // Bulk item counts per bot (open items only; needs_you is derived from live panes in Hub).
             let mut istmt = conn
                 .prepare(
                     "SELECT owner_bot_id,
-                            SUM(CASE WHEN status = 'needs_you' THEN 1 ELSE 0 END),
                             SUM(CASE WHEN status NOT IN ('done','canceled') THEN 1 ELSE 0 END)
                      FROM work_items
                      GROUP BY owner_bot_id",
@@ -707,9 +757,8 @@ impl Db {
             let irows = istmt
                 .query_map([], |r| {
                     let bid: String = r.get(0)?;
-                    let ny: i64 = r.get(1)?;
-                    let open: i64 = r.get(2)?;
-                    Ok((bid, (ny.max(0) as u32, open.max(0) as u32)))
+                    let open: i64 = r.get(1)?;
+                    Ok((bid, (0u32, open.max(0) as u32)))
                 })
                 .map_err(|e| format!("query bulk item counts failed: {e}"))?;
             for r in irows {
@@ -734,7 +783,7 @@ impl Db {
             });
             let status = if rec.paused {
                 BotRunStatus::Paused
-            } else if needs_you_count > 0 || any_chat_waiting {
+            } else if any_chat_waiting {
                 BotRunStatus::NeedsYou
             } else if any_chat_working || any_worker_working {
                 BotRunStatus::Working
@@ -1126,5 +1175,10 @@ fn row_to_chat_summary(r: &rusqlite::Row<'_>) -> rusqlite::Result<BotChatSummary
         last_ask: r.get(8)?,
         last_answer: r.get(9)?,
         updated_at: r.get(10)?,
+        last_headless_at: r.get(13)?,
+        headless_state: r.get(14)?,
+        last_headless_error: r.get(15)?,
+        headless_pid: None,
+        headless_started_at: None,
     })
 }

@@ -1,6 +1,6 @@
 --!strict
--- [ui.sidebar] Attention strip for Waiting (plan / permission / question) and Unread panes
--- with expandable inline Quick-Reply & 1-click option chips.
+-- [ui.sidebar] Attention strip for passive live Waiting (plan / permission / question) and Unread panes
+-- with expandable inline Quick-Reply & option chips.
 
 local shared = require("ui_shared")
 
@@ -47,24 +47,19 @@ function M.render(kit: any, parent: any, model: any, st: any, cb: any, opts: { a
 		end
 		shown += 1
 		local rkey = tostring(item.key or ("a" .. tostring(shown)))
-		local is_bot_item = (item.source_kind == "bot_item")
-		local sess_running = (item.session_running ~= false)
-		local can_reply = is_waiting and (is_bot_item or item.pane_id ~= nil)
+		local can_reply = is_waiting and item.pane_id ~= nil
+		local ag = string.lower(tostring(item.agent_kind or item.agent or ""))
+		local use_agent_ask = (item.is_bot == true and ag ~= "agy")
 		local row = kit.el(list, rkey, "div", {
 			class = if is_waiting then "sb-att-item wait" else "sb-att-item unread",
 		})
 		local top = kit.el(row, "top", "div", { class = "sb-att-top" })
-		local jump_title = if is_bot_item and not sess_running
-			then "Session đã tắt · nhấn để trả lời và mở session mới"
-			else ("Nhảy tới " .. tostring(item.session_name) .. " › " .. tostring(item.tab_title))
 		local jump = kit.el(top, "j", "button", {
 			class = "sb-att-jump",
-			title = jump_title,
+			title = "Nhảy tới " .. tostring(item.session_name) .. " › " .. tostring(item.tab_title),
 			on = {
 				click = function(u)
-					if is_bot_item and not sess_running then
-						cb.toggle_reply(u, rkey)
-					elseif item.pane_id ~= nil or (type(item.session_id) == "number" and item.session_id > 0) then
+					if item.pane_id ~= nil or (type(item.session_id) == "number" and item.session_id > 0) then
 						shared.send(u, "focus_pane", {
 							session_id = item.session_id,
 							tab_id = item.tab_id,
@@ -82,45 +77,23 @@ function M.render(kit: any, parent: any, model: any, st: any, cb: any, opts: { a
 				end,
 			},
 		})
-		kit.el(jump, "ico", "span", { class = "sb-att-ico", icon = shared.safe_icon(item.icon, if is_bot_item then "list-checks" else "app-omp") })
+		kit.el(jump, "ico", "span", { class = "sb-att-ico", icon = shared.safe_icon(item.icon, "app-omp") })
 		local txt = kit.el(jump, "t", "div", { class = "sb-att-txt" })
 		local main_row = kit.el(txt, "mr", "div", { class = "sb-att-main-row" })
 		kit.el(main_row, "main", "span", {
 			class = "sb-att-main",
 			text = tostring(item.session_name) .. " · " .. tostring(item.tab_title),
 		})
-		if item.pushed_to_notif == true then
-			kit.el(main_row, "np", "span", { class = "sb-att-pill notif", text = "Thông báo" })
-		end
 		kit.el(txt, "sub", "span", {
 			class = if is_waiting then "sb-att-sub wait" else "sb-att-sub",
 			text = tostring(item.detail or ""),
 		})
 
-		if
-			is_waiting
-			and item.in_focused_session == true
-			and item.pushed_to_notif == true
-			and type(item.dismiss_key) == "string"
-			and item.dismiss_key ~= ""
-		then
-			kit.el(top, "reask", "button", {
-				class = "sb-att-reask",
-				title = "Hiện lại thẻ hỏi trong session",
-				text = "Hỏi lại",
-				on = {
-					click = function(u)
-						shared.send(u, "reopen_session_ask", { dismiss_key = item.dismiss_key })
-					end,
-				},
-			})
-		end
-
 		if can_reply then
 			local is_open = (st.reply_open_key == rkey)
 			local rbtn = kit.el(top, "r", "button", {
 				class = if is_open then "sb-ibtn on" else "sb-ibtn",
-				title = if is_bot_item and not sess_running then "Trả lời & mở session mới" else "Trả lời nhanh",
+				title = "Trả lời nhanh",
 				on = {
 					click = function(u)
 						cb.toggle_reply(u, rkey)
@@ -135,46 +108,30 @@ function M.render(kit: any, parent: any, model: any, st: any, cb: any, opts: { a
 					if val == "" then
 						return
 					end
-					if is_bot_item then
-						shared.send(u, "bot_answer_item", {
-							bot_ref = item.bot_ref,
-							item_id = item.item_id,
-							comment_id = item.comment_id,
-							answer_text = val,
-							dismiss_key = item.dismiss_key,
-							item_key = item.key,
-						})
-					else
-						shared.send(u, "quick_reply", {
-							pane_id = item.pane_id,
-							session_id = item.session_id,
-							text = val,
-							use_agent_ask = item.is_bot == true,
-							dismiss_key = item.dismiss_key,
-							item_key = item.key,
-						})
-					end
+					shared.send(u, "quick_reply", {
+						pane_id = item.pane_id,
+						session_id = item.session_id,
+						text = val,
+						use_agent_ask = use_agent_ask,
+						item_key = item.key,
+					})
 					cb.clear_reply(u, rkey)
 				end
 
 				local box = kit.el(row, "rep", "div", { class = "sb-reply" })
-				if type(item.ask_context) == "string" and item.ask_context ~= "" then
-					kit.el(box, "ctx", "div", { class = "sb-reply-ctx", text = item.ask_context })
-				end
 				if type(item.waiting_prompt) == "string" and item.waiting_prompt ~= "" then
 					kit.el(box, "prompt", "div", { class = "sb-reply-p", text = item.waiting_prompt })
 				end
-				local opts = item.waiting_options
-				if type(opts) == "table" and #opts > 0 then
+				local wopts = item.waiting_options
+				if type(wopts) == "table" and #wopts > 0 then
 					local orow = kit.el(box, "opts", "div", { class = "sb-reply-opts" })
-					for oi, opt_text in ipairs(opts) do
+					for oi, opt_text in ipairs(wopts) do
 						if oi > 6 then
 							break
 						end
-						local rec = shared.is_recommended_option(item.recommended, oi)
 						kit.el(orow, tostring(oi), "button", {
-							class = if rec then "sb-reply-chip rec" else "sb-reply-chip",
-							text = tostring(opt_text) .. (if rec then " ★" else ""),
+							class = "sb-reply-chip",
+							text = tostring(opt_text),
 							on = {
 								click = function(u)
 									send_reply(u, tostring(opt_text))
@@ -187,9 +144,7 @@ function M.render(kit: any, parent: any, model: any, st: any, cb: any, opts: { a
 				local draft = st.reply_drafts[rkey] or ""
 				kit.el(frow, "in", "input", {
 					class = "sb-reply-in",
-					placeholder = if is_bot_item and not sess_running
-						then "Trả lời để mở session mới (Enter)…"
-						else "Nhập trả lời (Enter gửi)…",
+					placeholder = "Nhập trả lời (Enter gửi)…",
 					value = draft,
 					keys = { ["escape"] = "close_reply" },
 					on = {

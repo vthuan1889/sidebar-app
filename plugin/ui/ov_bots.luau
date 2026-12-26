@@ -513,80 +513,6 @@ local function render_items_tab(kit: any, parent: any, bot: any, bdata: any, st:
 			kit.el(card, "desc", "div", { class = "ov-auto-prompt", text = it.description })
 		end
 
-		if type(it.pending_ask) == "table" then
-			local ask = it.pending_ask
-			local ab = kit.el(card, "ask", "div", { class = "ov-att-prompt" })
-			if type(ask.context) == "string" and ask.context ~= "" then
-				kit.el(ab, "ctx", "div", { class = "ov-muted-xs", text = ask.context })
-			end
-			kit.el(ab, "q", "div", { text = tostring(ask.question or "") })
-			if type(ask.options) == "table" and #ask.options > 0 then
-				local orow = kit.el(card, "opts", "div", { class = "ov-att-opts" })
-				for oi, opt in ipairs(ask.options) do
-					local olbl = if type(opt) == "table" then tostring(opt.label or "") else tostring(opt)
-					local rec = shared.is_recommended_option(ask.recommended, oi)
-					kit.el(orow, tostring(oi), "button", {
-						class = if rec then "ov-opt-chip rec" else "ov-opt-chip",
-						text = olbl .. (if rec then " ★" else ""),
-						on = {
-							click = function(u)
-								shared.send(u, "bot_answer_item", {
-									bot_ref = bref,
-									item_id = iid,
-									comment_id = ask.comment_id,
-									answer_text = olbl,
-								})
-							end,
-						},
-					})
-				end
-			end
-			local form = kit.el(card, "rf", "div", { class = "ov-reply-form" })
-			local draft = st.item_drafts[iid] or ""
-			kit.el(form, "in", "input", {
-				class = "ov-reply-in",
-				placeholder = "Trả lời yêu cầu duyệt (Enter gửi)…",
-				value = draft,
-				on = {
-					input = function(_u, ev)
-						st.item_drafts[iid] = ev.value or ""
-					end,
-					submit = function(u, ev)
-						local v = shared.trim(ev.value or st.item_drafts[iid] or "")
-						if v ~= "" then
-							shared.send(u, "bot_answer_item", {
-								bot_ref = bref,
-								item_id = iid,
-								comment_id = ask.comment_id,
-								answer_text = v,
-							})
-							st.item_drafts[iid] = ""
-							redraw(u)
-						end
-					end,
-				},
-			})
-			local sb = kit.el(form, "go", "button", {
-				class = "ov-reply-go",
-				on = {
-					click = function(u)
-						local v = shared.trim(st.item_drafts[iid] or "")
-						if v ~= "" then
-							shared.send(u, "bot_answer_item", {
-								bot_ref = bref,
-								item_id = iid,
-								comment_id = ask.comment_id,
-								answer_text = v,
-							})
-							st.item_drafts[iid] = ""
-							redraw(u)
-						end
-					end,
-				},
-			})
-			kit.el(sb, "i", "span", { class = "ov-ico-sm", icon = "send" })
-		end
-
 		local srow = kit.el(card, "sacts", "div", { class = "ov-chip-row" })
 		for _, target in ipairs({ "planned", "in_progress", "done", "canceled" }) do
 			if target ~= it.status then
@@ -619,8 +545,178 @@ local function render_items_tab(kit: any, parent: any, bot: any, bdata: any, st:
 	end
 end
 
-local function render_workers_tab(kit: any, parent: any, bot: any, bdata: any, _now_sec: number?)
+local function fmt_elapsed(started_ms: number?, now_sec: number?): string
+	if type(started_ms) ~= "number" or started_ms <= 0 or type(now_sec) ~= "number" or now_sec <= 0 then
+		return ""
+	end
+	local sec = math.floor(now_sec - started_ms / 1000)
+	if sec < 0 then
+		sec = 0
+	end
+	if sec < 60 then
+		return tostring(sec) .. "s"
+	end
+	local mins = math.floor(sec / 60)
+	local rem_s = sec % 60
+	if mins < 60 then
+		return tostring(mins) .. "m " .. tostring(rem_s) .. "s"
+	end
+	local hrs = math.floor(mins / 60)
+	local rem_m = mins % 60
+	return tostring(hrs) .. "g " .. tostring(rem_m) .. "m"
+end
+
+local function fmt_ago(ts_ms: number?, now_sec: number?): string
+	if type(ts_ms) ~= "number" or ts_ms <= 0 or type(now_sec) ~= "number" or now_sec <= 0 then
+		return ""
+	end
+	local sec = math.floor(now_sec - ts_ms / 1000)
+	if sec < 60 then
+		return "vừa xong"
+	end
+	local mins = math.floor(sec / 60)
+	if mins < 60 then
+		return tostring(mins) .. "p trước"
+	end
+	local hrs = math.floor(mins / 60)
+	if hrs < 24 then
+		return tostring(hrs) .. "g trước"
+	end
+	local days = math.floor(hrs / 24)
+	return tostring(days) .. "ng trước"
+end
+
+local function truncate_txt(s: string?, max_len: number): string
+	if type(s) ~= "string" then
+		return ""
+	end
+	local clean = string.gsub(s, "[\r\n]+", " ")
+	if #clean <= max_len then
+		return clean
+	end
+	return string.sub(clean, 1, max_len) .. "..."
+end
+
+local function headless_recent_badge(state: string?): (string, string)
+	if state == "completed" then
+		return "Hoàn tất", "ov-badge ok"
+	elseif state == "failed" then
+		return "Lỗi", "ov-badge bad"
+	elseif state == "stopped" then
+		return "Đã dừng", "ov-badge"
+	end
+	return "Gần đây", "ov-badge"
+end
+
+local function render_workers_tab(kit: any, parent: any, bot: any, bdata: any, now_sec: number?)
 	local bref = tostring(bot.bot_ref or "")
+	local hl_run = bot.headless_running or {}
+	local hl_rec = bot.headless_recent or {}
+	local hl_total = #hl_run + #hl_rec
+	local hl_title = "HEADLESS SESSIONS · " .. tostring(hl_total)
+	if hl_total > 0 then
+		hl_title ..= " · Đang chạy: " .. tostring(#hl_run) .. " · Gần đây: " .. tostring(#hl_rec)
+	end
+	kit.el(parent, "hl_h", "div", { class = "ov-lbl-xs", text = hl_title })
+	if hl_total == 0 then
+		kit.el(parent, "hl_empty", "div", { class = "ov-muted-note", text = "Không có headless session nào đang chạy hoặc gần đây." })
+	else
+		if #hl_run > 0 then
+			kit.el(parent, "hl_run_lbl", "div", { class = "ov-sub-lbl", text = "ĐANG CHẠY · " .. tostring(#hl_run) })
+			for hi, s in ipairs(hl_run) do
+				local hc = kit.el(parent, "hlr_" .. tostring(hi), "div", { class = "ov-item-card" })
+				local top = kit.el(hc, "top", "div", { class = "ov-auto-top" })
+				kit.el(top, "dot", "span", { class = "ov-dot st-working pulse" })
+				kit.el(top, "i", "span", { class = "ov-ico-sm", icon = shared.safe_icon(shared.agent_icon(s.agent), "app-omp") })
+				kit.el(top, "t", "span", { class = "ov-auto-nm", text = tostring(s.title or s.id) })
+				if s.thread_key and s.thread_key ~= "" then
+					kit.el(top, "tk", "span", { class = "ov-code-chip", text = tostring(s.thread_key) })
+				end
+				local is_handoff = (s.headless_state == "handoff")
+				local elapsed = fmt_elapsed(s.headless_started_at or s.last_headless_at or s.updated_at, now_sec)
+				local badge_txt = if is_handoff
+					then "Đang chuyển lên UI"
+					elseif elapsed ~= "" then ("Đang chạy · " .. elapsed)
+					else "Đang chạy"
+				kit.el(top, "st", "span", {
+					class = if is_handoff then "ov-badge wait" else "ov-badge run",
+					text = badge_txt,
+				})
+				kit.el(top, "open", "button", {
+					class = "ov-jump-btn",
+					text = "Mở lên UI",
+					on = {
+						click = function(u)
+							shared.send(u, "bot_promote_headless", {
+								bot_ref = bref,
+								chat_id = s.id,
+								close_overview = true,
+							})
+						end,
+					},
+				})
+				kit.el(top, "stop", "button", {
+					class = "ov-pill-btn sm bad",
+					text = "Dừng",
+					on = {
+						click = function(u)
+							shared.send(u, "bot_stop_headless", {
+								bot_ref = bref,
+								chat_id = s.id,
+							})
+						end,
+					},
+				})
+				local meta = tostring(bot.host_name or "") .. " · " .. tostring(s.agent or bot.agent or "")
+				if type(s.headless_pid) == "number" then
+					meta ..= " · PID " .. tostring(s.headless_pid)
+				end
+				if s.last_answer and s.last_answer ~= "" then
+					meta ..= " — " .. truncate_txt(s.last_answer, 120)
+				end
+				kit.el(hc, "sb", "div", { class = "ov-auto-meta", text = meta })
+			end
+		end
+		if #hl_rec > 0 then
+			kit.el(parent, "hl_rec_lbl", "div", { class = "ov-sub-lbl", text = "VỪA CHẠY GẦN ĐÂY · " .. tostring(#hl_rec) })
+			for hi, s in ipairs(hl_rec) do
+				local hc = kit.el(parent, "hlc_" .. tostring(hi), "div", { class = "ov-item-card" })
+				local top = kit.el(hc, "top", "div", { class = "ov-auto-top" })
+				kit.el(top, "i", "span", { class = "ov-ico-sm", icon = shared.safe_icon(shared.agent_icon(s.agent), "app-omp") })
+				kit.el(top, "t", "span", { class = "ov-auto-nm", text = tostring(s.title or s.id) })
+				if s.thread_key and s.thread_key ~= "" then
+					kit.el(top, "tk", "span", { class = "ov-code-chip", text = tostring(s.thread_key) })
+				end
+				local blbl, bcls = headless_recent_badge(s.headless_state)
+				kit.el(top, "st", "span", { class = bcls, text = blbl })
+				kit.el(top, "open", "button", {
+					class = "ov-jump-btn",
+					text = "Mở lên UI",
+					on = {
+						click = function(u)
+							shared.send(u, "bot_promote_headless", {
+								bot_ref = bref,
+								chat_id = s.id,
+								close_overview = true,
+							})
+						end,
+					},
+				})
+				local meta = tostring(bot.host_name or "") .. " · " .. tostring(s.agent or bot.agent or "")
+				local ago = fmt_ago(s.last_headless_at or s.updated_at, now_sec)
+				if ago ~= "" then
+					meta ..= " · " .. ago
+				end
+				if s.headless_state == "failed" and s.last_headless_error and s.last_headless_error ~= "" then
+					meta ..= " — " .. truncate_txt(s.last_headless_error, 120)
+				elseif s.last_answer and s.last_answer ~= "" then
+					meta ..= " — " .. truncate_txt(s.last_answer, 120)
+				end
+				kit.el(hc, "sb", "div", { class = "ov-auto-meta", text = meta })
+			end
+		end
+	end
+
 	local workers = bot.workers or {}
 
 	kit.el(parent, "wh", "div", { class = "ov-lbl-xs", text = "WORKERS ĐANG HOẠT ĐỘNG · " .. tostring(#workers) })
@@ -1006,10 +1102,12 @@ function M.render(kit: any, parent: any, model: any, st: any, redraw: (any) -> (
 
 	-- 5 detail sub-tabs
 	local dt = st.bot_detail_tab or "items"
+	local active_wr = #(bot.active_workers or bot.workers or {}) + #(bot.headless_running or {})
+	local workers_lbl = if active_wr > 0 then ("Workers & Runs (" .. tostring(active_wr) .. ")") else "Workers & Runs"
 	local subnav = kit.el(right, "dtabs", "div", { class = "ov-subnav" })
 	for _, tab in ipairs({
 		{ id = "items", label = "Công việc" },
-		{ id = "workers", label = "Workers & Runs" },
+		{ id = "workers", label = workers_lbl },
 		{ id = "automations", label = "Automations" },
 		{ id = "soul", label = "SOUL & MEMORY" },
 		{ id = "settings", label = "Cài đặt" },

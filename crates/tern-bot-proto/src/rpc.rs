@@ -202,6 +202,14 @@ pub enum BridgeToHub {
         #[serde(default)]
         agent: Option<String>,
     },
+    BotPromoteHeadless {
+        bot_ref: String,
+        chat_id: String,
+    },
+    BotStopHeadless {
+        bot_ref: String,
+        chat_id: String,
+    },
     BotOpenWorker {
         host: String,
         #[serde(default)]

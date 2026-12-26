@@ -88,7 +88,9 @@ pub fn build_launch_spec_with_overrides(
     initial_prompt: Option<String>,
     overrides: &LaunchOverrides,
 ) -> AgentLaunchSpec {
-    let effective_agent_str = clean_opt(overrides.agent.as_deref()).unwrap_or(&bot.agent);
+    let effective_agent_str = clean_opt(overrides.agent.as_deref())
+        .or_else(|| clean_opt(Some(chat.agent.as_str())))
+        .unwrap_or(&bot.agent);
     let agent = BotAgent::from_str_lossy(effective_agent_str);
     let cwd = home_dir.to_string_lossy().to_string();
     let preamble_str = preamble_path.to_string_lossy().to_string();
@@ -518,6 +520,7 @@ mod tests {
             last_ask: None,
             last_answer: None,
             updated_at: 0,
+            ..Default::default()
         }
     }
 

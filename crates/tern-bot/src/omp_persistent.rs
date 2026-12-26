@@ -9,18 +9,15 @@ use std::time::{Duration, SystemTime};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tern_bot_proto::{
-    AskOption, NeedsYouAsk, OmpPersistentConfig, WorkItemLink, WorkItemStatus, WorkItemSummary,
-};
+use tern_bot_proto::OmpPersistentConfig;
 
-use crate::db::items::{NewItemInput, UpdateItemInput};
+use crate::db::items::UpdateItemInput;
 use crate::db::mail::NewMailInput;
 use crate::engine::LocalEngine;
 use crate::paths::{Paths, atomic_write_text};
 
 pub const DISABLE_ENV: &str = "TERN_OMP_PERSISTENT_DISABLE";
 const STAMP_FILE: &str = ".stamp";
-const ITEM_LINK_KIND: &str = "omp_persistent";
 const MAX_LAUNCH_STUBS: usize = 200;
 const LAUNCH_STUB_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
@@ -357,8 +354,6 @@ struct PersistentEventPayload {
     #[serde(default)]
     reason: Option<String>,
     #[serde(default)]
-    objective: Option<String>,
-    #[serde(default)]
     round: u64,
     #[serde(default)]
     max_rounds: u64,
@@ -422,203 +417,8 @@ fn format_progress_note(ev: &PersistentEventPayload) -> String {
     truncate_chars(&note, 220)
 }
 
-fn find_auto_item(engine: &LocalEngine, bot_slug: &str, ref_key: &str) -> Option<WorkItemSummary> {
-    let items = engine.db.list_items(Some(bot_slug), false).ok()?;
-    items.into_iter().find(|item| {
-        item.links
-            .iter()
-            .any(|l| l.kind == ITEM_LINK_KIND && l.ref_value == ref_key)
-    })
-}
-
-fn build_ask(context: String, ev: &PersistentEventPayload) -> NeedsYouAsk {
-    let reason = clean_opt(ev.reason.as_deref()).unwrap_or_else(|| ev.event.clone());
-    let question = if ev.event == "stopped" {
-        format!("OMP Persistent đã dừng ({reason}). Bạn muốn xử lý thế nào?")
-    } else {
-        format!("OMP Persistent đang tạm dừng ({reason}). Bạn muốn tiếp tục hay dừng hẳn?")
-    };
-    NeedsYouAsk {
-        comment_id: String::new(),
-        context,
-        question,
-        options: vec![
-            AskOption {
-                label: "Tiếp tục (/persistent resume)".into(),
-                detail: None,
-            },
-            AskOption {
-                label: "Dừng hẳn (/persistent stop)".into(),
-                detail: None,
-            },
-        ],
-        recommended: Some(1),
-        multi: false,
-    }
-}
-
-fn escalate_needs_you(
-    engine: &LocalEngine,
-    bot_id: &str,
-    bot_slug: &str,
-    chat_id: Option<&str>,
-    preferred_item_id: Option<i64>,
-    ref_key: &str,
-    label: &str,
-    context: &str,
-    ev: &PersistentEventPayload,
-) -> Option<i64> {
-    let ask = build_ask(context.to_string(), ev);
-    if let Some(item_id) = preferred_item_id
-        && let Ok(Some(detail)) = engine.db.get_item_detail(item_id)
-        && !detail.item.status.is_closed()
-    {
-        if engine
-            .db
-            .update_item(UpdateItemInput {
-                item_id,
-                expected_version: None,
-                origin_chat_id: chat_id.map(ToString::to_string),
-                title: None,
-                description: None,
-                done_means: None,
-                status: Some(WorkItemStatus::NeedsYou),
-                wait_note: None,
-                comment_body: Some(context.to_string()),
-                ask: Some(ask.clone()),
-                force: false,
-                reason: None,
-            })
-            .is_ok()
-        {
-            return Some(item_id);
-        }
-    }
-
-    if let Some(existing) = find_auto_item(engine, bot_slug, ref_key) {
-        if engine
-            .db
-            .update_item(UpdateItemInput {
-                item_id: existing.id,
-                expected_version: None,
-                origin_chat_id: chat_id.map(ToString::to_string),
-                title: None,
-                description: None,
-                done_means: None,
-                status: Some(WorkItemStatus::NeedsYou),
-                wait_note: None,
-                comment_body: Some(context.to_string()),
-                ask: Some(ask.clone()),
-                force: false,
-                reason: None,
-            })
-            .is_ok()
-        {
-            return Some(existing.id);
-        }
-        return Some(existing.id);
-    }
-
-    let obj = clean_opt(ev.objective.as_deref())
-        .map(|s| truncate_chars(&s, 80))
-        .unwrap_or_else(|| label.to_string());
-    let title = truncate_chars(&format!("[OMP Persistent] {obj}"), 120);
-    let created = engine
-        .db
-        .add_item(NewItemInput {
-            bot_id: bot_id.to_string(),
-            origin_chat_id: chat_id.map(ToString::to_string),
-            title,
-            description: ev.objective.clone(),
-            done_means: ev
-                .verify_command
-                .as_deref()
-                .map(|cmd| format!("Verify exit 0: `{cmd}`")),
-            status: WorkItemStatus::NeedsYou,
-            links: vec![WorkItemLink {
-                kind: ITEM_LINK_KIND.into(),
-                ref_value: ref_key.to_string(),
-                label: Some(label.to_string()),
-            }],
-        })
-        .ok()?;
-    let _ = engine.db.update_item(UpdateItemInput {
-        item_id: created.id,
-        expected_version: None,
-        origin_chat_id: chat_id.map(ToString::to_string),
-        title: None,
-        description: None,
-        done_means: None,
-        status: Some(WorkItemStatus::NeedsYou),
-        wait_note: None,
-        comment_body: Some(context.to_string()),
-        ask: Some(ask),
-        force: false,
-        reason: None,
-    });
-    Some(created.id)
-}
-
-fn clear_or_comment_items(
-    engine: &LocalEngine,
-    bot_slug: &str,
-    ref_key: &str,
-    user_item_id: Option<i64>,
-    is_done: bool,
-    note: &str,
-) {
-    if let Some(auto_item) = find_auto_item(engine, bot_slug, ref_key) {
-        if is_done {
-            let close_res = engine.db.update_item(UpdateItemInput {
-                item_id: auto_item.id,
-                expected_version: None,
-                origin_chat_id: None,
-                title: None,
-                description: None,
-                done_means: None,
-                status: Some(WorkItemStatus::Done),
-                wait_note: None,
-                comment_body: Some(note.to_string()),
-                ask: None,
-                force: false,
-                reason: Some(note.to_string()),
-            });
-            if close_res.is_err() {
-                let _ = engine.db.update_item(UpdateItemInput {
-                    item_id: auto_item.id,
-                    expected_version: None,
-                    origin_chat_id: None,
-                    title: None,
-                    description: None,
-                    done_means: None,
-                    status: None,
-                    wait_note: None,
-                    comment_body: Some(note.to_string()),
-                    ask: None,
-                    force: false,
-                    reason: None,
-                });
-            }
-        } else if auto_item.status == WorkItemStatus::NeedsYou {
-            let _ = engine.db.update_item(UpdateItemInput {
-                item_id: auto_item.id,
-                expected_version: None,
-                origin_chat_id: None,
-                title: None,
-                description: None,
-                done_means: None,
-                status: Some(WorkItemStatus::InProgress),
-                wait_note: None,
-                comment_body: Some(note.to_string()),
-                ask: None,
-                force: false,
-                reason: None,
-            });
-        }
-    }
-
-    if is_done
-        && let Some(item_id) = user_item_id
+fn comment_user_item(engine: &LocalEngine, user_item_id: Option<i64>, note: &str) {
+    if let Some(item_id) = user_item_id
         && let Ok(Some(detail)) = engine.db.get_item_detail(item_id)
         && !detail.item.status.is_closed()
     {
@@ -676,7 +476,6 @@ pub fn handle_event(engine: &LocalEngine, params: &Value) -> Result<Value, Strin
     }
 
     let note = format_progress_note(&ev);
-    let mut escalated_item_id: Option<i64> = None;
     let mut handled = false;
 
     // 1. Worker dispatch lifecycle (local dispatch DB record).
@@ -687,13 +486,6 @@ pub fn handle_event(engine: &LocalEngine, params: &Value) -> Result<Value, Strin
         let _ = engine.db.update_dispatch_progress(&did, None, Some(&note));
         let run = engine.db.get_run_detail(&dispatch.run_id).ok().flatten();
         let task = engine.db.get_task(&dispatch.task_id).ok().flatten();
-        let bot = run.as_ref().and_then(|r| {
-            engine
-                .db
-                .list_bot_records()
-                .ok()
-                .and_then(|v| v.into_iter().find(|b| b.id == r.bot_id))
-        });
         let preferred_item = task.as_ref().and_then(|t| t.item_id).or(ev.linked_item_id);
         let label = format!("Worker dispatch `{did}` ({})", dispatch.task_title);
         let context = format_event_context(&label, &ev);
@@ -723,42 +515,25 @@ pub fn handle_event(engine: &LocalEngine, params: &Value) -> Result<Value, Strin
                 wake_state: None,
                 wake_mode: None,
             });
-            if let Some(b) = &bot {
-                escalated_item_id = escalate_needs_you(
-                    engine,
-                    &b.id,
-                    &b.slug,
-                    None,
-                    preferred_item,
-                    &did,
-                    &label,
-                    &context,
-                    &ev,
-                );
-            }
-        } else if let Some(b) = &bot {
-            if ev.event == "resumed" {
-                clear_or_comment_items(engine, &b.slug, &did, preferred_item, false, "OMP Persistent run resumed.");
-            } else if ev.event == "done" {
-                clear_or_comment_items(engine, &b.slug, &did, preferred_item, true, &context);
-            }
+            comment_user_item(engine, preferred_item, &context);
+        } else if ev.event == "resumed" {
+            comment_user_item(engine, preferred_item, "OMP Persistent run resumed.");
+        } else if ev.event == "done" {
+            comment_user_item(engine, preferred_item, &context);
         }
 
         return Ok(json!({
             "ok": true,
             "handled": handled,
-            "escalated_item_id": escalated_item_id,
+            "escalated_item_id": Value::Null,
         }));
     }
 
     // 2. Automation run lifecycle.
     if let Some(arun_id) = clean_opt(ev.arun_id.as_deref()) {
         handled = true;
-        let bot = clean_opt(ev.bot_slug.as_deref())
-            .and_then(|slug| engine.db.get_bot_by_slug(&slug).ok().flatten());
         let label = format!("Automation run `{arun_id}`");
         let context = format_event_context(&label, &ev);
-        let ref_key = clean_opt(ev.chat_id.as_deref()).unwrap_or_else(|| arun_id.clone());
 
         if ev.event == "done" {
             let summary = truncate_chars(
@@ -766,33 +541,17 @@ pub fn handle_event(engine: &LocalEngine, params: &Value) -> Result<Value, Strin
                 300,
             );
             let _ = engine.db.report_automation_run(&arun_id, "succeeded", &summary);
-            if let Some(b) = &bot {
-                clear_or_comment_items(engine, &b.slug, &ref_key, ev.linked_item_id, true, &context);
-            }
+            comment_user_item(engine, ev.linked_item_id, &context);
         } else if is_attention_event(&ev) {
-            if let Some(b) = &bot {
-                escalated_item_id = escalate_needs_you(
-                    engine,
-                    &b.id,
-                    &b.slug,
-                    ev.chat_id.as_deref(),
-                    ev.linked_item_id,
-                    &ref_key,
-                    &label,
-                    &context,
-                    &ev,
-                );
-            }
-        } else if ev.event == "resumed"
-            && let Some(b) = &bot
-        {
-            clear_or_comment_items(engine, &b.slug, &ref_key, ev.linked_item_id, false, "OMP Persistent run resumed.");
+            comment_user_item(engine, ev.linked_item_id, &context);
+        } else if ev.event == "resumed" {
+            comment_user_item(engine, ev.linked_item_id, "OMP Persistent run resumed.");
         }
 
         return Ok(json!({
             "ok": true,
             "handled": handled,
-            "escalated_item_id": escalated_item_id,
+            "escalated_item_id": Value::Null,
         }));
     }
 
@@ -806,29 +565,17 @@ pub fn handle_event(engine: &LocalEngine, params: &Value) -> Result<Value, Strin
         let label = format!("Bot chat `{}` ({chat_id})", bot.name);
         let context = format_event_context(&label, &ev);
 
-        if is_attention_event(&ev) {
-            escalated_item_id = escalate_needs_you(
-                engine,
-                &bot.id,
-                &bot.slug,
-                Some(&chat_id),
-                ev.linked_item_id,
-                &chat_id,
-                &label,
-                &context,
-                &ev,
-            );
+        if is_attention_event(&ev) || ev.event == "done" {
+            comment_user_item(engine, ev.linked_item_id, &context);
         } else if ev.event == "resumed" {
-            clear_or_comment_items(engine, &bot.slug, &chat_id, ev.linked_item_id, false, "OMP Persistent run resumed.");
-        } else if ev.event == "done" {
-            clear_or_comment_items(engine, &bot.slug, &chat_id, ev.linked_item_id, true, &context);
+            comment_user_item(engine, ev.linked_item_id, "OMP Persistent run resumed.");
         }
     }
 
     Ok(json!({
         "ok": true,
         "handled": handled,
-        "escalated_item_id": escalated_item_id,
+        "escalated_item_id": Value::Null,
     }))
 }
 
@@ -926,7 +673,10 @@ mod tests {
     }
 
     #[test]
-    fn handle_event_escalates_dedups_resumes_and_closes_auto_item_only() {
+    fn handle_event_comments_and_notifies_without_creating_needs_you_items() {
+        use crate::db::items::NewItemInput;
+        use tern_bot_proto::WorkItemStatus;
+
         let (_dir, eng) = test_engine();
         let bot = eng
             .create_bot(CreateBotInput {
@@ -945,7 +695,7 @@ mod tests {
 
         let chat_id = bot.home_chat_id.clone().unwrap();
 
-        // Paused by user should NOT escalate.
+        // Paused by user should NOT escalate or create items.
         let r_user = handle_event(
             &eng,
             &json!({
@@ -961,7 +711,7 @@ mod tests {
         assert_eq!(r_user["escalated_item_id"], Value::Null);
         assert!(eng.db.list_items(Some("coder"), false).unwrap().is_empty());
 
-        // Round-limit pause escalates to Needs You and creates one auto item.
+        // Round-limit pause stays passive (no synthetic Needs You work item).
         let r1 = handle_event(
             &eng,
             &json!({
@@ -983,61 +733,11 @@ mod tests {
             }),
         )
         .unwrap();
-        let item_id = r1["escalated_item_id"].as_i64().unwrap();
+        assert_eq!(r1["escalated_item_id"], Value::Null);
+        assert!(eng.db.list_items(Some("coder"), false).unwrap().is_empty());
 
-        // Second pause on same chat deduplicates into same item.
-        let r2 = handle_event(
-            &eng,
-            &json!({
-                "event": "paused",
-                "bot_slug": "coder",
-                "chat_id": chat_id,
-                "reason": "verify-failed",
-                "round": 10,
-                "max_rounds": 10,
-            }),
-        )
-        .unwrap();
-        assert_eq!(r2["escalated_item_id"].as_i64(), Some(item_id));
-        assert_eq!(eng.db.list_items(Some("coder"), false).unwrap().len(), 1);
-
-        // Resumed moves auto item back to in_progress.
-        handle_event(
-            &eng,
-            &json!({
-                "event": "resumed",
-                "bot_slug": "coder",
-                "chat_id": chat_id,
-                "round": 10,
-                "max_rounds": 10,
-            }),
-        )
-        .unwrap();
-        assert_eq!(
-            eng.db.get_item_detail(item_id).unwrap().unwrap().item.status,
-            WorkItemStatus::InProgress
-        );
-
-        // Done closes auto item.
-        handle_event(
-            &eng,
-            &json!({
-                "event": "done",
-                "bot_slug": "coder",
-                "chat_id": chat_id,
-                "reason": "finished (verified): all green",
-                "round": 10,
-                "max_rounds": 10,
-            }),
-        )
-        .unwrap();
-        assert_eq!(
-            eng.db.get_item_detail(item_id).unwrap().unwrap().item.status,
-            WorkItemStatus::Done
-        );
-
-        // User-owned item linked to a worker dispatch is escalated on pause,
-        // NOT closed on done (only commented).
+        // User-owned item linked to a worker dispatch receives progress comments and mail,
+        // without flipping status to NeedsYou or auto-closing on done.
         let user_item = eng
             .db
             .add_item(NewItemInput {
@@ -1092,7 +792,7 @@ mod tests {
             })
             .unwrap();
 
-        handle_event(
+        let rp = handle_event(
             &eng,
             &json!({
                 "event": "paused",
@@ -1103,6 +803,7 @@ mod tests {
             }),
         )
         .unwrap();
+        assert_eq!(rp["escalated_item_id"], Value::Null);
         let d_after_pause = eng.db.get_dispatch(&disp.id).unwrap().unwrap();
         assert!(
             d_after_pause
@@ -1111,10 +812,14 @@ mod tests {
                 .unwrap_or("")
                 .contains("restarted")
         );
-        assert_eq!(
-            eng.db.get_item_detail(user_item.id).unwrap().unwrap().item.status,
-            WorkItemStatus::NeedsYou
-        );
+        let ui_after_pause = eng.db.get_item_detail(user_item.id).unwrap().unwrap();
+        assert_eq!(ui_after_pause.item.status, WorkItemStatus::InProgress);
+        assert!(ui_after_pause.comments.iter().any(|c| c.body.contains("restarted")));
+        let mail = eng
+            .db
+            .check_inbox(&format!("bot:{}/{}", bot.host_name, bot.slug), &[], None, 10)
+            .unwrap();
+        assert!(mail.iter().any(|m| m.subject.contains("paused")));
 
         handle_event(
             &eng,

@@ -16,14 +16,11 @@ local booted = false
 local unloading = false
 local sidebar_mounted = false
 local overview_open = false
-local session_ask_mounted = false
 local inspected_bot_ref: string? = nil
 local resizing_active = false
 local push_timer: TimerHandle? = nil
 local plan_sweep_started = false
 local tabless_sweep_started = false
-local dismissed_asks: { [string]: boolean } = {}
-local pushed_asks: { [string]: boolean } = {}
 local notified_asks: { [string]: string } = {}
 local last_att_by_key: { [string]: any } = {}
 
@@ -43,7 +40,6 @@ local main_cmd_timer: TimerHandle? = nil
 
 local last_sb_fp = ""
 local last_ov_fp = ""
-local last_sa_fp = ""
 local last_chrome_fp = ""
 local last_snap: any = nil
 
@@ -62,10 +58,7 @@ local widget_card_targets: { [string]: {
 	session_id: number,
 	tab_id: number?,
 	pane_id: number?,
-	source_kind: string?,
-	session_running: boolean?,
 	bot_ref: string?,
-	item_id: number?,
 } } = {}
 
 local sync_views: (cx: WindowCx, force: boolean?) -> ()
@@ -96,7 +89,7 @@ local function apply_layout_css(override_width: number?)
 end
 
 local function update_sidebar_mount(snap: any, bots_snap: any, force: boolean?)
-	local model = state.build_sidebar_model(snap, bots_snap, pushed_asks)
+	local model = state.build_sidebar_model(snap, bots_snap)
 	local ok_e, fp = pcall(tern.json.encode, model)
 	if not force and ok_e and type(fp) == "string" and fp == last_sb_fp then
 		return
@@ -135,7 +128,7 @@ local function update_overview_mount(snap: any, bots_snap: any, force: boolean?)
 	if not overview_open then
 		return
 	end
-	local model = state.build_overview_model(snap, bots_snap, inspected_bot_ref, bot_bridge.get_home_files(inspected_bot_ref), pushed_asks)
+	local model = state.build_overview_model(snap, bots_snap, inspected_bot_ref, bot_bridge.get_home_files(inspected_bot_ref))
 	local ok_e, fp = pcall(tern.json.encode, model)
 	if not force and ok_e and type(fp) == "string" and fp == last_ov_fp then
 		return
@@ -144,33 +137,14 @@ local function update_overview_mount(snap: any, bots_snap: any, force: boolean?)
 	pcall(tern.ui.update, "overview", model)
 end
 
-local function unmount_session_ask()
-	if not session_ask_mounted then
-		return
-	end
-	session_ask_mounted = false
-	last_sa_fp = ""
-	pcall(tern.ui.unmount, "sessionask")
-end
-
 local function reconcile_attention_notifications(cx: WindowCx, att: any)
-	local active_keys = state.collect_active_dismiss_keys(att)
-	for dk in pairs(dismissed_asks) do
-		if active_keys[dk] == nil then
-			dismissed_asks[dk] = nil
-		end
-	end
-	for dk in pairs(pushed_asks) do
-		if active_keys[dk] == nil then
-			pushed_asks[dk] = nil
-		end
-	end
-	for dk, notif_id in pairs(notified_asks) do
-		if active_keys[dk] == nil then
+	local active_keys = state.collect_active_waiting_keys(att)
+	for wk, notif_id in pairs(notified_asks) do
+		if active_keys[wk] == nil then
 			pcall(function()
 				cx:remove_notification(notif_id)
 			end)
-			notified_asks[dk] = nil
+			notified_asks[wk] = nil
 		end
 	end
 
@@ -180,18 +154,13 @@ local function reconcile_attention_notifications(cx: WindowCx, att: any)
 		if ikey ~= "" then
 			next_by_key[ikey] = item
 		end
-		local dk = item.dismiss_key
-		if type(dk) == "string" and dk ~= "" and notified_asks[dk] == nil then
-			local nid = if ikey ~= "" then ikey else dk
-			notified_asks[dk] = nid
-			local title = if item.source_kind == "bot_item"
-				then (tostring(item.bot_name or "Bot") .. " · Cần duyệt #" .. tostring(item.item_id or 0))
-				else (tostring(item.session_name or "") .. " · " .. tostring(item.detail or "chờ trả lời"))
-			local body = tostring(item.waiting_prompt or item.item_title or item.tab_title or "")
-			if item.source_kind == "bot_item" and item.session_running == false then
-				body = body .. (if body ~= "" then "\n" else "") .. "(Session đã tắt — trả lời sẽ mở mới)"
-			end
-			local pane_arg: number? = if item.session_running == true and type(item.pane_id) == "number" then item.pane_id else nil
+		local wk = item.waiting_key
+		if type(wk) == "string" and wk ~= "" and notified_asks[wk] == nil then
+			local nid = if ikey ~= "" then ikey else wk
+			notified_asks[wk] = nid
+			local title = tostring(item.session_name or "") .. " · " .. tostring(item.detail or "chờ trả lời")
+			local body = tostring(item.waiting_prompt or item.tab_title or "")
+			local pane_arg: number? = if type(item.pane_id) == "number" then item.pane_id else nil
 			pcall(function()
 				cx:notify({
 					id = nid,
@@ -205,43 +174,8 @@ local function reconcile_attention_notifications(cx: WindowCx, att: any)
 	last_att_by_key = next_by_key
 end
 
-local function update_session_ask_mount(snap: any, bots_snap: any, att: any, force: boolean?)
-	if popout_mode or overview_open then
-		unmount_session_ask()
-		return
-	end
-	local sa_model = state.build_session_ask_model(snap, bots_snap, dismissed_asks, pushed_asks, att)
-	if sa_model.active ~= true then
-		unmount_session_ask()
-		return
-	end
-	local ok_e, fp = pcall(tern.json.encode, sa_model)
-	if not force and session_ask_mounted and ok_e and type(fp) == "string" and fp == last_sa_fp then
-		return
-	end
-	last_sa_fp = if ok_e and type(fp) == "string" then fp else ""
-	if not session_ask_mounted then
-		local ok_m = pcall(tern.ui.mount, "sessionask", {
-			ui = "sessionask",
-			slot = "statusbar.widget",
-			model = sa_model,
-			event = on_ui_event,
-			closed = function(reason: string, err: string?)
-				session_ask_mounted = false
-				last_sa_fp = ""
-				if reason == "failed" then
-					tern.log.warn("sidebar-app session_ask mount failed:", tostring(err))
-				end
-			end,
-		})
-		session_ask_mounted = ok_m
-	else
-		pcall(tern.ui.update, "sessionask", sa_model)
-	end
-end
-
 local function update_chrome(snap: any, bots_snap: any)
-	local summary, rows, targets = state.build_chrome_summary(snap, bots_snap, pushed_asks)
+	local summary, rows, targets = state.build_chrome_summary(snap, bots_snap)
 	local ok_e, fp = pcall(tern.json.encode, { s = summary, r = rows })
 	if ok_e and type(fp) == "string" and fp == last_chrome_fp then
 		return
@@ -265,15 +199,14 @@ sync_views = function(cx: WindowCx, force: boolean?)
 	state.apply_snapshot(snap, os.time())
 	local bots_snap = bot_bridge.get_last_snapshot()
 	bot_bridge.push_fleet(snap, force)
-	local att = state.collect_attention(snap, bots_snap, pushed_asks)
+	local att = state.collect_attention(snap, bots_snap)
 	reconcile_attention_notifications(cx, att)
 	update_chrome(snap, bots_snap)
 	apply_layout_css(nil)
 	update_sidebar_mount(snap, bots_snap, force)
 	update_overview_mount(snap, bots_snap, force)
-	update_session_ask_mount(snap, bots_snap, att, force)
 	if popout.is_popout_alive(my_window_key) then
-		local pmodel = state.build_overview_model(snap, bots_snap, inspected_bot_ref, bot_bridge.get_home_files(inspected_bot_ref), pushed_asks)
+		local pmodel = state.build_overview_model(snap, bots_snap, inspected_bot_ref, bot_bridge.get_home_files(inspected_bot_ref))
 		pmodel.popout = true
 		pmodel.popout_nav_seq = popout_nav_seq
 		popout.write_model(pmodel, force)
@@ -325,7 +258,7 @@ open_overview = function(cx: WindowCx, opts: any?)
 	local snap = last_snap or snapshot.collect(cx)
 	last_snap = snap
 	local bots_snap = bot_bridge.get_last_snapshot()
-	local model = state.build_overview_model(snap, bots_snap, inspected_bot_ref, bot_bridge.get_home_files(inspected_bot_ref), pushed_asks)
+	local model = state.build_overview_model(snap, bots_snap, inspected_bot_ref, bot_bridge.get_home_files(inspected_bot_ref))
 	if tab then
 		model.initial_tab = tab
 	end
@@ -335,7 +268,6 @@ open_overview = function(cx: WindowCx, opts: any?)
 	if detail_tab then
 		model.initial_detail_tab = detail_tab
 	end
-	unmount_session_ask()
 	local ok_m = pcall(tern.ui.mount, "overview", {
 		ui = "overview",
 		slot = "overlay.modal",
@@ -379,7 +311,7 @@ open_popout = function(cx: WindowCx, opts: any?)
 	local snap = last_snap or snapshot.collect(cx)
 	last_snap = snap
 	local bots_snap = bot_bridge.get_last_snapshot()
-	local model = state.build_overview_model(snap, bots_snap, inspected_bot_ref, bot_bridge.get_home_files(inspected_bot_ref), pushed_asks)
+	local model = state.build_overview_model(snap, bots_snap, inspected_bot_ref, bot_bridge.get_home_files(inspected_bot_ref))
 	model.popout = true
 	model.popout_nav_seq = popout_nav_seq
 	if tab then
@@ -463,42 +395,6 @@ on_ui_event = function(ev: { key: string, ev: string, value: string, [string]: a
 	elseif act == "close_overview" then
 		close_overview()
 		sync_views(cx, true)
-	elseif act == "dismiss_session_ask" then
-		local dk = if type(p.dismiss_key) == "string" then p.dismiss_key else ""
-		if dk ~= "" then
-			dismissed_asks[dk] = true
-			pushed_asks[dk] = true
-			if p.push_notif == true then
-				local lbl = if type(p.title) == "string" and p.title ~= "" then p.title else "Mục chờ trả lời"
-				pcall(function()
-					cx:toast("info", "Đã đẩy ra thông báo chờ trả lời", lbl)
-				end)
-			end
-			sync_views(cx, true)
-		end
-	elseif act == "dismiss_all_session_asks" then
-		if type(p.dismiss_keys) == "table" then
-			local n = 0
-			for _, raw_dk in ipairs(p.dismiss_keys) do
-				if type(raw_dk) == "string" and raw_dk ~= "" then
-					dismissed_asks[raw_dk] = true
-					pushed_asks[raw_dk] = true
-					n += 1
-				end
-			end
-			if n > 0 then
-				pcall(function()
-					cx:toast("info", "Đã đẩy ra thông báo chờ trả lời", tostring(n) .. " mục giữ trong Cần chú ý")
-				end)
-				sync_views(cx, true)
-			end
-		end
-	elseif act == "reopen_session_ask" then
-		local dk = if type(p.dismiss_key) == "string" then p.dismiss_key else ""
-		if dk ~= "" then
-			dismissed_asks[dk] = nil
-			sync_views(cx, true)
-		end
 	elseif act == "focus_session" then
 		actions.focus_session_tab_pane(cx, tonumber(p.session_id), nil, nil, after_action)
 	elseif act == "focus_tab" then
@@ -564,9 +460,6 @@ on_ui_event = function(ev: { key: string, ev: string, value: string, [string]: a
 	elseif act == "quick_reply" then
 		local pid = tonumber(p.pane_id)
 		if pid and type(p.text) == "string" then
-			if type(p.dismiss_key) == "string" and p.dismiss_key ~= "" then
-				dismissed_asks[p.dismiss_key] = true
-			end
 			if type(p.item_key) == "string" and p.item_key ~= "" then
 				pcall(function()
 					cx:remove_notification(p.item_key)
@@ -806,6 +699,22 @@ on_ui_event = function(ev: { key: string, ev: string, value: string, [string]: a
 				agent = if type(p.agent) == "string" and p.agent ~= "" then p.agent else nil,
 			})
 		end
+	elseif act == "bot_promote_headless" then
+		if type(p.bot_ref) == "string" and type(p.chat_id) == "string" and p.chat_id ~= "" then
+			bot_bridge.send({
+				type = "bot_promote_headless",
+				bot_ref = p.bot_ref,
+				chat_id = p.chat_id,
+			})
+		end
+	elseif act == "bot_stop_headless" then
+		if type(p.bot_ref) == "string" and type(p.chat_id) == "string" and p.chat_id ~= "" then
+			bot_bridge.send({
+				type = "bot_stop_headless",
+				bot_ref = p.bot_ref,
+				chat_id = p.chat_id,
+			})
+		end
 	elseif act == "bot_open_worker" then
 		bot_bridge.send({
 			type = "bot_open_worker",
@@ -813,31 +722,9 @@ on_ui_event = function(ev: { key: string, ev: string, value: string, [string]: a
 			session_name = if type(p.session_name) == "string" and p.session_name ~= "" then p.session_name else nil,
 			pane_id = tonumber(p.pane_id),
 		})
-	elseif act == "bot_answer_item" then
-		if type(p.bot_ref) == "string" and tonumber(p.item_id) ~= nil then
-			if type(p.dismiss_key) == "string" and p.dismiss_key ~= "" then
-				dismissed_asks[p.dismiss_key] = true
-			end
-			if type(p.item_key) == "string" and p.item_key ~= "" then
-				pcall(function()
-					cx:remove_notification(p.item_key)
-				end)
-			end
-			bot_bridge.send({
-				type = "bot_answer_item",
-				bot_ref = p.bot_ref,
-				item_id = tonumber(p.item_id),
-				comment_id = if type(p.comment_id) == "string" and p.comment_id ~= "" then p.comment_id else nil,
-				answer_text = tostring(p.answer_text or ""),
-			})
-			sync_views(cx, true)
-		end
 	elseif act == "bot_reply_pane" then
 		local pid = tonumber(p.pane_id)
 		if pid and type(p.text) == "string" then
-			if type(p.dismiss_key) == "string" and p.dismiss_key ~= "" then
-				dismissed_asks[p.dismiss_key] = true
-			end
 			if type(p.item_key) == "string" and p.item_key ~= "" then
 				pcall(function()
 					cx:remove_notification(p.item_key)
@@ -1345,10 +1232,6 @@ tern.on("widget_action", function(ev: WidgetActionEvent, cx: WindowCx): boolean?
 	if not target then
 		return nil
 	end
-	if target.source_kind == "bot_item" and target.session_running == false then
-		open_overview(cx, { tab = "needs_you" })
-		return true
-	end
 	actions.focus_session_tab_pane(cx, target.session_id, target.tab_id, target.pane_id, after_action)
 	return true
 end)
@@ -1358,9 +1241,7 @@ tern.on("notification_action", function(ev: NotificationActionEvent, cx: WindowC
 		return
 	end
 	local item = if type(ev.id) == "string" then last_att_by_key[ev.id] else nil
-	if item and item.source_kind == "bot_item" and item.session_running == false then
-		open_overview(cx, { tab = "needs_you" })
-	elseif item and item.session_running == true and (item.pane_id or (type(item.session_id) == "number" and item.session_id > 0)) then
+	if item and (item.pane_id or (type(item.session_id) == "number" and item.session_id > 0)) then
 		actions.focus_session_tab_pane(cx, item.session_id, item.tab_id, item.pane_id, after_action)
 	elseif type(ev.pane) == "number" and ev.pane > 0 then
 		actions.focus_session_tab_pane(cx, nil, nil, ev.pane, after_action)
@@ -1561,9 +1442,6 @@ tern.on("unload", function(_cx: WindowCx?)
 	agy.cleanup()
 	bot_bridge.stop()
 	close_overview()
-	unmount_session_ask()
-	dismissed_asks = {}
-	pushed_asks = {}
 	notified_asks = {}
 	last_att_by_key = {}
 	if sidebar_mounted then

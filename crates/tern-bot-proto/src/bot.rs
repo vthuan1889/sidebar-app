@@ -324,6 +324,16 @@ pub struct BotChatSummary {
     pub last_answer: Option<String>,
     #[serde(default)]
     pub updated_at: i64,
+    #[serde(default)]
+    pub headless_state: Option<String>,
+    #[serde(default)]
+    pub headless_pid: Option<u32>,
+    #[serde(default)]
+    pub headless_started_at: Option<i64>,
+    #[serde(default)]
+    pub last_headless_at: Option<i64>,
+    #[serde(default)]
+    pub last_headless_error: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

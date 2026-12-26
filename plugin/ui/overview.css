@@ -249,6 +249,15 @@
 .ov-badge.run { background: var(--accent-tint, var(--fill-3)); color: var(--accent-ink, var(--t1)); }
 .ov-badge.wait { background: var(--warn-tint, var(--fill-3)); color: var(--warn-ink, var(--t1)); }
 .ov-badge.ok { background: var(--ok-tint, var(--fill-3)); color: var(--ok-ink, var(--t1)); }
+.ov-badge.bad { background: var(--bad-tint, var(--fill-3)); color: var(--bad-ink, #e05252); }
+
+.ov-sub-lbl {
+	font-size: 10px;
+	font-weight: 600;
+	letter-spacing: 0.05em;
+	color: var(--t3);
+	margin: 6px 0 4px;
+}
 
 .ov-dot {
 	width: 7px;
@@ -721,11 +730,6 @@
 .ov-att-tag.off {
 	background: var(--fill-3);
 	color: var(--t3);
-}
-
-.ov-att-tag.notif {
-	background: var(--accent-tint, var(--fill-3));
-	color: var(--accent-ink, var(--t1));
 }
 
 .ov-att-prompt {

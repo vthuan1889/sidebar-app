@@ -128,6 +128,12 @@ impl LocalEngine {
             if b.host_name == "local" && cur_host != "local" {
                 b.host_name = cur_host.clone();
             }
+            let bot_home = self.paths.bot_home(&b.slug);
+            for c in &mut b.chats {
+                if c.tern_pane_id.is_none() {
+                    crate::headless::inspect_and_heal_headless_chat(&self.db, &bot_home, c);
+                }
+            }
         }
         Ok(bots)
     }
@@ -318,13 +324,13 @@ impl LocalEngine {
             .db
             .get_bot_by_slug(slug)?
             .ok_or_else(|| format!("bot_not_found: '{slug}'"))?;
-        let eff_agent = overrides
+        let override_agent = overrides
             .agent
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&rec.agent);
+            .filter(|s| !s.is_empty());
         let mut chat = if new_chat {
+            let eff_new_agent = override_agent.unwrap_or(&rec.agent);
             let t = title
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or("New Task Chat");
@@ -337,7 +343,7 @@ impl LocalEngine {
                 &rec.id,
                 kind,
                 t,
-                eff_agent,
+                eff_new_agent,
                 Some(format!("bot:{}", rec.slug)),
             )?
         } else if let Some(cid) = chat_id {
@@ -347,6 +353,14 @@ impl LocalEngine {
         } else {
             self.db.ensure_home_chat(&rec)?
         };
+        let eff_agent = override_agent
+            .or_else(|| {
+                let ca = chat.agent.trim();
+                (!ca.is_empty()).then_some(ca)
+            })
+            .unwrap_or(&rec.agent)
+            .to_string();
+        let eff_agent = eff_agent.as_str();
 
         if chat.provider_session_id.is_none()
             && matches!(BotAgent::from_str_lossy(eff_agent), BotAgent::Omp | BotAgent::Claude)
@@ -407,6 +421,9 @@ impl LocalEngine {
             .clone()
             .unwrap_or_else(|| format!("bot:{}", rec.slug));
         let host = self.resolved_host(&rec);
+        let resolved_tab_title = tab_title.or_else(|| {
+            (chat.kind != "home" && !chat.title.trim().is_empty()).then(|| chat.title.clone())
+        });
 
         Ok(OpenChatPrepared {
             op: UiCommandOp::OpenBotChat {
@@ -422,10 +439,108 @@ impl LocalEngine {
                 initial_prompt: launch.initial_prompt,
                 existing_pane_id: chat.tern_pane_id,
                 focus,
-                tab_title,
+                tab_title: resolved_tab_title,
             },
             chat,
         })
+    }
+
+    pub fn prepare_promote_headless(
+        &self,
+        slug: &str,
+        chat_id: &str,
+        focus: bool,
+    ) -> Result<OpenChatPrepared, String> {
+        let rec = self
+            .db
+            .get_bot_by_slug(slug)?
+            .ok_or_else(|| format!("bot_not_found: '{slug}'"))?;
+        let chat = self
+            .db
+            .get_chat(chat_id)?
+            .ok_or_else(|| format!("chat_not_found: '{chat_id}'"))?;
+        if chat.bot_id != rec.id {
+            return Err(format!(
+                "chat_not_found: '{chat_id}' does not belong to '{slug}'"
+            ));
+        }
+        if chat.tern_pane_id.is_some() {
+            return self.prepare_open_chat_with_options(
+                slug,
+                Some(chat_id),
+                false,
+                &chat.kind,
+                Some(&chat.title),
+                None,
+                focus,
+                LaunchOverrides::default(),
+                Some(chat.title.clone()),
+            );
+        }
+        let home_dir = self.paths.bot_home(&rec.slug);
+        if let Some(lock) = crate::headless::read_lock_info(&home_dir, chat_id)
+            && crate::headless::is_pid_alive(lock.pid)
+        {
+            let _ = crate::headless::write_handoff_marker(&home_dir, chat_id);
+            let exe = crate::headless::resolve_tern_bot_exe()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_else(|| "tern-bot".to_string());
+            let mut env = std::collections::HashMap::new();
+            env.insert("TERN_BOT_ID".into(), rec.id.clone());
+            env.insert("TERN_BOT_SLUG".into(), rec.slug.clone());
+            env.insert("TERN_BOT_HOST".into(), self.resolved_host(&rec));
+            env.insert(
+                "TERN_BOT_HOME".into(),
+                home_dir.to_string_lossy().to_string(),
+            );
+            env.insert("TERN_BOT_CHAT_ID".into(), chat.id.clone());
+            env.insert(
+                "TERN_BOT_DATA_DIR".into(),
+                self.paths.root.to_string_lossy().to_string(),
+            );
+            let session_name = chat
+                .tern_session_name
+                .clone()
+                .unwrap_or_else(|| format!("bot:{}", rec.slug));
+            let host = self.resolved_host(&rec);
+            return Ok(OpenChatPrepared {
+                op: UiCommandOp::OpenBotChat {
+                    host,
+                    bot_slug: rec.slug.clone(),
+                    chat_id: chat.id.clone(),
+                    session_name,
+                    cwd: home_dir.to_string_lossy().to_string(),
+                    program: exe,
+                    args: vec![
+                        "--data-dir".into(),
+                        self.paths.root.to_string_lossy().to_string(),
+                        "headless-attach".into(),
+                        "--slug".into(),
+                        rec.slug.clone(),
+                        "--chat".into(),
+                        chat.id.clone(),
+                    ],
+                    env,
+                    use_tern_native_agent: false,
+                    initial_prompt: None,
+                    existing_pane_id: None,
+                    focus,
+                    tab_title: Some(chat.title.clone()),
+                },
+                chat,
+            });
+        }
+        self.prepare_open_chat_with_options(
+            slug,
+            Some(chat_id),
+            false,
+            &chat.kind,
+            Some(&chat.title),
+            None,
+            focus,
+            LaunchOverrides::default(),
+            Some(chat.title.clone()),
+        )
     }
 
     pub fn write_omp_swarm_config_overlay(
@@ -1320,6 +1435,19 @@ impl LocalEngine {
                 let pid = self.spawn_headless_turn(slug, chat_id, thread_key)?;
                 Ok(json!({ "ok": true, "started": true, "pid": pid }))
             }
+            "bots.prepare_promote_headless" => {
+                let slug = req_str(&params, "slug")?;
+                let chat_id = req_str(&params, "chat_id")?;
+                let focus = params.get("focus").and_then(Value::as_bool).unwrap_or(true);
+                let prepared = self.prepare_promote_headless(slug, chat_id, focus)?;
+                Ok(serde_json::to_value(prepared).unwrap_or_default())
+            }
+            "bots.stop_headless" => {
+                let slug = req_str(&params, "slug")?;
+                let chat_id = req_str(&params, "chat_id")?;
+                let stopped = crate::headless::stop_headless_chat(self, slug, chat_id)?;
+                Ok(json!({ "ok": true, "stopped": stopped }))
+            }
             "memory.list" => {
                 let slug = req_str(&params, "slug")?;
                 let rec = self
@@ -1655,10 +1783,9 @@ impl LocalEngine {
                     ""
                 };
                 let turn_body = format!(
-                    "Owner answered Needs You Work Item #{item_id} \"{}\":{ask_part}\nAnswer: {}\n{}\nInspect item details if needed: `{} item show {item_id}`.{unblocked_note}",
+                    "Owner answered Needs You Work Item #{item_id} \"{}\":{ask_part}\nAnswer: {}\nInspect item details if needed: `{} item show {item_id}`.{unblocked_note}",
                     item.title,
                     text.trim(),
-                    crate::preamble::REASK_GUIDANCE,
                     crate::preamble::CLI_BIN,
                 );
                 let answer_mail_id = if let Some(rec) = &owner_bot {
@@ -1696,40 +1823,6 @@ impl LocalEngine {
                     "replied_mail_ids": replied_mail_ids,
                     "skip_bot_nudge": skip_bot_nudge,
                 }))
-            }
-            "items.direct_session_reply" => {
-                let slug = req_str(&params, "slug")?.trim().to_string();
-                let pane_id = params
-                    .get("pane_id")
-                    .and_then(Value::as_u64)
-                    .ok_or_else(|| "invalid_params: missing numeric pane_id".to_string())?;
-                let min_age_ms = params
-                    .get("min_age_ms")
-                    .and_then(Value::as_i64)
-                    .unwrap_or(3_000);
-                let mut live_pane_ids: std::collections::HashSet<u64> = params
-                    .get("live_pane_ids")
-                    .and_then(Value::as_array)
-                    .map(|ids| ids.iter().filter_map(Value::as_u64).collect())
-                    .unwrap_or_default();
-                live_pane_ids.insert(pane_id);
-                let Some(bot) = self.db.get_bot_by_slug(&slug)? else {
-                    return Ok(json!({ "changed": [] }));
-                };
-                let matched_chat_id = self
-                    .db
-                    .list_chats(&bot.id, false)?
-                    .into_iter()
-                    .find(|c| c.tern_pane_id == Some(pane_id))
-                    .map(|c| c.id);
-                let changed = self.db.sync_needs_you_direct_session_reply(
-                    &bot.id,
-                    matched_chat_id.as_deref(),
-                    &live_pane_ids,
-                    pane_id,
-                    min_age_ms,
-                )?;
-                Ok(json!({ "changed": changed }))
             }
             "items.comment" => {
                 let item_id = params
@@ -2204,82 +2297,7 @@ impl LocalEngine {
                     .get("run_id")
                     .and_then(Value::as_str)
                     .map(ToString::to_string);
-                let mut item_id = params.get("item_id").and_then(Value::as_i64);
-                let mut escalated_item_id: Option<i64> = None;
-
-                if msg_type == "question"
-                    && params.get("escalate_item").and_then(Value::as_bool).unwrap_or(false)
-                {
-                    let target_bot = to
-                        .strip_prefix("bot:")
-                        .unwrap_or(&to)
-                        .split_once('/')
-                        .map(|(_, slug)| slug)
-                        .or_else(|| (!to.starts_with("dispatch:")).then_some(to.as_str()))
-                        .and_then(|slug| self.db.get_bot_by_slug(slug).ok().flatten())
-                        .or_else(|| self.db.list_bot_records().ok().and_then(|v| v.into_iter().next()));
-                    if let Some(bot) = target_bot {
-                        let opts: Vec<AskOption> = params
-                            .get("options")
-                            .and_then(Value::as_array)
-                            .map(|a| {
-                                a.iter()
-                                    .filter_map(Value::as_str)
-                                    .map(|s| AskOption {
-                                        label: s.trim().to_string(),
-                                        detail: None,
-                                    })
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        let initial_links = dispatch_id
-                            .as_ref()
-                            .map(|did| {
-                                vec![WorkItemLink {
-                                    kind: "dispatch".into(),
-                                    ref_value: did.clone(),
-                                    label: Some(from.clone()),
-                                }]
-                            })
-                            .unwrap_or_default();
-                        let created_item = self.db.add_item(NewItemInput {
-                            bot_id: bot.id,
-                            origin_chat_id: bot.home_chat_id,
-                            title: if subject.is_empty() {
-                                format!("Worker Question ({from})")
-                            } else {
-                                subject.clone()
-                            },
-                            description: Some(body.to_string()),
-                            done_means: None,
-                            status: WorkItemStatus::NeedsYou,
-                            links: initial_links,
-                        })?;
-                        let updated = self.db.update_item(UpdateItemInput {
-                            item_id: created_item.id,
-                            expected_version: Some(created_item.version),
-                            origin_chat_id: None,
-                            title: None,
-                            description: None,
-                            done_means: None,
-                            status: Some(WorkItemStatus::NeedsYou),
-                            wait_note: None,
-                            comment_body: Some(body.to_string()),
-                            ask: Some(NeedsYouAsk {
-                                comment_id: String::new(),
-                                context: format!("From {from}"),
-                                question: body.to_string(),
-                                options: opts,
-                                recommended: Some(1),
-                                multi: false,
-                            }),
-                            force: false,
-                            reason: None,
-                        })?;
-                        item_id = Some(updated.id);
-                        escalated_item_id = Some(updated.id);
-                    }
-                }
+                let item_id = params.get("item_id").and_then(Value::as_i64);
 
                 let reply_to_id = params
                     .get("reply_to_id")
@@ -2331,16 +2349,6 @@ impl LocalEngine {
                         && self.db.get_bot_by_slug(t_slug).ok().flatten().is_some()
                     {
                         let _ = crate::headless::write_mail_file(&self.paths.bot_home(t_slug), &mail);
-                    }
-                }
-                if let Some(eid) = escalated_item_id {
-                    let _ = self.db.add_item_link(eid, "mail", &mail.id, Some(&from));
-                    if let Some(did) = &mail.dispatch_id {
-                        let _ = self.db.update_dispatch_progress(
-                            did,
-                            Some("waiting_reply"),
-                            Some("Waiting for Needs You answer"),
-                        );
                     }
                 }
                 Ok(json!({ "mail": mail }))

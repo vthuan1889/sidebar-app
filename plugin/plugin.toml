@@ -10,7 +10,6 @@ styles = [
   "styles/shell_layout.css",
   "ui/sidebar.css",
   "ui/overview.css",
-  "ui/session_ask.css",
 ]
 
 [ui.sidebar]
@@ -45,12 +44,6 @@ modules = [
   "ui/ov_auto_ui.luau",
   "ui/ov_bots.luau",
   "ui/ov_automations.luau",
-]
-
-[ui.sessionask]
-entry = "ui/session_ask.luau"
-modules = [
-  "ui/ui_shared.luau",
 ]
 
 [[lenses]]

@@ -1,6 +1,6 @@
 ---
 name: tern-bot
-description: Use the `tern-bot` CLI to operate Tern bots — discover bots/hosts, manage Work Items and Needs You decisions, mail workers, post in group chats, schedule automations, inspect fleet panes, and sync skills. Load whenever a task involves coordinating bots, work items, or Tern host state.
+description: Use the `tern-bot` CLI to operate Tern bots — discover bots/hosts, manage Work Items, mail workers, post in group chats, schedule automations, inspect fleet panes, and sync skills. Load whenever a task involves coordinating bots, work items, or Tern host state.
 ---
 
 # tern-bot CLI
@@ -28,7 +28,7 @@ tern-bot host ls --json             # remote hosts (enabled, online, transport)
 - **Worker completion:** always finish worker tasks with `tern-bot mail done --dispatch-id <id> --outcome succeeded|failed --body '...'` — this settles the dispatch and automatically wakes an open orchestrator pane (or queues if busy).
 - **Lightweight status & run details:** `tern-bot status --json` hits lightweight `hub.status` (~140 B); live snapshots omit heavy `task.spec`, `result_summary`, and `dispatches`, so use `tern-bot run show <id> --json` whenever you need full task specs or dispatch history.
 
-## Work Items & Needs You
+## Work Items
 
 ```sh
 tern-bot item list --bot <bot> --json          # open items for a bot (--all includes closed)
@@ -37,17 +37,8 @@ tern-bot item add --bot <bot> --title '...' --description '...' --done-means '..
 tern-bot item comment <id> --text '...'
 tern-bot item set <id> --status <status> --note '...'   # e.g. in_progress, waiting
 tern-bot item reassign <id> --to <bot|owner> --note '...'
-tern-bot item answer <id> --text '...'                  # owner answer for needs_you
 tern-bot item done <id> --reason '...'                  # refuses if worker/wait active unless --force
 tern-bot item cancel <id> --reason '...'
-```
-
-Ask the owner a decision:
-
-```sh
-tern-bot item set <id> --status needs_you \
-  --comment 'context' --ask 'question' \
-  --option 'choice A' --option 'choice B' --recommended 1
 ```
 
 Wait on something external (CI, deploy, reply): set `--status waiting --note '<what it waits on>'` and link a wake-up so the item isn't auto-closed after 3 days:
@@ -64,7 +55,7 @@ tern-bot auto add --bot <bot> --name '<name>' --in <duration> --item <id> --prom
 tern-bot mail check --to <bot|dispatch:id> --wait --timeout-ms 30000 --json  # event-driven Condvar long-poll
 tern-bot mail send --to <bot:<host>/<slug>|dispatch:id> --from <from> (--body '...' | --body-file -|<path>) [--subject '...'] [--item <id>|--thread <key>] [--wake-mode auto|gui|headless] [--nudge]
 tern-bot mail read <mail-id> [--host <host>] [--json]                        # read exact UTF-8 body of pointer mail
-tern-bot mail ask --to <bot> --question '...' [--options 'a,b'] [--thread <key>] [--nudge] [--timeout-ms 600000] [--escalate-item]
+tern-bot mail ask --to <bot> --question '...' [--options 'a,b'] [--thread <key>] [--nudge] [--timeout-ms 600000]
 tern-bot mail reply <mail-id> (--body '...' | --body-file -|<path>) [--nudge] [--wake-mode auto|gui|headless]
 tern-bot mail done --dispatch-id <id> --body '...' [--outcome succeeded|failed] [--files '...']  # settles & wakes open orchestrator
 ```
@@ -141,6 +132,6 @@ tern-bot worker release <dispatch-id> [--delete-branch]
 
 - Every mutation returns JSON with ok/error when `--json` is set; check it.
 - Pass flag values in single quotes so the shell doesn't expand `$()` or backticks.
-- Don't close an item with `--force` unless explicitly told; prefer `waiting` with a linked `auto add`, or `needs_you`.
+- Don't close an item with `--force` unless explicitly told; prefer `waiting` with a linked `auto add`; when you need owner input, ask directly in chat.
 - Never write `while`/`sleep` polling loops around `mail check`; use `--wait` or `mail ask`.
 - Never store secrets/tokens in skills or `MEMORY.md`.

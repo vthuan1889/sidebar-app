@@ -46,24 +46,6 @@
 	min-height: 0;
 }
 
-/* Non-blocking floating in-session waiting-reply prompt wrapper (works cleanly
-   for either statusbar.widget or overlay.modal mount slots). */
-.plugin-mount[data-plugin="sidebar-app"][data-mount="sessionask"],
-.plugin-mount[data-plugin="sidebar-app"][data-mount="sessionask"] > .plugin-ui {
-	pointer-events: none;
-	background: transparent;
-	border: 0;
-	padding: 0;
-	margin: 0;
-	overflow: visible;
-}
-
-.plugin-mount[data-plugin="sidebar-app"][data-slot="overlay.modal"][data-mount="sessionask"] {
-	position: fixed;
-	inset: 0;
-	z-index: 62;
-}
-
 /* Detached Pop-out Kanban OS window: expand #sidebar full-bleed strictly in
    the pop-out window via :has(), sitting at z-index 65 (above #panel/10,
    #tn-band/11, #tabbar/30, #widgetbar/30, and strictly below .csd-ctl/70). */

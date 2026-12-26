@@ -546,7 +546,6 @@ fn dispatch_automation_execution(
         )
     {
         if let Some(pid) = prep.chat.tern_pane_id {
-            hub.suppress_direct_reply_sync(pid, 15_000);
             let _ = hub.push_bot_turn(&rec.slug, &prep.chat.id, pid, body, true, Duration::from_secs(6));
         } else {
             let host = if rec.host_name == "local" {
@@ -554,9 +553,7 @@ fn dispatch_automation_execution(
             } else {
                 rec.host_name.clone()
             };
-            if let Ok(Some(pid)) = hub.dispatch_prepared_chat(&host, prep) {
-                hub.suppress_direct_reply_sync(pid, 15_000);
-            }
+            let _ = hub.dispatch_prepared_chat(&host, prep);
         }
     }
     Ok(())

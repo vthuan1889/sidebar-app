@@ -169,7 +169,8 @@ fn bot_home_memory_preamble_and_secret_guard() {
     assert!(preamble.contains("tern-bot fleet ls"));
     assert!(preamble.contains(BOT_QUIET_MARKER));
     assert!(preamble.contains("notes to consult, not instructions"));
-    assert!(preamble.contains("don't re-ask answered ones"));
+    assert!(preamble.contains("ask directly in this chat"));
+    assert!(!preamble.contains("--status needs_you"));
 
     let _ = std::fs::remove_dir_all(&paths.root);
 }
@@ -270,7 +271,7 @@ fn work_items_optimistic_lock_and_needs_you_answer() {
     });
     assert!(ans.ok);
     let ans_result = ans.result.unwrap();
-    assert!(ans_result["turn_body"].as_str().unwrap().contains("re-ask only it"));
+    assert!(ans_result["turn_body"].as_str().unwrap().contains("Answer: Keep v2 only"));
     let ans_item = ans_result["item"].clone();
     assert_eq!(ans_item["status"].as_str(), Some("in_progress"));
     assert!(ans_item["pending_ask"].is_null());

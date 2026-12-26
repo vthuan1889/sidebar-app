@@ -80,7 +80,7 @@ pub fn find_template(id: Option<&str>) -> BotTemplate {
             id: "orchestrator",
             role: BotRole::Orchestrator,
             default_purpose: "Điều phối đa tác vụ xuyên các Tern sessions và remote hosts, chia nhỏ việc cho workers cô lập và tổng hợp kết quả.",
-            how_i_work: "- Kiểm tra các session, tab và agent đang chạy trước khi tạo thêm việc (`tern-bot fleet ls`).\n- Chia tác vụ lớn thành Task DAG, giao việc song song vào các git worktree trên local hoặc remote hosts.\n- Theo dõi tiến độ qua Work Items, hỏi người dùng qua `Needs You` khi có quyết định quan trọng.",
+            how_i_work: "- Kiểm tra các session, tab và agent đang chạy trước khi tạo thêm việc (`tern-bot fleet ls`).\n- Chia tác vụ lớn thành Task DAG, giao việc song song vào các git worktree trên local hoặc remote hosts.\n- Theo dõi tiến độ qua Work Items khi cần, hỏi người dùng trực tiếp trong chat khi có quyết định quan trọng.",
             never_rules: "- Không tự sửa code trực tiếp trong thư mục Bot Home.\n- Không mở trùng worker cho công việc đang chạy sẵn.\n- Không lưu token, mật khẩu hoặc bí mật vào MEMORY.md.",
         },
         "coder" => BotTemplate {

@@ -1,14 +1,18 @@
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-use serde_json::Value;
-use tern_bot_proto::{BotAgent, MailMessageSummary};
+use chrono::Local;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tern_bot_proto::{BotAgent, BotChatSummary, MailMessageSummary, UiCommandOp};
 
 use crate::adapters::{AgentLaunchSpec, LaunchOverrides, build_headless_launch_spec};
+use crate::db::Db;
 use crate::engine::LocalEngine;
 use crate::paths::{Paths, atomic_write_text, now_unix_ms};
 use crate::preamble::materialize_preamble;
@@ -22,6 +26,25 @@ pub const INLINE_COALESCED_MAX_BYTES: usize = 600;
 pub const MAX_POINTER_BYTES: usize = 220;
 const MAX_MAIL_FILES: usize = 200;
 const MAX_MAIL_FILE_AGE_SECS: u64 = 7 * 24 * 60 * 60;
+const MAX_HEADLESS_LOG_FILES: usize = 50;
+const MAX_HEADLESS_LOG_AGE_SECS: u64 = 7 * 24 * 60 * 60;
+const MAX_HEADLESS_LOG_BYTES: u64 = 512 * 1024;
+const MAX_CAPTURE_BYTES: usize = 2 * 1024 * 1024;
+const STALE_CRASH_ERROR: &str = "Tiến trình headless đã thoát bất thường";
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HeadlessLockInfo {
+    pub pid: u32,
+    #[serde(default)]
+    pub child_pid: Option<u32>,
+    pub started_at: i64,
+    #[serde(default)]
+    pub agent: String,
+    #[serde(default)]
+    pub thread_key: String,
+}
+
+static ATTACH_INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Debug)]
 pub struct HeadlessExecOutput {
@@ -565,6 +588,299 @@ pub fn spawn_detached_headless_turn(
     Ok(child.id())
 }
 
+pub fn headless_dir(bot_home: &Path) -> PathBuf {
+    bot_home.join("runtime").join("headless")
+}
+
+pub fn headless_lock_path(bot_home: &Path, chat_id: &str) -> PathBuf {
+    headless_dir(bot_home).join(format!("{chat_id}.lock"))
+}
+
+pub fn headless_log_path(bot_home: &Path, chat_id: &str) -> PathBuf {
+    headless_dir(bot_home).join(format!("{chat_id}.log"))
+}
+
+pub fn headless_handoff_path(bot_home: &Path, chat_id: &str) -> PathBuf {
+    headless_dir(bot_home).join(format!("{chat_id}.handoff"))
+}
+
+pub fn write_handoff_marker(bot_home: &Path, chat_id: &str) -> Result<PathBuf, String> {
+    let dir = headless_dir(bot_home);
+    fs::create_dir_all(&dir).map_err(|e| format!("create runtime/headless dir failed: {e}"))?;
+    let path = headless_handoff_path(bot_home, chat_id);
+    atomic_write_text(&path, &format!("{}\n", now_unix_ms()), false)
+        .map_err(|e| format!("write handoff marker failed: {e}"))?;
+    Ok(path)
+}
+
+pub fn has_handoff_marker(bot_home: &Path, chat_id: &str) -> bool {
+    headless_handoff_path(bot_home, chat_id).is_file()
+}
+
+pub fn clear_handoff_marker(bot_home: &Path, chat_id: &str) {
+    let _ = fs::remove_file(headless_handoff_path(bot_home, chat_id));
+}
+
+pub fn read_lock_info(bot_home: &Path, chat_id: &str) -> Option<HeadlessLockInfo> {
+    let raw = fs::read_to_string(headless_lock_path(bot_home, chat_id)).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(info) = serde_json::from_str::<HeadlessLockInfo>(trimmed) {
+        return Some(info);
+    }
+    // Backward compatibility with legacy `<pid>:<started_ms>` lockfiles.
+    let (pid_s, ts_s) = trimmed.split_once(':')?;
+    let pid = pid_s.trim().parse::<u32>().ok()?;
+    let started_at = ts_s.trim().parse::<i64>().unwrap_or(0);
+    Some(HeadlessLockInfo {
+        pid,
+        child_pid: None,
+        started_at,
+        agent: String::new(),
+        thread_key: String::new(),
+    })
+}
+
+fn write_lock_info(path: &Path, info: &HeadlessLockInfo) -> Result<(), String> {
+    let encoded = serde_json::to_string(info).map_err(|e| format!("encode lock info: {e}"))?;
+    atomic_write_text(path, &format!("{encoded}\n"), false)
+        .map_err(|e| format!("write lock info failed: {e}"))
+}
+
+#[cfg(windows)]
+pub fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const STILL_ACTIVE: u32 = 259;
+    const ERROR_ACCESS_DENIED: u32 = 5;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenProcess(access: u32, inherit_handle: i32, process_id: u32) -> *mut core::ffi::c_void;
+        fn GetExitCodeProcess(process: *mut core::ffi::c_void, exit_code: *mut u32) -> i32;
+        fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
+        fn GetLastError() -> u32;
+    }
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return GetLastError() == ERROR_ACCESS_DENIED;
+        }
+        let mut exit_code: u32 = 0;
+        let ok = GetExitCodeProcess(handle, &mut exit_code);
+        CloseHandle(handle);
+        ok != 0 && exit_code == STILL_ACTIVE
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    let Some(close_idx) = stat.rfind(')') else {
+        return true;
+    };
+    let state = stat[close_idx + 1..]
+        .trim_start()
+        .chars()
+        .next()
+        .unwrap_or('R');
+    state != 'Z' && state != 'X'
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+pub fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+pub fn terminate_pid(pid: u32) {
+    if pid == 0 || pid == std::process::id() {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    }
+    #[cfg(unix)]
+    {
+        let _ = Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+pub fn notify_local_daemon(paths: &Paths) {
+    if cfg!(test) || std::env::var_os("TERN_BOT_SKIP_DAEMON_NOTIFY").is_some() {
+        return;
+    }
+    let _ = crate::daemon::call_daemon_rpc_with_timeout(
+        paths,
+        "hub.notify_headless_change",
+        json!({}),
+        Duration::from_millis(300),
+    );
+}
+
+fn prune_headless_logs(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(SystemTime, PathBuf)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            if p.extension().and_then(|s| s.to_str()) != Some("log") {
+                return None;
+            }
+            let stem = p.file_stem()?.to_str()?;
+            if dir.join(format!("{stem}.lock")).exists() {
+                return None;
+            }
+            let modified = e.metadata().ok()?.modified().ok()?;
+            Some((modified, p))
+        })
+        .collect();
+    let cutoff = SystemTime::now().checked_sub(Duration::from_secs(MAX_HEADLESS_LOG_AGE_SECS));
+    if let Some(cut) = cutoff {
+        files.retain(|(mtime, p)| {
+            if *mtime < cut {
+                let _ = fs::remove_file(p);
+                false
+            } else {
+                true
+            }
+        });
+    }
+    if files.len() > MAX_HEADLESS_LOG_FILES {
+        files.sort_by_key(|(mtime, _)| *mtime);
+        let drop_n = files.len() - MAX_HEADLESS_LOG_FILES;
+        for (_, p) in files.into_iter().take(drop_n) {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
+fn append_log_line(log_file: &Arc<Mutex<fs::File>>, line: &str) {
+    if let Ok(mut f) = log_file.lock() {
+        let _ = writeln!(f, "{line}");
+        let _ = f.flush();
+    }
+}
+
+fn prepare_log_file_for_turn(
+    bot_home: &Path,
+    chat_id: &str,
+    turn_num: u32,
+    agent: &str,
+    thread_key: &str,
+    prompt: &str,
+) -> Option<Arc<Mutex<fs::File>>> {
+    let dir = headless_dir(bot_home);
+    let _ = fs::create_dir_all(&dir);
+    prune_headless_logs(&dir);
+    let log_path = headless_log_path(bot_home, chat_id);
+    let truncate = fs::metadata(&log_path)
+        .map(|m| m.len() > MAX_HEADLESS_LOG_BYTES)
+        .unwrap_or(false);
+    let mut opts = OpenOptions::new();
+    opts.create(true).write(true);
+    if truncate {
+        opts.truncate(true);
+    } else {
+        opts.append(true);
+    }
+    let mut f = opts.open(&log_path).ok()?;
+    let now_tag = Local::now().format("%H:%M:%S");
+    let _ = writeln!(
+        f,
+        "\n=== Turn #{turn_num} · {agent} · {thread_key} · {now_tag} ==="
+    );
+    let preview = truncate_chars(&prompt.replace(['\r', '\n'], " "), 180);
+    if !preview.is_empty() {
+        let _ = writeln!(f, "→ {preview}");
+    }
+    let _ = f.flush();
+    Some(Arc::new(Mutex::new(f)))
+}
+
+fn format_headless_stream_line(_agent: &BotAgent, raw_line: &str) -> Option<String> {
+    let trimmed = raw_line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if !trimmed.starts_with('{') {
+        return Some(truncate_chars(trimmed, 400));
+    }
+    let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+        return Some(truncate_chars(trimmed, 400));
+    };
+    let ev_type = val
+        .get("type")
+        .or_else(|| val.get("event"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    // Surface tool invocations cleanly across JSONL agent streams.
+    if let Some(tool_name) = val
+        .get("tool")
+        .or_else(|| val.get("tool_name"))
+        .or_else(|| val.get("name"))
+        .and_then(Value::as_str)
+        .filter(|_| ev_type.contains("tool") || val.get("tool").is_some() || val.get("tool_name").is_some())
+    {
+        return Some(format!("[tool] {tool_name}"));
+    }
+    if let Some(item) = val.get("item").and_then(Value::as_object) {
+        let itype = item.get("type").and_then(Value::as_str).unwrap_or("");
+        if itype == "command_execution"
+            && let Some(cmd) = item.get("command").and_then(Value::as_str)
+        {
+            return Some(format!("[cmd] {}", truncate_chars(cmd, 240)));
+        }
+        if let Some(t) = find_text_in_value(&Value::Object(item.clone())) {
+            return Some(truncate_chars(&t.replace(['\r', '\n'], " "), 400));
+        }
+    }
+    if let Some(text) = find_text_in_value(&val) {
+        return Some(truncate_chars(&text.replace(['\r', '\n'], " "), 400));
+    }
+    if let Some(sid) = find_session_id_in_value(&val) {
+        return Some(format!("[session] {sid}"));
+    }
+    if matches!(
+        ev_type,
+        "thread.started" | "turn.started" | "turn.completed" | "session" | "done" | "error"
+    ) {
+        return Some(format!("[{ev_type}]"));
+    }
+    None
+}
+
 struct ChatLockGuard {
     path: PathBuf,
 }
@@ -575,10 +891,23 @@ impl Drop for ChatLockGuard {
     }
 }
 
-fn acquire_chat_lock(bot_home: &Path, chat_id: &str, stale_after: Duration) -> Result<Option<ChatLockGuard>, String> {
-    let dir = bot_home.join("runtime").join("headless");
+struct HeadlessStreamContext {
+    log_file: Arc<Mutex<fs::File>>,
+    lock_path: PathBuf,
+    lock_info: Arc<Mutex<HeadlessLockInfo>>,
+    agent: BotAgent,
+    on_session_id: Option<Arc<dyn Fn(&str) + Send + Sync>>,
+}
+
+fn acquire_chat_lock(
+    bot_home: &Path,
+    chat_id: &str,
+    info: &HeadlessLockInfo,
+    stale_after: Duration,
+) -> Result<Option<(ChatLockGuard, PathBuf)>, String> {
+    let dir = headless_dir(bot_home);
     fs::create_dir_all(&dir).map_err(|e| format!("create runtime/headless dir failed: {e}"))?;
-    let lock_path = dir.join(format!("{chat_id}.lock"));
+    let lock_path = headless_lock_path(bot_home, chat_id);
     for attempt in 0..2 {
         match OpenOptions::new()
             .write(true)
@@ -586,17 +915,24 @@ fn acquire_chat_lock(bot_home: &Path, chat_id: &str, stale_after: Duration) -> R
             .open(&lock_path)
         {
             Ok(mut f) => {
-                let _ = writeln!(f, "{}:{}", std::process::id(), now_unix_ms());
-                return Ok(Some(ChatLockGuard { path: lock_path }));
+                let encoded = serde_json::to_string(info)
+                    .map_err(|e| format!("encode lock info: {e}"))?;
+                let _ = writeln!(f, "{encoded}");
+                return Ok(Some((ChatLockGuard { path: lock_path.clone() }, lock_path)));
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                if attempt == 0
-                    && let Ok(meta) = fs::metadata(&lock_path)
-                    && let Ok(modified) = meta.modified()
-                    && modified.elapsed().unwrap_or_default() > stale_after
-                {
-                    let _ = fs::remove_file(&lock_path);
-                    continue;
+                if attempt == 0 {
+                    let dead_pid = read_lock_info(bot_home, chat_id)
+                        .is_some_and(|existing| !is_pid_alive(existing.pid));
+                    let expired = fs::metadata(&lock_path)
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|mt| mt.elapsed().ok())
+                        .is_some_and(|el| el > stale_after);
+                    if dead_pid || expired {
+                        let _ = fs::remove_file(&lock_path);
+                        continue;
+                    }
                 }
                 return Ok(None);
             }
@@ -606,7 +942,27 @@ fn acquire_chat_lock(bot_home: &Path, chat_id: &str, stale_after: Duration) -> R
     Ok(None)
 }
 
-fn exec_agent_with_timeout(spec: &AgentLaunchSpec, timeout: Duration) -> Result<HeadlessExecOutput, String> {
+fn push_capped(buf: &mut String, chunk: &str) {
+    if buf.len() >= MAX_CAPTURE_BYTES {
+        return;
+    }
+    let remain = MAX_CAPTURE_BYTES - buf.len();
+    if chunk.len() <= remain {
+        buf.push_str(chunk);
+    } else {
+        let mut end = remain;
+        while end > 0 && !chunk.is_char_boundary(end) {
+            end -= 1;
+        }
+        buf.push_str(&chunk[..end]);
+    }
+}
+
+fn exec_agent_with_timeout(
+    spec: &AgentLaunchSpec,
+    timeout: Duration,
+    stream_ctx: Option<&HeadlessStreamContext>,
+) -> Result<HeadlessExecOutput, String> {
     let mut cmd = Command::new(&spec.program);
     cmd.args(&spec.args)
         .current_dir(&spec.cwd)
@@ -623,21 +979,70 @@ fn exec_agent_with_timeout(spec: &AgentLaunchSpec, timeout: Duration) -> Result<
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("spawn headless agent '{}' failed: {e}", spec.program))?;
+    if let Some(ctx) = stream_ctx
+        && let Ok(mut li) = ctx.lock_info.lock()
+    {
+        li.child_pid = Some(child.id());
+        let _ = write_lock_info(&ctx.lock_path, &li);
+    }
+
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
+    let out_log = stream_ctx.map(|c| Arc::clone(&c.log_file));
+    let out_agent = stream_ctx.map(|c| c.agent.clone());
+    let out_sid_cb = stream_ctx.and_then(|c| c.on_session_id.clone());
     let out_thread = std::thread::spawn(move || {
-        use std::io::Read;
         let mut buf = String::new();
-        if let Some(mut r) = stdout_pipe {
-            let _ = r.read_to_string(&mut buf);
+        let mut sid_emitted = false;
+        if let Some(pipe) = stdout_pipe {
+            let mut reader = BufReader::new(pipe);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        push_capped(&mut buf, &line);
+                        if !sid_emitted
+                            && let (Some(cb), Some(ag)) = (&out_sid_cb, &out_agent)
+                            && let Some(sid) = extract_provider_session_id(ag, &line)
+                        {
+                            sid_emitted = true;
+                            cb(&sid);
+                        }
+                        if let (Some(lf), Some(ag)) = (&out_log, &out_agent)
+                            && let Some(fmt) = format_headless_stream_line(ag, &line)
+                        {
+                            append_log_line(lf, &fmt);
+                        }
+                    }
+                }
+            }
         }
         buf
     });
+
+    let err_log = stream_ctx.map(|c| Arc::clone(&c.log_file));
     let err_thread = std::thread::spawn(move || {
-        use std::io::Read;
         let mut buf = String::new();
-        if let Some(mut r) = stderr_pipe {
-            let _ = r.read_to_string(&mut buf);
+        if let Some(pipe) = stderr_pipe {
+            let mut reader = BufReader::new(pipe);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        push_capped(&mut buf, &line);
+                        let trimmed = line.trim();
+                        if !trimmed.is_empty()
+                            && let Some(lf) = &err_log
+                        {
+                            append_log_line(lf, &format!("[stderr] {}", truncate_chars(trimmed, 400)));
+                        }
+                    }
+                }
+            }
         }
         buf
     });
@@ -652,6 +1057,12 @@ fn exec_agent_with_timeout(spec: &AgentLaunchSpec, timeout: Duration) -> Result<
                     let _ = child.wait();
                     let _ = out_thread.join();
                     let _ = err_thread.join();
+                    if let Some(ctx) = stream_ctx
+                        && let Ok(mut li) = ctx.lock_info.lock()
+                    {
+                        li.child_pid = None;
+                        let _ = write_lock_info(&ctx.lock_path, &li);
+                    }
                     return Err(format!(
                         "headless_timeout: agent '{}' exceeded {}s",
                         spec.program,
@@ -660,9 +1071,23 @@ fn exec_agent_with_timeout(spec: &AgentLaunchSpec, timeout: Duration) -> Result<
                 }
                 std::thread::sleep(Duration::from_millis(100));
             }
-            Err(e) => return Err(format!("wait headless agent failed: {e}")),
+            Err(e) => {
+                if let Some(ctx) = stream_ctx
+                    && let Ok(mut li) = ctx.lock_info.lock()
+                {
+                    li.child_pid = None;
+                    let _ = write_lock_info(&ctx.lock_path, &li);
+                }
+                return Err(format!("wait headless agent failed: {e}"));
+            }
         }
     };
+    if let Some(ctx) = stream_ctx
+        && let Ok(mut li) = ctx.lock_info.lock()
+    {
+        li.child_pid = None;
+        let _ = write_lock_info(&ctx.lock_path, &li);
+    }
     let stdout = out_thread.join().unwrap_or_default();
     let stderr = err_thread.join().unwrap_or_default();
     Ok(HeadlessExecOutput {
@@ -670,6 +1095,404 @@ fn exec_agent_with_timeout(spec: &AgentLaunchSpec, timeout: Duration) -> Result<
         stdout,
         stderr,
     })
+}
+
+pub fn inspect_and_heal_headless_chat(
+    db: &Db,
+    bot_home: &Path,
+    chat: &mut BotChatSummary,
+) {
+    if chat.tern_pane_id.is_some() {
+        chat.headless_pid = None;
+        chat.headless_started_at = None;
+        return;
+    }
+    match read_lock_info(bot_home, &chat.id) {
+        Some(lock) if is_pid_alive(lock.pid) => {
+            chat.status = "working".into();
+            chat.headless_pid = Some(lock.pid);
+            chat.headless_started_at = Some(lock.started_at);
+            chat.headless_state = Some(
+                if has_handoff_marker(bot_home, &chat.id) {
+                    "handoff"
+                } else {
+                    "running"
+                }
+                .into(),
+            );
+            if chat.last_headless_at.is_none() {
+                chat.last_headless_at = Some(lock.started_at);
+            }
+        }
+        Some(_) => {
+            let _ = fs::remove_file(headless_lock_path(bot_home, &chat.id));
+            clear_handoff_marker(bot_home, &chat.id);
+            let _ = db.mark_headless_finished(&chat.id, "failed", Some(STALE_CRASH_ERROR), None);
+            chat.status = "open".into();
+            chat.headless_state = Some("failed".into());
+            chat.last_headless_error = Some(STALE_CRASH_ERROR.into());
+            chat.headless_pid = None;
+            chat.headless_started_at = None;
+        }
+        None => {
+            if chat.status == "working"
+                || matches!(chat.headless_state.as_deref(), Some("running" | "handoff"))
+            {
+                clear_handoff_marker(bot_home, &chat.id);
+                let _ = db.mark_headless_finished(&chat.id, "failed", Some(STALE_CRASH_ERROR), None);
+                chat.status = "open".into();
+                chat.headless_state = Some("failed".into());
+                chat.last_headless_error = Some(STALE_CRASH_ERROR.into());
+            }
+            chat.headless_pid = None;
+            chat.headless_started_at = None;
+        }
+    }
+}
+
+pub fn stop_headless_chat(
+    engine: &LocalEngine,
+    slug: &str,
+    chat_id: &str,
+) -> Result<bool, String> {
+    let bot = engine
+        .db
+        .get_bot_by_slug(slug)?
+        .ok_or_else(|| format!("bot_not_found: '{slug}'"))?;
+    let chat = engine
+        .db
+        .get_chat(chat_id)?
+        .ok_or_else(|| format!("chat_not_found: '{chat_id}'"))?;
+    if chat.bot_id != bot.id {
+        return Err(format!("chat_not_found: '{chat_id}' does not belong to '{slug}'"));
+    }
+    let bot_home = engine.paths.bot_home(&bot.slug);
+    let lock_opt = read_lock_info(&bot_home, chat_id);
+    let mut was_running = false;
+    if let Some(lock) = lock_opt {
+        if let Some(cpid) = lock.child_pid
+            && is_pid_alive(cpid)
+        {
+            was_running = true;
+            terminate_pid(cpid);
+        }
+        if is_pid_alive(lock.pid) {
+            was_running = true;
+            terminate_pid(lock.pid);
+        }
+        if was_running {
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        let _ = fs::remove_file(headless_lock_path(&bot_home, chat_id));
+    }
+    clear_handoff_marker(&bot_home, chat_id);
+    engine
+        .db
+        .mark_headless_finished(chat_id, "stopped", None, None)?;
+    notify_local_daemon(&engine.paths);
+    Ok(was_running)
+}
+
+#[cfg(windows)]
+fn install_ctrl_c_handler() {
+    unsafe extern "system" fn handler(_ctrl_type: u32) -> i32 {
+        ATTACH_INTERRUPTED.store(true, Ordering::SeqCst);
+        1
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetConsoleCtrlHandler(
+            handler: Option<unsafe extern "system" fn(u32) -> i32>,
+            add: i32,
+        ) -> i32;
+    }
+    unsafe {
+        let _ = SetConsoleCtrlHandler(Some(handler), 1);
+    }
+}
+
+#[cfg(unix)]
+fn install_ctrl_c_handler() {
+    extern "C" fn handler(_sig: i32) {
+        ATTACH_INTERRUPTED.store(true, Ordering::SeqCst);
+    }
+    unsafe extern "C" {
+        fn signal(signum: i32, handler: usize) -> usize;
+    }
+    const SIGINT: i32 = 2;
+    unsafe {
+        let _ = signal(SIGINT, handler as *const () as usize);
+    }
+}
+
+#[cfg(windows)]
+fn resolve_windows_program(program: &str) -> PathBuf {
+    let p = Path::new(program);
+    if p.is_file() {
+        return p.to_path_buf();
+    }
+    let has_ext = p.extension().is_some();
+    let pathext_raw =
+        std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string());
+    let exts: Vec<String> = if has_ext {
+        vec![String::new()]
+    } else {
+        pathext_raw
+            .split(';')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .collect()
+    };
+    if p.components().count() > 1 {
+        for ext in &exts {
+            let cand = PathBuf::from(format!("{program}{ext}"));
+            if cand.is_file() {
+                return cand;
+            }
+        }
+        return p.to_path_buf();
+    }
+    if let Ok(path_env) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_env) {
+            for ext in &exts {
+                let cand = dir.join(format!("{program}{ext}"));
+                if cand.is_file() {
+                    return cand;
+                }
+            }
+        }
+    }
+    p.to_path_buf()
+}
+
+fn flush_log_tail(log_path: &Path, offset: &mut u64, heartbeat_shown: &mut bool) {
+    let Ok(mut f) = fs::File::open(log_path) else {
+        return;
+    };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    if len < *offset {
+        *offset = 0;
+    }
+    if len == *offset {
+        return;
+    }
+    if f.seek(SeekFrom::Start(*offset)).is_err() {
+        return;
+    }
+    let mut chunk = Vec::new();
+    if f.read_to_end(&mut chunk).is_ok() && !chunk.is_empty() {
+        *offset += chunk.len() as u64;
+        if *heartbeat_shown {
+            let _ = write!(std::io::stderr(), "\r\x1b[K");
+            let _ = std::io::stderr().flush();
+            *heartbeat_shown = false;
+        }
+        let _ = std::io::stdout().write_all(&chunk);
+        let _ = std::io::stdout().flush();
+    }
+}
+
+pub fn run_headless_attach(
+    engine: &LocalEngine,
+    slug: &str,
+    chat_id: &str,
+) -> Result<(), String> {
+    ATTACH_INTERRUPTED.store(false, Ordering::SeqCst);
+    install_ctrl_c_handler();
+
+    let bot = engine
+        .db
+        .get_bot_by_slug(slug)?
+        .ok_or_else(|| format!("bot_not_found: '{slug}'"))?;
+    let chat = engine
+        .db
+        .get_chat(chat_id)?
+        .ok_or_else(|| format!("chat_not_found: '{chat_id}'"))?;
+    let bot_home = engine.paths.bot_home(&bot.slug);
+    let log_path = headless_log_path(&bot_home, chat_id);
+    let tk_display = chat.thread_key.as_deref().unwrap_or("home");
+
+    if let Some(lock) = read_lock_info(&bot_home, chat_id)
+        && is_pid_alive(lock.pid)
+    {
+        let _ = write_handoff_marker(&bot_home, chat_id);
+        notify_local_daemon(&engine.paths);
+        let _ = writeln!(
+            std::io::stderr(),
+            "[Headless → UI] {} ({} · {tk_display})",
+            chat.title,
+            chat.agent
+        );
+        let _ = writeln!(
+            std::io::stderr(),
+            "Đang theo dõi turn chạy ngầm — xong turn sẽ tự chuyển sang phiên tương tác (Ctrl+C để ngắt ngay)."
+        );
+        let _ = std::io::stderr().flush();
+
+        let mut offset: u64 = 0;
+        let mut last_output = Instant::now();
+        let mut heartbeat_shown = false;
+        let attach_started = Instant::now();
+
+        loop {
+            let prev_offset = offset;
+            flush_log_tail(&log_path, &mut offset, &mut heartbeat_shown);
+            if offset > prev_offset {
+                last_output = Instant::now();
+            }
+            let Some(cur_lock) = read_lock_info(&bot_home, chat_id) else {
+                break;
+            };
+            if !is_pid_alive(cur_lock.pid) {
+                break;
+            }
+            if ATTACH_INTERRUPTED.load(Ordering::SeqCst) {
+                if heartbeat_shown {
+                    let _ = write!(std::io::stderr(), "\r\x1b[K");
+                    heartbeat_shown = false;
+                }
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "\n[Headless → UI] Đã nhận Ctrl+C — đang dừng turn headless và chuyển sang phiên tương tác..."
+                );
+                let _ = std::io::stderr().flush();
+                if let Some(cpid) = cur_lock.child_pid
+                    && is_pid_alive(cpid)
+                {
+                    terminate_pid(cpid);
+                }
+                if is_pid_alive(cur_lock.pid) {
+                    terminate_pid(cur_lock.pid);
+                }
+                std::thread::sleep(Duration::from_millis(150));
+                let _ = fs::remove_file(headless_lock_path(&bot_home, chat_id));
+                clear_handoff_marker(&bot_home, chat_id);
+                let _ = engine
+                    .db
+                    .mark_headless_finished(chat_id, "stopped", None, None);
+                notify_local_daemon(&engine.paths);
+                break;
+            }
+            if last_output.elapsed() >= Duration::from_secs(2) {
+                let elapsed_s = if cur_lock.started_at > 0 {
+                    ((now_unix_ms() - cur_lock.started_at) / 1000).max(0) as u64
+                } else {
+                    attach_started.elapsed().as_secs()
+                };
+                let _ = write!(
+                    std::io::stderr(),
+                    "\r\x1b[K⏳ Đang chạy {}... ({elapsed_s}s)",
+                    chat.agent
+                );
+                let _ = std::io::stderr().flush();
+                heartbeat_shown = true;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        flush_log_tail(&log_path, &mut offset, &mut heartbeat_shown);
+        if heartbeat_shown {
+            let _ = write!(std::io::stderr(), "\r\x1b[K");
+        }
+        let _ = writeln!(std::io::stderr());
+        clear_handoff_marker(&bot_home, chat_id);
+    }
+
+    let fresh_chat = engine
+        .db
+        .get_chat(chat_id)?
+        .ok_or_else(|| format!("chat_not_found: '{chat_id}'"))?;
+    let eff_agent = BotAgent::from_str_lossy(&fresh_chat.agent);
+    let mut fallback_prompt: Option<String> = None;
+    if eff_agent == BotAgent::Agy && fresh_chat.provider_session_id.is_none() {
+        let _ = writeln!(
+            std::io::stderr(),
+            "[Lưu ý] Turn 1 của agy bị ngắt trước khi có conversation_id — mở phiên tương tác mới kèm ngữ cảnh gần nhất."
+        );
+        let host_name = engine.local_host_name();
+        let to_addr = format!("bot:{host_name}/{}", bot.slug);
+        if let Ok(mails) = engine
+            .db
+            .list_pending_wakes(Some(&to_addr), fresh_chat.thread_key.as_deref(), MAX_WAKE_ATTEMPTS, 5)
+            && !mails.is_empty()
+        {
+            fallback_prompt = Some(format_wake_envelope(&mails, &format!("{host_name}/{}", bot.slug)));
+        }
+    }
+
+    let prep = engine.prepare_open_chat_with_options(
+        slug,
+        Some(chat_id),
+        false,
+        &fresh_chat.kind,
+        Some(&fresh_chat.title),
+        fallback_prompt,
+        true,
+        LaunchOverrides::default(),
+        Some(fresh_chat.title.clone()),
+    )?;
+    let UiCommandOp::OpenBotChat {
+        cwd,
+        program,
+        args,
+        env,
+        ..
+    } = prep.op
+    else {
+        return Err("unexpected_open_chat_op".into());
+    };
+
+    let _ = writeln!(
+        std::io::stderr(),
+        "[Headless hoàn tất → Chuyển sang phiên {program} tương tác...]\n"
+    );
+    let _ = write!(
+        std::io::stdout(),
+        "\x1b]0;{}: {}\x07",
+        fresh_chat.agent,
+        fresh_chat.title
+    );
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let mut cmd = Command::new(&program);
+        cmd.args(&args).current_dir(&cwd).envs(&env);
+        let err = cmd.exec();
+        Err(format!("exec interactive agent '{program}' failed: {err}"))
+    }
+    #[cfg(windows)]
+    {
+        let resolved = resolve_windows_program(&program);
+        let ext = resolved
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let mut cmd = if ext == "cmd" || ext == "bat" {
+            let mut c = Command::new("cmd.exe");
+            c.arg("/C").arg(&resolved).args(&args);
+            c
+        } else {
+            let mut c = Command::new(&resolved);
+            c.args(&args);
+            c
+        };
+        cmd.current_dir(&cwd)
+            .envs(&env)
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit());
+        let status = cmd
+            .status()
+            .map_err(|e| format!("spawn interactive agent '{program}' failed: {e}"))?;
+        if !status.success() {
+            return Err(format!("interactive agent '{program}' exited with {status}"));
+        }
+        Ok(())
+    }
 }
 
 pub fn run_headless_turn_loop(
@@ -685,7 +1508,18 @@ pub fn run_headless_turn_loop(
         .ok_or_else(|| format!("bot_not_found: '{slug}'"))?;
     let bot_home = engine.paths.bot_home(&bot.slug);
     let timeout = headless_timeout();
-    let Some(_lock) = acquire_chat_lock(&bot_home, chat_id, timeout + Duration::from_secs(60))? else {
+    let lock_started = now_unix_ms();
+    let lock_info = Arc::new(Mutex::new(HeadlessLockInfo {
+        pid: std::process::id(),
+        child_pid: None,
+        started_at: lock_started,
+        agent: bot.agent.clone(),
+        thread_key: thread_key.to_string(),
+    }));
+    let initial_lock = lock_info.lock().unwrap().clone();
+    let Some((lock_guard, lock_path)) =
+        acquire_chat_lock(&bot_home, chat_id, &initial_lock, timeout + Duration::from_secs(60))?
+    else {
         return Ok(HeadlessLoopSummary {
             stopped_reason: "already_locked".into(),
             ..Default::default()
@@ -697,8 +1531,13 @@ pub fn run_headless_turn_loop(
     let to_addr = format!("bot:{host_name}/{}", bot.slug);
     let bot_ref = format!("{host_name}/{}", bot.slug);
     let delivery_tag = format!("headless:{}", std::process::id());
+    let mut turn_num: u32 = 0;
 
     loop {
+        if has_handoff_marker(&bot_home, chat_id) {
+            summary.stopped_reason = "gui_handoff".into();
+            break;
+        }
         let Some(bot) = engine.db.get_bot_by_slug(slug)? else {
             summary.stopped_reason = "bot_deleted".into();
             break;
@@ -755,10 +1594,40 @@ pub fn run_headless_turn_loop(
             is_new_session = true;
         }
 
-        let _ = engine.db.set_chat_status(&chat.id, "working", None);
-        let prompt = format_wake_envelope(&claimed, &bot_ref);
+        turn_num += 1;
+        let turn_started = now_unix_ms();
+        if let Ok(mut li) = lock_info.lock() {
+            li.agent = eff_agent.as_str().to_string();
+            let _ = write_lock_info(&lock_path, &li);
+        }
+        let _ = engine.db.mark_headless_started(&chat.id, turn_started);
+        notify_local_daemon(&engine.paths);
 
-        let run_once = |chat_state: &tern_bot_proto::BotChatSummary, new_flag: bool| -> Result<HeadlessExecOutput, String> {
+        let prompt = format_wake_envelope(&claimed, &bot_ref);
+        let log_file_opt = prepare_log_file_for_turn(
+            &bot_home,
+            &chat.id,
+            turn_num,
+            eff_agent.as_str(),
+            thread_key,
+            &prompt,
+        );
+        let db_path_for_sid = engine.paths.db_path();
+        let chat_id_for_sid = chat.id.clone();
+        let on_sid: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(move |sid: &str| {
+            if let Ok(db2) = Db::open(&db_path_for_sid) {
+                let _ = db2.set_chat_provider_session_id(&chat_id_for_sid, Some(sid));
+            }
+        });
+        let stream_ctx = log_file_opt.as_ref().map(|lf| HeadlessStreamContext {
+            log_file: Arc::clone(lf),
+            lock_path: lock_path.clone(),
+            lock_info: Arc::clone(&lock_info),
+            agent: eff_agent.clone(),
+            on_session_id: Some(on_sid),
+        });
+
+        let run_once = |chat_state: &BotChatSummary, new_flag: bool| -> Result<HeadlessExecOutput, String> {
             let spec = build_headless_launch_spec(
                 &bot,
                 chat_state,
@@ -770,9 +1639,22 @@ pub fn run_headless_turn_loop(
                 &LaunchOverrides::default(),
             )?;
             if let Some(exec) = custom_exec {
-                exec(&spec, timeout)
+                let res = exec(&spec, timeout);
+                if let (Ok(out), Some(lf)) = (&res, &log_file_opt) {
+                    for l in out.stdout.lines() {
+                        if let Some(fmt) = format_headless_stream_line(&eff_agent, l) {
+                            append_log_line(lf, &fmt);
+                        }
+                    }
+                    for l in out.stderr.lines() {
+                        if !l.trim().is_empty() {
+                            append_log_line(lf, &format!("[stderr] {}", truncate_chars(l.trim(), 400)));
+                        }
+                    }
+                }
+                res
             } else {
-                exec_agent_with_timeout(&spec, timeout)
+                exec_agent_with_timeout(&spec, timeout, stream_ctx.as_ref())
             }
         };
 
@@ -802,13 +1684,23 @@ pub fn run_headless_turn_loop(
                     summary.provider_session_id = chat.provider_session_id.clone();
                 }
                 let preview = extract_assistant_preview(&eff_agent, &out.stdout);
-                let _ = engine.db.set_chat_status(&chat.id, "open", preview.as_deref());
+                let handoff_req = has_handoff_marker(&bot_home, chat_id);
+                let _ = engine.db.mark_headless_finished(
+                    &chat.id,
+                    "completed",
+                    None,
+                    preview.as_deref(),
+                );
                 let ack = claimed.iter().all(|m| m.msg_type != "worker_done");
                 let _ = engine
                     .db
                     .mark_wakes_delivered(&claimed_ids, &delivery_tag, ack);
                 summary.turns += 1;
                 summary.delivered_mail_ids.extend(claimed_ids);
+                if handoff_req {
+                    summary.stopped_reason = "gui_handoff".into();
+                    break;
+                }
             }
             Ok(out) => {
                 let err = format!(
@@ -826,7 +1718,9 @@ pub fn run_headless_turn_loop(
                 let _ = engine
                     .db
                     .requeue_or_fail_wakes(&claimed_ids, &err, MAX_WAKE_ATTEMPTS);
-                let _ = engine.db.set_chat_status(&chat.id, "open", None);
+                let _ = engine
+                    .db
+                    .mark_headless_finished(&chat.id, "failed", Some(&err), None);
                 summary.stopped_reason = err;
                 break;
             }
@@ -834,12 +1728,18 @@ pub fn run_headless_turn_loop(
                 let _ = engine
                     .db
                     .requeue_or_fail_wakes(&claimed_ids, &err, MAX_WAKE_ATTEMPTS);
-                let _ = engine.db.set_chat_status(&chat.id, "open", None);
+                let _ = engine
+                    .db
+                    .mark_headless_finished(&chat.id, "failed", Some(&err), None);
                 summary.stopped_reason = err;
                 break;
             }
         }
     }
+
+    drop(lock_guard);
+    clear_handoff_marker(&bot_home, chat_id);
+    notify_local_daemon(&engine.paths);
     Ok(summary)
 }
 
@@ -1064,6 +1964,371 @@ mod tests {
         assert_eq!(saved_chat.status, "open");
         assert_eq!(saved_chat.provider_session_id.as_deref(), Some("fresh-conv-12345"));
         assert_eq!(saved_chat.last_answer.as_deref(), Some("Turn 2 done"));
+        assert_eq!(saved_chat.headless_state.as_deref(), Some("completed"));
+        assert!(saved_chat.last_headless_at.is_some());
+        let _ = fs::remove_dir_all(&eng.paths.root);
+    }
+
+    #[test]
+    fn migration_v8_adds_headless_columns_and_backfills_threads() {
+        let dir = std::env::temp_dir().join(format!("tern_bot_v8_{}", uuid::Uuid::new_v4().simple()));
+        let db_path = dir.join("bots.db");
+        fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(&db_path).unwrap();
+        let rec = crate::db::bots::BotRecord {
+            id: "bot_v8".into(),
+            slug: "v8".into(),
+            name: "V8".into(),
+            host_name: "TT-PC-2".into(),
+            agent: "omp".into(),
+            model: None,
+            effort: None,
+            automation_config: tern_bot_proto::AutomationExecConfig::default(),
+            role: BotRole::WorkerBot,
+            purpose: "test".into(),
+            paused: false,
+            default_cwd: None,
+            avatar_color: "#58a6ff".into(),
+            home_chat_id: None,
+            created_at: 1000,
+            updated_at: 1000,
+        };
+        db.insert_bot(&rec).unwrap();
+        let th = db
+            .create_thread_chat("bot_v8", "thread", "Thread V8", "omp", Some("bot:v8".into()), Some("item:8"), None)
+            .unwrap();
+        {
+            let conn = db.conn();
+            conn.execute("DELETE FROM schema_migrations WHERE version = 8", []).unwrap();
+            conn.execute("UPDATE bot_chats SET last_headless_at = NULL, last_headless_status = NULL WHERE id = ?1", [&th.id]).unwrap();
+            crate::db::migrations::apply_all(&conn).unwrap();
+        }
+        let reloaded = db.get_chat(&th.id).unwrap().unwrap();
+        assert_eq!(reloaded.headless_state.as_deref(), Some("completed"));
+        assert!(reloaded.last_headless_at.is_some());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn headless_lock_liveness_and_stale_self_heal() {
+        let eng = temp_engine("heal");
+        let bot = eng
+            .create_bot(CreateBotInput {
+                host: "TT-PC-2".into(),
+                name: "Healer".into(),
+                slug: Some("healer".into()),
+                purpose: "test".into(),
+                template: None,
+                agent: Some("agy".into()),
+                model: None,
+                effort: None,
+                role: Some(BotRole::WorkerBot),
+                default_cwd: None,
+            })
+            .unwrap();
+        let bot_home = eng.paths.bot_home(&bot.slug);
+        let chat = eng
+            .db
+            .create_thread_chat(&bot.id, "thread", "Item #9", "agy", Some("bot:healer".into()), Some("item:9"), None)
+            .unwrap();
+
+        assert!(is_pid_alive(std::process::id()));
+        assert!(!is_pid_alive(999_999_999));
+
+        // 1. Live PID lock -> running.
+        let lp = headless_lock_path(&bot_home, &chat.id);
+        fs::create_dir_all(lp.parent().unwrap()).unwrap();
+        write_lock_info(
+            &lp,
+            &HeadlessLockInfo {
+                pid: std::process::id(),
+                child_pid: None,
+                started_at: now_unix_ms(),
+                agent: "agy".into(),
+                thread_key: "item:9".into(),
+            },
+        )
+        .unwrap();
+        let mut live_chat = eng.db.get_chat(&chat.id).unwrap().unwrap();
+        inspect_and_heal_headless_chat(&eng.db, &bot_home, &mut live_chat);
+        assert_eq!(live_chat.status, "working");
+        assert_eq!(live_chat.headless_state.as_deref(), Some("running"));
+        assert_eq!(live_chat.headless_pid, Some(std::process::id()));
+
+        // Handoff marker switches state to "handoff".
+        write_handoff_marker(&bot_home, &chat.id).unwrap();
+        let mut ho_chat = eng.db.get_chat(&chat.id).unwrap().unwrap();
+        inspect_and_heal_headless_chat(&eng.db, &bot_home, &mut ho_chat);
+        assert_eq!(ho_chat.headless_state.as_deref(), Some("handoff"));
+        clear_handoff_marker(&bot_home, &chat.id);
+
+        // 2. Dead PID lock -> immediately cleaned & healed to failed/open.
+        write_lock_info(
+            &lp,
+            &HeadlessLockInfo {
+                pid: 999_999_999,
+                child_pid: None,
+                started_at: now_unix_ms(),
+                agent: "agy".into(),
+                thread_key: "item:9".into(),
+            },
+        )
+        .unwrap();
+        let mut dead_chat = eng.db.get_chat(&chat.id).unwrap().unwrap();
+        inspect_and_heal_headless_chat(&eng.db, &bot_home, &mut dead_chat);
+        assert_eq!(dead_chat.status, "open");
+        assert_eq!(dead_chat.headless_state.as_deref(), Some("failed"));
+        assert!(dead_chat.headless_pid.is_none());
+        assert!(!lp.exists(), "stale lockfile must be deleted immediately");
+        let _ = fs::remove_dir_all(&eng.paths.root);
+    }
+
+    #[test]
+    fn headless_streaming_log_and_handoff_stops_loop() {
+        let eng = temp_engine("handoff");
+        let bot = eng
+            .create_bot(CreateBotInput {
+                host: "TT-PC-2".into(),
+                name: "Streamer".into(),
+                slug: Some("streamer".into()),
+                purpose: "test".into(),
+                template: None,
+                agent: Some("omp".into()),
+                model: None,
+                effort: None,
+                role: Some(BotRole::WorkerBot),
+                default_cwd: None,
+            })
+            .unwrap();
+        let bot_home = eng.paths.bot_home(&bot.slug);
+        let chat = eng
+            .db
+            .create_thread_chat(&bot.id, "thread", "Item #11", "omp", Some("bot:streamer".into()), Some("item:11"), None)
+            .unwrap();
+        let _ = eng.db.send_mail(crate::db::mail::NewMailInput {
+            from_addr: "owner".into(),
+            to_addr: "bot:TT-PC-2/streamer".into(),
+            to_chat_id: Some(chat.id.clone()),
+            run_id: None,
+            dispatch_id: None,
+            item_id: Some(11),
+            msg_type: "note".into(),
+            subject: "Stream".into(),
+            body: "Run turn 1".into(),
+            payload_json: None,
+            reply_to_id: None,
+            thread_key: Some("item:11".into()),
+            wake_state: Some("pending".into()),
+            wake_mode: Some("headless".into()),
+        });
+
+        let bot_home_c = bot_home.clone();
+        let chat_id_c = chat.id.clone();
+        let db_path = eng.paths.db_path();
+        let exec: HeadlessExecFn = Arc::new(move |_spec, _timeout| {
+            // Queue a second mail and drop a handoff marker mid-turn.
+            let _ = write_handoff_marker(&bot_home_c, &chat_id_c);
+            let db2 = Db::open(&db_path).unwrap();
+            let _ = db2.send_mail(crate::db::mail::NewMailInput {
+                from_addr: "owner".into(),
+                to_addr: "bot:TT-PC-2/streamer".into(),
+                to_chat_id: None,
+                run_id: None,
+                dispatch_id: None,
+                item_id: Some(11),
+                msg_type: "note".into(),
+                subject: "Second".into(),
+                body: "Should wait for GUI".into(),
+                payload_json: None,
+                reply_to_id: None,
+                thread_key: Some("item:11".into()),
+                wake_state: Some("pending".into()),
+                wake_mode: Some("headless".into()),
+            });
+            Ok(HeadlessExecOutput {
+                status: 0,
+                stdout: "{\"type\":\"message\",\"content\":\"Streamed line 1\"}\n".into(),
+                stderr: String::new(),
+            })
+        });
+
+        let summary = run_headless_turn_loop(&eng, "streamer", &chat.id, "item:11", Some(&exec)).unwrap();
+        assert_eq!(summary.turns, 1, "loop must stop after active turn when handoff is set");
+        assert_eq!(summary.stopped_reason, "gui_handoff");
+        let log_txt = fs::read_to_string(headless_log_path(&bot_home, &chat.id)).unwrap();
+        assert!(log_txt.contains("Turn #1"));
+        assert!(log_txt.contains("Streamed line 1"));
+        let saved = eng.db.get_chat(&chat.id).unwrap().unwrap();
+        assert_eq!(saved.headless_state.as_deref(), Some("completed"));
+        assert!(!has_handoff_marker(&bot_home, &chat.id));
+        let _ = fs::remove_dir_all(&eng.paths.root);
+    }
+
+    #[test]
+    fn prepare_promote_headless_switches_between_attach_and_direct_resume() {
+        let eng = temp_engine("promote");
+        let bot = eng
+            .create_bot(CreateBotInput {
+                host: "TT-PC-2".into(),
+                name: "Promoter".into(),
+                slug: Some("promoter".into()),
+                purpose: "test".into(),
+                template: None,
+                agent: Some("omp".into()),
+                model: None,
+                effort: None,
+                role: Some(BotRole::WorkerBot),
+                default_cwd: None,
+            })
+            .unwrap();
+        let bot_home = eng.paths.bot_home(&bot.slug);
+        // Thread chat uses `agy` even though bot default is `omp`!
+        let chat = eng
+            .db
+            .create_thread_chat(
+                &bot.id,
+                "thread",
+                "Item #42",
+                "agy",
+                Some("bot:promoter".into()),
+                Some("item:42"),
+                Some("conv-xyz-123456"),
+            )
+            .unwrap();
+
+        // 1. Live lock -> returns headless-attach op + creates .handoff + sets tab_title.
+        let lp = headless_lock_path(&bot_home, &chat.id);
+        fs::create_dir_all(lp.parent().unwrap()).unwrap();
+        write_lock_info(
+            &lp,
+            &HeadlessLockInfo {
+                pid: std::process::id(),
+                child_pid: None,
+                started_at: now_unix_ms(),
+                agent: "agy".into(),
+                thread_key: "item:42".into(),
+            },
+        )
+        .unwrap();
+        let prep_live = eng.prepare_promote_headless("promoter", &chat.id, true).unwrap();
+        assert!(has_handoff_marker(&bot_home, &chat.id));
+        match prep_live.op {
+            UiCommandOp::OpenBotChat { args, tab_title, use_tern_native_agent, .. } => {
+                assert!(args.iter().any(|a| a == "headless-attach"));
+                assert_eq!(tab_title.as_deref(), Some("Item #42"));
+                assert!(!use_tern_native_agent);
+            }
+            _ => panic!("expected OpenBotChat"),
+        }
+
+        // 2. No lock -> direct interactive resume prioritizing chat.agent ("agy") + tab_title.
+        let _ = fs::remove_file(&lp);
+        clear_handoff_marker(&bot_home, &chat.id);
+        let prep_idle = eng.prepare_promote_headless("promoter", &chat.id, true).unwrap();
+        match prep_idle.op {
+            UiCommandOp::OpenBotChat { program, args, tab_title, .. } => {
+                assert_eq!(program, "agy");
+                assert!(args.windows(2).any(|w| w == ["--resume", "conv-xyz-123456"]));
+                assert_eq!(tab_title.as_deref(), Some("Item #42"));
+            }
+            _ => panic!("expected OpenBotChat"),
+        }
+        let _ = fs::remove_dir_all(&eng.paths.root);
+    }
+
+    #[test]
+    fn hub_snapshot_preserves_running_headless_and_sets_bot_working() {
+        let eng = Arc::new(temp_engine("hub_snap"));
+        let bot = eng
+            .create_bot(CreateBotInput {
+                host: "TT-PC-2".into(),
+                name: "HeadlessBot".into(),
+                slug: Some("hlbot".into()),
+                purpose: "test".into(),
+                template: None,
+                agent: Some("agy".into()),
+                model: None,
+                effort: None,
+                role: Some(BotRole::WorkerBot),
+                default_cwd: None,
+            })
+            .unwrap();
+        let bot_home = eng.paths.bot_home(&bot.slug);
+        let chat = eng
+            .db
+            .create_thread_chat(&bot.id, "thread", "Item #7", "agy", Some("bot:hlbot".into()), Some("item:7"), None)
+            .unwrap();
+        let lp = headless_lock_path(&bot_home, &chat.id);
+        fs::create_dir_all(lp.parent().unwrap()).unwrap();
+        write_lock_info(
+            &lp,
+            &HeadlessLockInfo {
+                pid: std::process::id(),
+                child_pid: None,
+                started_at: now_unix_ms(),
+                agent: "agy".into(),
+                thread_key: "item:7".into(),
+            },
+        )
+        .unwrap();
+
+        let hub = crate::hub::Hub::new(Arc::clone(&eng));
+        let snap = hub.build_bots_snapshot();
+        let b = snap.bots.iter().find(|b| b.slug == "hlbot").unwrap();
+        assert_eq!(b.status, tern_bot_proto::BotRunStatus::Working);
+        let c = b.chats.iter().find(|c| c.id == chat.id).unwrap();
+        assert_eq!(c.status, "working");
+        assert_eq!(c.headless_state.as_deref(), Some("running"));
+        assert_eq!(c.headless_pid, Some(std::process::id()));
+
+        let _ = fs::remove_file(&lp);
+        let _ = fs::remove_dir_all(&eng.paths.root);
+    }
+
+    #[test]
+    fn stop_headless_marks_stopped_and_clears_lock() {
+        let eng = temp_engine("stop");
+        let bot = eng
+            .create_bot(CreateBotInput {
+                host: "TT-PC-2".into(),
+                name: "Stopper".into(),
+                slug: Some("stopper".into()),
+                purpose: "test".into(),
+                template: None,
+                agent: Some("omp".into()),
+                model: None,
+                effort: None,
+                role: Some(BotRole::WorkerBot),
+                default_cwd: None,
+            })
+            .unwrap();
+        let bot_home = eng.paths.bot_home(&bot.slug);
+        let chat = eng
+            .db
+            .create_thread_chat(&bot.id, "thread", "Item #12", "omp", Some("bot:stopper".into()), Some("item:12"), None)
+            .unwrap();
+        let lp = headless_lock_path(&bot_home, &chat.id);
+        fs::create_dir_all(lp.parent().unwrap()).unwrap();
+        write_lock_info(
+            &lp,
+            &HeadlessLockInfo {
+                pid: 999_999_998,
+                child_pid: None,
+                started_at: now_unix_ms(),
+                agent: "omp".into(),
+                thread_key: "item:12".into(),
+            },
+        )
+        .unwrap();
+        write_handoff_marker(&bot_home, &chat.id).unwrap();
+
+        let was_running = stop_headless_chat(&eng, "stopper", &chat.id).unwrap();
+        assert!(!was_running);
+        assert!(!lp.exists());
+        assert!(!has_handoff_marker(&bot_home, &chat.id));
+        let saved = eng.db.get_chat(&chat.id).unwrap().unwrap();
+        assert_eq!(saved.status, "open");
+        assert_eq!(saved.headless_state.as_deref(), Some("stopped"));
         let _ = fs::remove_dir_all(&eng.paths.root);
     }
 }

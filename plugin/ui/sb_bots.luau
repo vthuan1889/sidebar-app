@@ -326,9 +326,7 @@ local function render_bot_card(
 	local has_kids = (#live_tabs > 0) or (#workers > 0)
 	local folded = is_bot_folded(bot, fold_bots, q_lower)
 	local st_label = shared.bot_live_status_label(bot)
-	local can_focus = (bot.primary_live_target ~= nil)
-		or (bot.has_needs_you == true and not has_live)
-		or (#workers > 0)
+	local can_focus = (bot.primary_live_target ~= nil) or (#workers > 0)
 
 	local card_cls = "sb-bot-card st-"
 		.. live_state
@@ -458,8 +456,6 @@ local function render_bot_card(
 			click = function(u)
 				if bot.primary_live_target then
 					shared.send(u, "focus_pane", bot.primary_live_target)
-				elseif bot.has_needs_you == true and not has_live then
-					shared.send(u, "open_overview", { tab = "bots", bot_ref = bref, detail_tab = "items" })
 				elseif #workers > 0 then
 					local w0 = workers[1]
 					shared.send(u, "bot_open_worker", {
@@ -738,9 +734,6 @@ local function render_bot_card(
 						elseif t.waiting_kind == "permission" then "quyền"
 						else "chờ"
 					kit.el(tmain, "wt", "span", { class = "sb-bot-wtag", text = wtag })
-					kit.el(tmain, "d", "span", { class = "sb-dot st-waiting pulse" })
-				elseif t.has_item_needs_you == true then
-					kit.el(tmain, "wt", "span", { class = "sb-bot-wtag", text = "duyệt" })
 					kit.el(tmain, "d", "span", { class = "sb-dot st-waiting pulse" })
 				elseif t_status == "working" then
 					kit.el(tmain, "d", "span", { class = "sb-dot st-working pulse" })

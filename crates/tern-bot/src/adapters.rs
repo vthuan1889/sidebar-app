@@ -24,6 +24,14 @@ pub struct LaunchOverrides {
     // [omp-persistent]
     pub omp_extension_file: Option<PathBuf>,
     pub skip_permissions: bool,
+    pub is_new_session: bool,
+}
+
+pub fn supports_headless(agent: &BotAgent) -> bool {
+    matches!(
+        agent,
+        BotAgent::Omp | BotAgent::Agy | BotAgent::Claude | BotAgent::Codex
+    )
 }
 
 fn clean_opt(v: Option<&str>) -> Option<&str> {
@@ -101,9 +109,13 @@ pub fn build_launch_spec_with_overrides(
     let effort = clean_effort(overrides.effort.as_deref())
         .or_else(|| if same_agent { clean_effort(bot.effort.as_deref()) } else { None });
 
+    let session_id = clean_opt(chat.provider_session_id.as_deref());
     let mut args = Vec::new();
     let (program, use_tern_native_agent) = match agent {
         BotAgent::Omp => {
+            if let Some(sid) = session_id {
+                args.push(format!("--session-id={sid}"));
+            }
             if let Some(m) = model {
                 args.push("--model".into());
                 args.push(m.to_string());
@@ -124,6 +136,10 @@ pub fn build_launch_spec_with_overrides(
             ("omp".to_string(), true)
         }
         BotAgent::Agy => {
+            if let Some(sid) = session_id {
+                args.push("--resume".into());
+                args.push(sid.to_string());
+            }
             if let Some(m) = model {
                 args.push("--model".into());
                 args.push(m.to_string());
@@ -142,6 +158,14 @@ pub fn build_launch_spec_with_overrides(
         BotAgent::Claude => {
             args.push("--append-system-prompt-file".into());
             args.push(preamble_str);
+            if let Some(sid) = session_id {
+                if overrides.is_new_session {
+                    args.push("--session-id".into());
+                } else {
+                    args.push("--resume".into());
+                }
+                args.push(sid.to_string());
+            }
             if let Some(m) = model {
                 args.push("--model".into());
                 args.push(m.to_string());
@@ -156,6 +180,10 @@ pub fn build_launch_spec_with_overrides(
             ("claude".to_string(), false)
         }
         BotAgent::Codex => {
+            if let Some(sid) = session_id {
+                args.push("resume".into());
+                args.push(sid.to_string());
+            }
             if let Some(m) = model {
                 args.push("-m".into());
                 args.push(m.to_string());
@@ -182,6 +210,157 @@ pub fn build_launch_spec_with_overrides(
         use_tern_native_agent,
         initial_prompt,
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_headless_launch_spec(
+    bot: &BotRecord,
+    chat: &BotChatSummary,
+    home_dir: &Path,
+    preamble_path: &Path,
+    data_dir: &Path,
+    prompt: &str,
+    is_new_session: bool,
+    overrides: &LaunchOverrides,
+) -> Result<AgentLaunchSpec, String> {
+    let effective_agent_str = clean_opt(overrides.agent.as_deref())
+        .or_else(|| clean_opt(Some(chat.agent.as_str())))
+        .unwrap_or(&bot.agent);
+    let agent = BotAgent::from_str_lossy(effective_agent_str);
+    if !supports_headless(&agent) {
+        return Err(format!(
+            "headless_unsupported: agent '{}' does not support headless turns",
+            agent.as_str()
+        ));
+    }
+
+    let cwd = home_dir.to_string_lossy().to_string();
+    let preamble_str = preamble_path.to_string_lossy().to_string();
+
+    let mut env = HashMap::new();
+    env.insert("TERN_BOT_ID".into(), bot.id.clone());
+    env.insert("TERN_BOT_SLUG".into(), bot.slug.clone());
+    env.insert("TERN_BOT_HOST".into(), bot.host_name.clone());
+    env.insert("TERN_BOT_ROLE".into(), bot.role.as_str().to_string());
+    env.insert("TERN_BOT_HOME".into(), cwd.clone());
+    env.insert("TERN_BOT_CHAT_ID".into(), chat.id.clone());
+    env.insert("TERN_BOT_PREAMBLE_FILE".into(), preamble_str.clone());
+    env.insert("TERN_BOT_DATA_DIR".into(), data_dir.to_string_lossy().to_string());
+    if let Some(tk) = clean_opt(chat.thread_key.as_deref()) {
+        env.insert("TERN_BOT_THREAD_KEY".into(), tk.to_string());
+    }
+
+    let same_agent = effective_agent_str.eq_ignore_ascii_case(&bot.agent);
+    let model = clean_opt(overrides.model.as_deref())
+        .or_else(|| if same_agent { clean_opt(bot.model.as_deref()) } else { None });
+    let effort = clean_effort(overrides.effort.as_deref())
+        .or_else(|| if same_agent { clean_effort(bot.effort.as_deref()) } else { None });
+    let session_id = clean_opt(chat.provider_session_id.as_deref());
+
+    let mut args = Vec::new();
+    let program = match agent {
+        BotAgent::Omp => {
+            args.push("-p".into());
+            args.push("--mode=json".into());
+            if let Some(sid) = session_id {
+                args.push(format!("--session-id={sid}"));
+            }
+            if let Some(m) = model {
+                args.push("--model".into());
+                args.push(m.to_string());
+            }
+            if let Some(e) = effort {
+                args.push(format!("--thinking={e}"));
+            }
+            if let Some(cfg) = &overrides.omp_config_file {
+                args.push("--config".into());
+                args.push(cfg.to_string_lossy().to_string());
+            }
+            // [omp-persistent:start]
+            if let Some(ext) = &overrides.omp_extension_file {
+                args.push("--extension".into());
+                args.push(ext.to_string_lossy().to_string());
+            }
+            // [omp-persistent:end]
+            args.push(prompt.to_string());
+            "omp".to_string()
+        }
+        BotAgent::Agy => {
+            args.push("-p".into());
+            args.push("--output-format".into());
+            args.push("json".into());
+            args.push("--dangerously-skip-permissions".into());
+            if let Some(sid) = session_id {
+                args.push("--resume".into());
+                args.push(sid.to_string());
+            }
+            if let Some(m) = model {
+                args.push("--model".into());
+                args.push(m.to_string());
+            }
+            if let Some(e) = effort {
+                args.push("--effort".into());
+                args.push(e.to_string());
+            }
+            args.push(prompt.to_string());
+            "agy".to_string()
+        }
+        BotAgent::Claude => {
+            args.push("-p".into());
+            args.push("--output-format".into());
+            args.push("json".into());
+            args.push("--dangerously-skip-permissions".into());
+            args.push("--append-system-prompt-file".into());
+            args.push(preamble_str);
+            if let Some(sid) = session_id {
+                if is_new_session {
+                    args.push("--session-id".into());
+                } else {
+                    args.push("--resume".into());
+                }
+                args.push(sid.to_string());
+            }
+            if let Some(m) = model {
+                args.push("--model".into());
+                args.push(m.to_string());
+            }
+            if let Some(e) = effort {
+                args.push("--effort".into());
+                args.push(e.to_string());
+            }
+            args.push(prompt.to_string());
+            "claude".to_string()
+        }
+        BotAgent::Codex => {
+            args.push("exec".into());
+            if let Some(sid) = session_id {
+                args.push("resume".into());
+                args.push(sid.to_string());
+            }
+            args.push("--json".into());
+            args.push("--dangerously-bypass-approvals-and-sandbox".into());
+            if let Some(m) = model {
+                args.push("-m".into());
+                args.push(m.to_string());
+            }
+            if let Some(e) = effort {
+                args.push("-c".into());
+                args.push(format!("model_reasoning_effort={e}"));
+            }
+            args.push(prompt.to_string());
+            "codex".to_string()
+        }
+        _ => unreachable!(),
+    };
+
+    Ok(AgentLaunchSpec {
+        program,
+        args,
+        cwd,
+        env,
+        use_tern_native_agent: false,
+        initial_prompt: Some(prompt.to_string()),
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -332,6 +511,8 @@ mod tests {
             title: "Auto".into(),
             tern_session_name: Some("bot:orch".into()),
             tern_pane_id: None,
+            provider_session_id: None,
+            thread_key: None,
             agent: agent.into(),
             status: "open".into(),
             last_ask: None,
@@ -361,6 +542,7 @@ mod tests {
                 // [omp-persistent]
                 omp_extension_file: None,
                 skip_permissions: true,
+                is_new_session: false,
             },
         );
         assert_eq!(agy_spec.program, "agy");
@@ -393,6 +575,7 @@ mod tests {
                 // [omp-persistent]
                 omp_extension_file: Some(PathBuf::from("/tmp/omp-persistent.ts")),
                 skip_permissions: true,
+                is_new_session: false,
             },
         );
         assert_eq!(omp_spec.program, "omp");
@@ -580,6 +763,65 @@ mod tests {
                 "agent {agent} must not receive --dangerously-skip-permissions"
             );
         }
+    }
+
+    #[test]
+    fn gui_and_headless_resume_specs_for_all_four_agents() {
+        let home = Path::new("/tmp/bot");
+        let pre = Path::new("/tmp/bot/runtime/preamble.md");
+        let data = Path::new("/tmp/data");
+        let sid = "11111111-2222-3333-4444-555555555555";
+
+        // OMP: GUI new/resume + headless new/resume
+        let omp_bot = sample_bot("omp", Some("m1"), Some("low"));
+        let mut omp_chat = sample_chat("omp");
+        omp_chat.provider_session_id = Some(sid.into());
+        let omp_gui = build_launch_spec(&omp_bot, &omp_chat, home, pre, data, None);
+        assert_eq!(omp_gui.args[0], format!("--session-id={sid}"));
+        let omp_hl = build_headless_launch_spec(&omp_bot, &omp_chat, home, pre, data, "ping", true, &LaunchOverrides::default()).unwrap();
+        assert_eq!(omp_hl.program, "omp");
+        assert_eq!(omp_hl.args[..3], ["-p", "--mode=json", &format!("--session-id={sid}")]);
+        assert_eq!(omp_hl.args.last().map(String::as_str), Some("ping"));
+
+        // AGY: GUI resume + headless new/resume
+        let agy_bot = sample_bot("agy", Some("g1"), Some("high"));
+        let mut agy_chat = sample_chat("agy");
+        let agy_hl_new = build_headless_launch_spec(&agy_bot, &agy_chat, home, pre, data, "hello", true, &LaunchOverrides::default()).unwrap();
+        assert_eq!(agy_hl_new.args[..4], ["-p", "--output-format", "json", "--dangerously-skip-permissions"]);
+        assert!(!agy_hl_new.args.iter().any(|a| a == "--resume"));
+        agy_chat.provider_session_id = Some("conv-abc-123".into());
+        let agy_gui = build_launch_spec(&agy_bot, &agy_chat, home, pre, data, Some("hi".into()));
+        assert_eq!(agy_gui.args[..2], ["--resume", "conv-abc-123"]);
+        let agy_hl_res = build_headless_launch_spec(&agy_bot, &agy_chat, home, pre, data, "hi2", false, &LaunchOverrides::default()).unwrap();
+        assert!(agy_hl_res.args.windows(2).any(|w| w == ["--resume", "conv-abc-123"]));
+
+        // CLAUDE: GUI new/resume + headless new/resume
+        let cl_bot = sample_bot("claude", Some("sonnet"), Some("medium"));
+        let mut cl_chat = sample_chat("claude");
+        cl_chat.provider_session_id = Some(sid.into());
+        let cl_gui_new = build_launch_spec_with_overrides(&cl_bot, &cl_chat, home, pre, data, None, &LaunchOverrides { is_new_session: true, ..Default::default() });
+        assert!(cl_gui_new.args.windows(2).any(|w| w == ["--session-id", sid]));
+        let cl_gui_res = build_launch_spec(&cl_bot, &cl_chat, home, pre, data, None);
+        assert!(cl_gui_res.args.windows(2).any(|w| w == ["--resume", sid]));
+        let cl_hl_new = build_headless_launch_spec(&cl_bot, &cl_chat, home, pre, data, "p", true, &LaunchOverrides::default()).unwrap();
+        assert!(cl_hl_new.args.windows(2).any(|w| w == ["--session-id", sid]));
+        let cl_hl_res = build_headless_launch_spec(&cl_bot, &cl_chat, home, pre, data, "p", false, &LaunchOverrides::default()).unwrap();
+        assert!(cl_hl_res.args.windows(2).any(|w| w == ["--resume", sid]));
+
+        // CODEX: GUI resume + headless new/resume
+        let cx_bot = sample_bot("codex", Some("o3"), Some("high"));
+        let mut cx_chat = sample_chat("codex");
+        let cx_hl_new = build_headless_launch_spec(&cx_bot, &cx_chat, home, pre, data, "go", true, &LaunchOverrides::default()).unwrap();
+        assert_eq!(cx_hl_new.args[..3], ["exec", "--json", "--dangerously-bypass-approvals-and-sandbox"]);
+        cx_chat.provider_session_id = Some(sid.into());
+        let cx_gui_res = build_launch_spec(&cx_bot, &cx_chat, home, pre, data, Some("cont".into()));
+        assert_eq!(cx_gui_res.args[..2], ["resume", sid]);
+        let cx_hl_res = build_headless_launch_spec(&cx_bot, &cx_chat, home, pre, data, "cont", false, &LaunchOverrides::default()).unwrap();
+        assert_eq!(cx_hl_res.args[..5], ["exec", "resume", sid, "--json", "--dangerously-bypass-approvals-and-sandbox"]);
+
+        // Unsupported agent returns headless_unsupported.
+        assert!(!supports_headless(&BotAgent::Opencode));
+        assert!(build_headless_launch_spec(&sample_bot("opencode", None, None), &sample_chat("opencode"), home, pre, data, "x", true, &LaunchOverrides::default()).unwrap_err().starts_with("headless_unsupported"));
     }
 }
 

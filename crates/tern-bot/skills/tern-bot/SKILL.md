@@ -21,9 +21,10 @@ tern-bot host ls --json             # remote hosts (enabled, online, transport)
 
 ## Wake & Event-Driven Coordination
 
-- **Wake another bot immediately:** `tern-bot mail send --to bot:<host>/<slug> --from <me> --body '...' --nudge` — the daemon auto-pushes into an idle pane, queues & coalesces if the pane is busy, opens an unfocused chat if closed, and skips `paused` bots (leaving mail in DB).
+- **Wake another bot immediately:** `tern-bot mail send --to bot:<host>/<slug> --from <me> [--item <id>|--thread <key>] [--wake-mode auto|gui|headless] --body-file - --nudge --json` — DB-backed wake queue (survives restarts/pane closes). Each `item:<id>`, `group:<id>`, and explicit `--thread <key>` gets its own isolated resumable chat (`provider_session_id`); closed bots default to `headless-first` (`--wake-mode gui` forces unfocused GUI open). Always check `delivery.status` in the JSON response.
+- **Avoid shell quoting corruption:** For multi-line Markdown, code blocks, quotes, or `$vars`, pass `--body-file -` (or `--text-file -` for `group post`) via stdin. Long/multi-line mails arrive as a 1-line ASCII pointer to `runtime/mail/<id>.md` — read full text with `tern-bot mail read <id>` and reply with `tern-bot mail reply <id> --nudge --body-file -` (inherits `thread_key` and routes cross-host).
 - **Wait without polling loops:** `tern-bot mail ask ... --timeout-ms 600000` and `tern-bot mail check --to <addr> --wait --timeout-ms 30000 --json` use in-daemon Condvar long-poll (1 TCP connection, ~20 ms wakeup, zero polling churn). **Never** write `while`/`sleep` polling loops around `mail check`.
-- **Group `@mention` handoffs:** `tern-bot group post` automatically wakes mentioned bots (idle → push, busy → queue, closed → unfocused open, `paused` → skipped) and auto-acks delivered mentions; capped at 4 bot-to-bot handoff hops. Only `@name` in a final reply when you need that member to act.
+- **Group `@mention` handoffs:** `tern-bot group post` automatically wakes mentioned bots in their dedicated `group:<id>` thread (idle → push, busy → DB queue & coalesce, closed → headless-first with resume, `paused` → skipped) and auto-acks delivered mentions; capped at 4 bot-to-bot handoff hops. Only `@name` in a final reply when you need that member to act.
 - **Worker completion:** always finish worker tasks with `tern-bot mail done --dispatch-id <id> --outcome succeeded|failed --body '...'` — this settles the dispatch and automatically wakes an open orchestrator pane (or queues if busy).
 - **Lightweight status & run details:** `tern-bot status --json` hits lightweight `hub.status` (~140 B); live snapshots omit heavy `task.spec`, `result_summary`, and `dispatches`, so use `tern-bot run show <id> --json` whenever you need full task specs or dispatch history.
 
@@ -61,9 +62,10 @@ tern-bot auto add --bot <bot> --name '<name>' --in <duration> --item <id> --prom
 
 ```sh
 tern-bot mail check --to <bot|dispatch:id> --wait --timeout-ms 30000 --json  # event-driven Condvar long-poll
-tern-bot mail send --to <bot:<host>/<slug>|dispatch:id> --from <from> --body '...' [--subject '...'] [--nudge]  # --nudge wakes bot: or dispatch: target
-tern-bot mail ask --to <bot> --question '...' [--options 'a,b'] [--timeout-ms 600000] [--escalate-item]  # event-driven wait for reply
-tern-bot mail reply <mail-id> --body '...'
+tern-bot mail send --to <bot:<host>/<slug>|dispatch:id> --from <from> (--body '...' | --body-file -|<path>) [--subject '...'] [--item <id>|--thread <key>] [--wake-mode auto|gui|headless] [--nudge]
+tern-bot mail read <mail-id> [--host <host>] [--json]                        # read exact UTF-8 body of pointer mail
+tern-bot mail ask --to <bot> --question '...' [--options 'a,b'] [--thread <key>] [--nudge] [--timeout-ms 600000] [--escalate-item]
+tern-bot mail reply <mail-id> (--body '...' | --body-file -|<path>) [--nudge] [--wake-mode auto|gui|headless]
 tern-bot mail done --dispatch-id <id> --body '...' [--outcome succeeded|failed] [--files '...']  # settles & wakes open orchestrator
 ```
 
@@ -74,7 +76,7 @@ tern-bot group list --json
 tern-bot group create --name '<name>' --member <bot> --member <bot>
 tern-bot group show <group> --json
 tern-bot group messages <group> --limit 40 --json
-tern-bot group post <group> --from <bot> --text '...'
+tern-bot group post <group> --from <bot> (--text '...' | --text-file -|<path>) [--wake-mode auto|gui|headless]
 ```
 
 Only an `@name` in a bot's final reply hands work to that member (auto-wakes idle/closed bots, queues if busy, skips `paused`, max 4 handoff hops).

@@ -1,6 +1,6 @@
 use std::fs;
 use std::path::PathBuf;
-use std::sync::RwLock;
+use std::sync::{Mutex, RwLock};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -31,6 +31,7 @@ pub struct LocalEngine {
     pub paths: Paths,
     pub db: Db,
     host_name: RwLock<String>,
+    headless_spawner: Mutex<Option<crate::headless::HeadlessSpawnerFn>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -67,6 +68,7 @@ impl LocalEngine {
             paths,
             db,
             host_name: RwLock::new(local_host_name()),
+            headless_spawner: Mutex::new(None),
         })
     }
 
@@ -79,7 +81,25 @@ impl LocalEngine {
             paths,
             db,
             host_name: RwLock::new(local_host_name()),
+            headless_spawner: Mutex::new(None),
         })
+    }
+
+    pub fn set_headless_spawner(&self, spawner: Option<crate::headless::HeadlessSpawnerFn>) {
+        *self.headless_spawner.lock().unwrap() = spawner;
+    }
+
+    pub fn spawn_headless_turn(
+        &self,
+        slug: &str,
+        chat_id: &str,
+        thread_key: &str,
+    ) -> Result<u32, String> {
+        let custom = self.headless_spawner.lock().unwrap().clone();
+        if let Some(f) = custom {
+            return f(slug, chat_id, thread_key);
+        }
+        crate::headless::spawn_detached_headless_turn(&self.paths, slug, chat_id, thread_key)
     }
 
     pub fn local_host_name(&self) -> String {
@@ -291,7 +311,7 @@ impl LocalEngine {
         title: Option<&str>,
         initial_prompt: Option<String>,
         focus: bool,
-        overrides: LaunchOverrides,
+        mut overrides: LaunchOverrides,
         tab_title: Option<String>,
     ) -> Result<OpenChatPrepared, String> {
         let rec = self
@@ -304,7 +324,7 @@ impl LocalEngine {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or(&rec.agent);
-        let chat = if new_chat {
+        let mut chat = if new_chat {
             let t = title
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or("New Task Chat");
@@ -328,6 +348,15 @@ impl LocalEngine {
             self.db.ensure_home_chat(&rec)?
         };
 
+        if chat.provider_session_id.is_none()
+            && matches!(BotAgent::from_str_lossy(eff_agent), BotAgent::Omp | BotAgent::Claude)
+        {
+            let sid = uuid::Uuid::new_v4().to_string();
+            let _ = self.db.set_chat_provider_session_id(&chat.id, Some(&sid));
+            chat.provider_session_id = Some(sid);
+            overrides.is_new_session = true;
+        }
+
         let home_dir = self.paths.bot_home(&rec.slug);
         let preamble_path = materialize_preamble(&home_dir, &rec)?;
         if chat.tern_pane_id.is_none() {
@@ -338,7 +367,6 @@ impl LocalEngine {
         let wants_omp_persistent = chat_kind != "automation"
             && BotAgent::from_str_lossy(eff_agent) == BotAgent::Omp
             && overrides.omp_extension_file.is_none();
-        let mut overrides = overrides;
         if wants_omp_persistent {
             let defaults = self.db.get_automation_defaults().unwrap_or_default();
             let resolved_p = resolve_automation_exec_config(
@@ -1223,6 +1251,75 @@ impl LocalEngine {
                     .update_chat_pane(chat_id, session_name, pane_id, Some("open"))?;
                 Ok(json!({ "ok": true }))
             }
+            "bots.resolve_thread_chat" => {
+                let slug = req_str(&params, "slug")?;
+                let raw_thread = req_str(&params, "thread_key")?;
+                let thread_key = crate::headless::sanitize_thread_key(raw_thread)
+                    .unwrap_or_else(|| "home".to_string());
+                let create_if_missing = params
+                    .get("create_if_missing")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let title = params.get("title").and_then(Value::as_str);
+                let agent_override = params
+                    .get("agent")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let rec = self
+                    .db
+                    .get_bot_by_slug(slug)?
+                    .ok_or_else(|| format!("bot_not_found: '{slug}'"))?;
+                if thread_key == "home" {
+                    let chat = self.db.ensure_home_chat(&rec)?;
+                    return Ok(json!({ "chat": chat, "created": false }));
+                }
+                if let Some(existing) = self.db.find_chat_by_thread(&rec.id, &thread_key)? {
+                    return Ok(json!({ "chat": existing, "created": false }));
+                }
+                if !create_if_missing {
+                    return Ok(json!({ "chat": Value::Null, "created": false }));
+                }
+                let eff_agent = agent_override.unwrap_or(&rec.agent);
+                let init_sid = eff_agent
+                    .eq_ignore_ascii_case("omp")
+                    .then(|| uuid::Uuid::new_v4().to_string());
+                let chat_title = title
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| crate::headless::thread_chat_title(&thread_key, None));
+                let created = self.db.create_thread_chat(
+                    &rec.id,
+                    "thread",
+                    &chat_title,
+                    eff_agent,
+                    Some(format!("bot:{}", rec.slug)),
+                    Some(&thread_key),
+                    init_sid.as_deref(),
+                )?;
+                Ok(json!({ "chat": created, "created": true }))
+            }
+            "bots.set_chat_session" => {
+                let chat_id = req_str(&params, "chat_id")?;
+                let sid = params
+                    .get("provider_session_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                self.db.set_chat_provider_session_id(chat_id, sid)?;
+                Ok(json!({ "ok": true }))
+            }
+            "bots.run_headless_turn" => {
+                let slug = req_str(&params, "slug")?;
+                let chat_id = req_str(&params, "chat_id")?;
+                let thread_key = params
+                    .get("thread_key")
+                    .and_then(Value::as_str)
+                    .unwrap_or("home");
+                let pid = self.spawn_headless_turn(slug, chat_id, thread_key)?;
+                Ok(json!({ "ok": true, "started": true, "pid": pid }))
+            }
             "memory.list" => {
                 let slug = req_str(&params, "slug")?;
                 let rec = self
@@ -1578,6 +1675,9 @@ impl LocalEngine {
                             body: turn_body.clone(),
                             payload_json: None,
                             reply_to_id: None,
+                            thread_key: Some(format!("item:{item_id}")),
+                            wake_state: None,
+                            wake_mode: None,
                         })
                         .ok()
                         .map(|m| m.id)
@@ -1738,6 +1838,9 @@ impl LocalEngine {
                         body: body.clone(),
                         payload_json: None,
                         reply_to_id: None,
+                        thread_key: Some(format!("item:{item_id}")),
+                        wake_state: None,
+                        wake_mode: None,
                     })?;
                     (Some(rec.slug.clone()), Some(mail.id), Some(body))
                 } else {
@@ -2050,6 +2153,9 @@ impl LocalEngine {
                     body: body.to_string(),
                     payload_json: params.get("files").map(|f| f.to_string()),
                     reply_to_id: None,
+                    thread_key: res.task.item_id.map(|id| format!("item:{id}")),
+                    wake_state: None,
+                    wake_mode: None,
                 })?;
                 Ok(json!({
                     "dispatch": res.dispatch,
@@ -2175,9 +2281,33 @@ impl LocalEngine {
                     }
                 }
 
+                let reply_to_id = params
+                    .get("reply_to_id")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
+                let parent_thread = reply_to_id
+                    .as_deref()
+                    .and_then(|rid| self.db.get_mail(rid).ok().flatten())
+                    .and_then(|pm| pm.thread_key);
+                let thread_key = crate::headless::derive_thread_key(
+                    params.get("thread_key").and_then(Value::as_str),
+                    item_id,
+                    &msg_type,
+                    &from,
+                    parent_thread.as_deref(),
+                    reply_to_id.as_deref(),
+                );
+                let wake_state = params
+                    .get("wake_state")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
+                let wake_mode = params
+                    .get("wake_mode")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
                 let mail = self.db.send_mail(NewMailInput {
                     from_addr: from.clone(),
-                    to_addr: to,
+                    to_addr: to.clone(),
                     to_chat_id: params
                         .get("to_chat_id")
                         .and_then(Value::as_str)
@@ -2189,11 +2319,20 @@ impl LocalEngine {
                     subject,
                     body: body.to_string(),
                     payload_json: params.get("payload").map(|v| v.to_string()),
-                    reply_to_id: params
-                        .get("reply_to_id")
-                        .and_then(Value::as_str)
-                        .map(ToString::to_string),
+                    reply_to_id,
+                    thread_key: Some(thread_key),
+                    wake_state,
+                    wake_mode,
                 })?;
+                if let Some(rest) = to.strip_prefix("bot:") {
+                    let (t_host, t_slug) = rest.split_once('/').unwrap_or(("local", rest));
+                    if (t_host.eq_ignore_ascii_case("local")
+                        || t_host.eq_ignore_ascii_case(&self.local_host_name()))
+                        && self.db.get_bot_by_slug(t_slug).ok().flatten().is_some()
+                    {
+                        let _ = crate::headless::write_mail_file(&self.paths.bot_home(t_slug), &mail);
+                    }
+                }
                 if let Some(eid) = escalated_item_id {
                     let _ = self.db.add_item_link(eid, "mail", &mail.id, Some(&from));
                     if let Some(did) = &mail.dispatch_id {
@@ -2205,6 +2344,90 @@ impl LocalEngine {
                     }
                 }
                 Ok(json!({ "mail": mail }))
+            }
+            "mail.get" => {
+                let id = req_str(&params, "id")?;
+                let mail = self.db.get_mail(id)?;
+                Ok(json!({ "mail": mail }))
+            }
+            "mail.pending_wakes" => {
+                let to_addr = params
+                    .get("to_addr")
+                    .and_then(Value::as_str)
+                    .map(|s| self.normalize_local_bot_addr(s))
+                    .or_else(|| {
+                        params
+                            .get("bot_slug")
+                            .and_then(Value::as_str)
+                            .map(|slug| format!("bot:{}/{slug}", self.local_host_name()))
+                    });
+                let thread_key = params.get("thread_key").and_then(Value::as_str);
+                let max_attempts = params
+                    .get("max_attempts")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(crate::headless::MAX_WAKE_ATTEMPTS as u64) as u32;
+                let limit = params.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize;
+                let messages = self
+                    .db
+                    .list_pending_wakes(to_addr.as_deref(), thread_key, max_attempts, limit)?;
+                Ok(json!({ "messages": messages }))
+            }
+            "mail.claim_wakes" => {
+                let ids: Vec<String> = params
+                    .get("mail_ids")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(ToString::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let messages = self.db.claim_pending_wakes(&ids)?;
+                Ok(json!({ "messages": messages }))
+            }
+            "mail.mark_wakes_delivered" => {
+                let ids: Vec<String> = params
+                    .get("mail_ids")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(ToString::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let delivery_tag = req_str(&params, "delivery_tag")?;
+                let ack = params.get("ack").and_then(Value::as_bool).unwrap_or(true);
+                let updated = self.db.mark_wakes_delivered(&ids, delivery_tag, ack)?;
+                Ok(json!({ "ok": true, "updated": updated }))
+            }
+            "mail.requeue_wakes" => {
+                let ids: Vec<String> = params
+                    .get("mail_ids")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(ToString::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let error = params.get("error").and_then(Value::as_str).unwrap_or("delivery_failed");
+                let max_attempts = params
+                    .get("max_attempts")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(crate::headless::MAX_WAKE_ATTEMPTS as u64) as u32;
+                let updated = self.db.requeue_or_fail_wakes(&ids, error, max_attempts)?;
+                Ok(json!({ "ok": true, "updated": updated }))
+            }
+            "mail.set_wake_state" => {
+                let mail_id = req_str(&params, "mail_id")?;
+                let state = req_str(&params, "state")?;
+                let mode = params.get("mode").and_then(Value::as_str);
+                let error = params.get("error").and_then(Value::as_str);
+                self.db.set_mail_wake_state(mail_id, state, mode, error)?;
+                Ok(json!({ "ok": true }))
             }
             "mail.check" => {
                 let to = self.normalize_local_bot_addr(req_str(&params, "to")?);
@@ -2602,10 +2825,15 @@ impl LocalEngine {
                     text,
                     &format!("{}/{}", rec.host_name, rec.slug),
                 );
+                let wake_mode = params
+                    .get("wake_mode")
+                    .and_then(Value::as_str)
+                    .unwrap_or("auto")
+                    .to_string();
                 let mail = self.db.send_mail(NewMailInput {
                     from_addr: format!("group:{group_id}"),
                     to_addr: format!("bot:{}/{}", self.local_host_name(), rec.slug),
-                    to_chat_id: rec.home_chat_id,
+                    to_chat_id: None,
                     run_id: None,
                     dispatch_id: None,
                     item_id: None,
@@ -2614,7 +2842,11 @@ impl LocalEngine {
                     body,
                     payload_json: Some(params.to_string()),
                     reply_to_id: None,
+                    thread_key: Some(format!("group:{group_id}")),
+                    wake_state: Some("pending".into()),
+                    wake_mode: Some(wake_mode),
                 })?;
+                let _ = crate::headless::write_mail_file(&self.paths.bot_home(&rec.slug), &mail);
                 Ok(json!({ "ok": true, "mail_id": mail.id, "mail": mail }))
             }
             "connectors.create" => {

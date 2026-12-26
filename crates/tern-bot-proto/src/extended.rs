@@ -422,6 +422,8 @@ pub struct MailMessageSummary {
     pub from_addr: String,
     pub to_addr: String,
     #[serde(default)]
+    pub to_chat_id: Option<String>,
+    #[serde(default)]
     pub run_id: Option<String>,
     #[serde(default)]
     pub dispatch_id: Option<String>,
@@ -434,11 +436,38 @@ pub struct MailMessageSummary {
     #[serde(default)]
     pub reply_to_id: Option<String>,
     #[serde(default)]
+    pub thread_key: Option<String>,
+    #[serde(default)]
+    pub wake_state: Option<String>,
+    #[serde(default)]
+    pub wake_mode: Option<String>,
+    #[serde(default)]
+    pub wake_attempts: u32,
+    #[serde(default)]
+    pub wake_error: Option<String>,
+    #[serde(default)]
     pub delivery_id: Option<String>,
     #[serde(default)]
     pub acked_at: Option<i64>,
     #[serde(default)]
     pub created_at: i64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct WakeDeliveryReceipt {
+    pub status: String,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub thread_key: Option<String>,
+    #[serde(default)]
+    pub chat_id: Option<String>,
+    #[serde(default)]
+    pub pane_id: Option<u64>,
+    #[serde(default)]
+    pub provider_session_id: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

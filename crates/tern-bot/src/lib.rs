@@ -7,6 +7,7 @@ pub mod daemon;
 pub mod db;
 pub mod engine;
 pub mod groups;
+pub mod headless;
 pub mod home;
 pub mod hub;
 // [omp-persistent]

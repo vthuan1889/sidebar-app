@@ -66,13 +66,17 @@ pub fn run_daemon(paths: Paths, listen: Option<&str>) -> Result<(), String> {
     atomic_write_text(&paths.daemon_endpoint_path(), &info_json, true)
         .map_err(|e| format!("write daemon.json failed: {e}"))?;
 
-    // Periodic enabled remote host sync & auto-update check.
+    // Recover any stale in_flight wakes left by a previous daemon process.
+    let _ = hub.recover_stale_wakes();
+
+    // Periodic enabled remote host sync, stale wake recovery & auto-update check.
     let hub_sync = Arc::clone(&hub);
     std::thread::Builder::new()
         .name("tern-bot-remote-sync".into())
         .spawn(move || {
             loop {
                 std::thread::sleep(Duration::from_secs(15));
+                hub_sync.recover_and_flush_pending_wakes();
                 hub_sync.sync_enabled_remote_hosts();
             }
         })

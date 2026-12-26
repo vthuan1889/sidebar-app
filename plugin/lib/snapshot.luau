@@ -590,6 +590,9 @@ function M.collect(cx: WindowCx): { [string]: any }
 						waiting_kind = pwaiting_kind,
 						waiting_prompt = pwaiting_prompt,
 						waiting_options = pwaiting_options,
+						provider_session_id = if agy_meta and type(agy_meta.conversation_id) == "string" and #agy_meta.conversation_id >= 8
+							then agy_meta.conversation_id
+							else nil,
 						unread = punread,
 						alert = pinfo.alert == true,
 						icon = picon,

@@ -665,6 +665,9 @@ impl Db {
                 body: body.clone(),
                 payload_json: None,
                 reply_to_id: None,
+                thread_key: Some(format!("item:{item_id}")),
+                wake_state: None,
+                wake_mode: None,
             })?;
             let slug = bot_ref.split_once('/').map_or(bot_ref.as_str(), |(_, s)| s).to_string();
             checked.push((slug, body));

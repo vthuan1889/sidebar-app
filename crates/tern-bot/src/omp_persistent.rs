@@ -719,6 +719,9 @@ pub fn handle_event(engine: &LocalEngine, params: &Value) -> Result<Value, Strin
                 body: context.clone(),
                 payload_json: None,
                 reply_to_id: None,
+                thread_key: preferred_item.map(|id| format!("item:{id}")),
+                wake_state: None,
+                wake_mode: None,
             });
             if let Some(b) = &bot {
                 escalated_item_id = escalate_needs_you(

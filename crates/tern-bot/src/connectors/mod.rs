@@ -158,6 +158,9 @@ pub fn handle_incoming_external_message(
             .to_string(),
         ),
         reply_to_id: None,
+        thread_key: Some(format!("ext:{source}:{external_user_id}").to_ascii_lowercase()),
+        wake_state: None,
+        wake_mode: None,
     })?;
 
     hub.notify_mail_change();
@@ -171,10 +174,14 @@ pub fn handle_incoming_external_message(
             host,
             bot_slug: rec.slug.clone(),
             target_chat_id: chat_id,
+            thread_key: mail.thread_key.clone(),
+            title: None,
             mail_id: Some(mail.id.clone()),
+            mail_summary: Some(mail.clone()),
             msg_type: "external_message".into(),
             body: safe_body,
             policy: WakePolicy::NudgeIfOpen,
+            wake_mode: crate::hub::WakeMode::NudgeIfOpen,
             ack_on_push: true,
             queue_if_waiting: true,
             hop_count: 0,

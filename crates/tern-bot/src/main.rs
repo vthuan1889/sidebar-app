@@ -227,6 +227,16 @@ enum Commands {
     BuildId,
     /// Print deterministic sidebar-app plugin stamp (<version>+<hash>)
     PluginStamp,
+    /// Internal: run detached headless turn loop for a bot thread chat
+    #[command(hide = true)]
+    HeadlessTurn {
+        #[arg(long)]
+        slug: String,
+        #[arg(long)]
+        chat: String,
+        #[arg(long)]
+        thread: String,
+    },
     // [omp-persistent:start]
     /// Internal callback used by the embedded OMP persistent-mode extension
     #[command(hide = true, name = "omp-persistent-event")]
@@ -473,9 +483,22 @@ enum MailCommands {
         #[arg(long, default_value = "")]
         subject: String,
         #[arg(long)]
-        body: String,
+        body: Option<String>,
+        #[arg(long)]
+        body_file: Option<String>,
+        #[arg(long)]
+        thread: Option<String>,
+        #[arg(long)]
+        item: Option<i64>,
         #[arg(long)]
         nudge: bool,
+        #[arg(long, default_value = "auto")]
+        wake_mode: String,
+    },
+    Read {
+        id: String,
+        #[arg(long)]
+        host: Option<String>,
     },
     Ask {
         #[arg(long)]
@@ -494,6 +517,12 @@ enum MailCommands {
         resume: Option<String>,
         #[arg(long)]
         escalate_item: bool,
+        #[arg(long)]
+        thread: Option<String>,
+        #[arg(long)]
+        nudge: bool,
+        #[arg(long, default_value = "auto")]
+        wake_mode: String,
     },
     Check {
         #[arg(long)]
@@ -510,9 +539,15 @@ enum MailCommands {
     Reply {
         id: String,
         #[arg(long)]
-        body: String,
+        body: Option<String>,
+        #[arg(long)]
+        body_file: Option<String>,
         #[arg(long, default_value = "coordinator")]
         from: String,
+        #[arg(long)]
+        nudge: bool,
+        #[arg(long, default_value = "auto")]
+        wake_mode: String,
     },
     Done {
         #[arg(long)]
@@ -712,9 +747,13 @@ enum GroupCommands {
         #[arg(long, default_value = "owner")]
         from: String,
         #[arg(long)]
-        text: String,
+        text: Option<String>,
+        #[arg(long)]
+        text_file: Option<String>,
         #[arg(long, default_value_t = 0)]
         handoff_depth: u32,
+        #[arg(long, default_value = "auto")]
+        wake_mode: String,
     },
 }
 
@@ -2100,24 +2139,60 @@ fn run(cli: Cli) -> Result<(), String> {
                 msg_type,
                 subject,
                 body,
+                body_file,
+                thread,
+                item,
                 nudge,
+                wake_mode,
             } => {
+                let body_text = resolve_text_input(body, body_file, "--body", "--body-file")?;
                 let params = json!({
                     "from": from,
                     "to": to,
                     "msg_type": msg_type,
                     "subject": subject,
-                    "body": body,
+                    "body": body_text,
+                    "thread_key": thread,
+                    "item_id": item,
                     "nudge": nudge,
+                    "wake_mode": wake_mode,
                 });
                 let res = if read_daemon_endpoint(&paths).is_some() {
                     call_daemon_rpc(&paths, "hub.mail_send", params)?
                 } else {
                     call_host_or_local(&paths, "local", "mail.send", params)?
                 };
+                let mut out = json!({ "ok": true, "mail": res["mail"] });
+                if let Some(dlv) = res.get("delivery")
+                    && !dlv.is_null()
+                {
+                    out["delivery"] = dlv.clone();
+                }
+                print_val(&out, cli.json, || {
+                    let st = out
+                        .get("delivery")
+                        .and_then(|d| d.get("status"))
+                        .and_then(Value::as_str);
+                    if let Some(s) = st {
+                        format!(
+                            "Mail {} -> {to} ({s})",
+                            out["mail"]["id"].as_str().unwrap_or("")
+                        )
+                    } else {
+                        format!("Mail {} -> {to}", out["mail"]["id"].as_str().unwrap_or(""))
+                    }
+                });
+                Ok(())
+            }
+            MailCommands::Read { id, host } => {
+                let h = host.as_deref().unwrap_or("local");
+                let res = call_host_or_local(&paths, h, "mail.get", json!({ "id": id }))?;
+                if res["mail"].is_null() {
+                    return Err(format!("message_not_found: '{id}'"));
+                }
                 let out = json!({ "ok": true, "mail": res["mail"] });
                 print_val(&out, cli.json, || {
-                    format!("Mail {} -> {to}", out["mail"]["id"].as_str().unwrap_or(""))
+                    out["mail"]["body"].as_str().unwrap_or("").to_string()
                 });
                 Ok(())
             }
@@ -2130,6 +2205,9 @@ fn run(cli: Cli) -> Result<(), String> {
                 timeout_ms,
                 resume,
                 escalate_item,
+                thread,
+                nudge,
+                wake_mode,
             } => {
                 let did = resolve_dispatch_id_from_env(&paths, dispatch_id);
                 let from_addr = from
@@ -2156,6 +2234,9 @@ fn run(cli: Cli) -> Result<(), String> {
                         "body": question,
                         "options": opt_vec,
                         "escalate_item": escalate_item,
+                        "thread_key": thread,
+                        "nudge": nudge,
+                        "wake_mode": wake_mode,
                     });
                     let sent = if read_daemon_endpoint(&paths).is_some() {
                         call_daemon_rpc(&paths, "hub.mail_send", send_params)?
@@ -2288,15 +2369,44 @@ fn run(cli: Cli) -> Result<(), String> {
                     std::thread::sleep(std::time::Duration::from_millis(150));
                 }
             }
-            MailCommands::Reply { id, body, from } => {
-                let res = call_host_or_local(
-                    &paths,
-                    "local",
-                    "mail.reply",
-                    json!({ "id": id, "body": body, "from": from }),
-                )?;
-                let out = json!({ "ok": true, "mail": res["mail"] });
-                print_val(&out, cli.json, || format!("Replied to {id}"));
+            MailCommands::Reply {
+                id,
+                body,
+                body_file,
+                from,
+                nudge,
+                wake_mode,
+            } => {
+                let body_text = resolve_text_input(body, body_file, "--body", "--body-file")?;
+                let params = json!({
+                    "id": id,
+                    "body": body_text,
+                    "from": from,
+                    "nudge": nudge,
+                    "wake_mode": wake_mode,
+                });
+                let res = if read_daemon_endpoint(&paths).is_some() {
+                    call_daemon_rpc(&paths, "hub.mail_reply", params)?
+                } else {
+                    call_host_or_local(&paths, "local", "mail.reply", params)?
+                };
+                let mut out = json!({ "ok": true, "mail": res["mail"] });
+                if let Some(dlv) = res.get("delivery")
+                    && !dlv.is_null()
+                {
+                    out["delivery"] = dlv.clone();
+                }
+                print_val(&out, cli.json, || {
+                    let st = out
+                        .get("delivery")
+                        .and_then(|d| d.get("status"))
+                        .and_then(Value::as_str);
+                    if let Some(s) = st {
+                        format!("Replied to {id} ({s})")
+                    } else {
+                        format!("Replied to {id}")
+                    }
+                });
                 Ok(())
             }
             MailCommands::Done {
@@ -2686,8 +2796,11 @@ fn run(cli: Cli) -> Result<(), String> {
                 group,
                 from,
                 text,
+                text_file,
                 handoff_depth,
+                wake_mode,
             } => {
+                let body_text = resolve_text_input(text, text_file, "--text", "--text-file")?;
                 let res = if read_daemon_endpoint(&paths).is_some() {
                     call_daemon_rpc(
                         &paths,
@@ -2695,21 +2808,24 @@ fn run(cli: Cli) -> Result<(), String> {
                         json!({
                             "group_id": group,
                             "from": from,
-                            "text": text,
+                            "text": body_text,
                             "handoff_depth": handoff_depth,
+                            "wake_mode": wake_mode,
                         }),
                     )?
                 } else {
                     let eng = std::sync::Arc::new(LocalEngine::open(paths.clone())?);
                     let hub = std::sync::Arc::new(tern_bot::hub::Hub::new(eng));
                     let ak = if from == "owner" { "owner" } else { "bot" };
-                    let post_res = tern_bot::groups::post_group_message(
+                    let wm = tern_bot::hub::WakeMode::from_str_lossy(&wake_mode);
+                    let post_res = tern_bot::groups::post_group_message_with_mode(
                         &hub,
                         &group,
                         ak,
                         &from,
-                        &text,
+                        &body_text,
                         handoff_depth,
+                        wm,
                     )?;
                     serde_json::to_value(post_res).unwrap_or_default()
                 };
@@ -2717,6 +2833,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     "ok": true,
                     "message": res["message"],
                     "delivered_to": res["delivered_to"],
+                    "deliveries": res["deliveries"],
                     "handoff_capped": res["handoff_capped"],
                 });
                 print_val(&out, cli.json, || {
@@ -3014,6 +3131,59 @@ fn run(cli: Cli) -> Result<(), String> {
                 Ok(())
             }
         },
+        Commands::HeadlessTurn {
+            slug,
+            chat,
+            thread,
+        } => {
+            let eng = LocalEngine::open(paths.clone())?;
+            let summary =
+                tern_bot::headless::run_headless_turn_loop(&eng, &slug, &chat, &thread, None)?;
+            let out = json!({
+                "ok": true,
+                "turns": summary.turns,
+                "delivered": summary.delivered_mail_ids,
+                "provider_session_id": summary.provider_session_id,
+                "stopped_reason": summary.stopped_reason,
+            });
+            print_val(&out, cli.json, || {
+                format!(
+                    "Headless turn loop finished ({}, {} turn(s))",
+                    summary.stopped_reason, summary.turns
+                )
+            });
+            Ok(())
+        }
+    }
+}
+
+fn resolve_text_input(
+    inline: Option<String>,
+    file: Option<String>,
+    inline_flag: &str,
+    file_flag: &str,
+) -> Result<String, String> {
+    match (inline, file) {
+        (Some(_), Some(_)) => Err(format!(
+            "invalid_params: specify only one of {inline_flag} or {file_flag}"
+        )),
+        (None, None) => Err(format!(
+            "invalid_params: missing {inline_flag} or {file_flag}"
+        )),
+        (Some(text), None) => Ok(text),
+        (None, Some(path)) => {
+            if path.trim() == "-" {
+                use std::io::Read;
+                let mut buf = String::new();
+                std::io::stdin()
+                    .read_to_string(&mut buf)
+                    .map_err(|e| format!("read stdin failed: {e}"))?;
+                Ok(buf)
+            } else {
+                std::fs::read_to_string(path.trim())
+                    .map_err(|e| format!("read {file_flag} '{path}' failed: {e}"))
+            }
+        }
     }
 }
 

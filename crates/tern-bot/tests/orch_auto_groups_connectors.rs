@@ -552,7 +552,8 @@ fn cross_host_bot_group_and_handoff_cap() {
 
     let bin = env!("CARGO_BIN_EXE_tern-bot");
     let mut cmd = Command::new(bin);
-    cmd.arg("--data-dir").arg(&remote_paths.root).arg("serve-stdio");
+    cmd.arg("--data-dir").arg(&remote_paths.root).arg("serve-stdio")
+        .env("TERN_BOT_DISABLE_HEADLESS", "1");
     cmd.env("TERN_BOT_HOST_NAME", "linux-prod");
     let transport: Arc<dyn HostTransport> =
         Arc::new(SshStdioTransport::spawn_command("linux-prod".into(), cmd).unwrap());
@@ -905,7 +906,8 @@ fn automation_update_and_remote_sync() {
     // 4. Remote host sync & remote auto.update via SshStdioTransport.
     let bin = env!("CARGO_BIN_EXE_tern-bot");
     let mut cmd = Command::new(bin);
-    cmd.arg("--data-dir").arg(&remote_paths.root).arg("serve-stdio");
+    cmd.arg("--data-dir").arg(&remote_paths.root).arg("serve-stdio")
+        .env("TERN_BOT_DISABLE_HEADLESS", "1");
     cmd.env("TERN_BOT_HOST_NAME", "linux-prod");
     let transport: Arc<dyn HostTransport> =
         Arc::new(SshStdioTransport::spawn_command("linux-prod".into(), cmd).unwrap());

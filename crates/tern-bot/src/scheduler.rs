@@ -349,6 +349,9 @@ fn run_body(
                 body: prompt_body.clone(),
                 payload_json: None,
                 reply_to_id: None,
+                thread_key: auto.linked_item_id.map(|id| format!("item:{id}")),
+                wake_state: None,
+                wake_mode: None,
             })?;
             hub.notify_mail_change();
             state.lock().unwrap().look_around_fps.insert(auto.id.clone(), fp);
@@ -373,6 +376,9 @@ fn run_body(
                 body: body.clone(),
                 payload_json: None,
                 reply_to_id: None,
+                thread_key: auto.linked_item_id.map(|id| format!("item:{id}")),
+                wake_state: None,
+                wake_mode: None,
             })?;
             hub.notify_mail_change();
             dispatch_automation_execution(hub, auto, rec, arun_id, &body)?;
@@ -500,6 +506,7 @@ fn dispatch_automation_execution(
             // [omp-persistent]
             omp_extension_file,
             skip_permissions: true,
+            is_new_session: false,
         };
         let prep = hub.engine.prepare_open_chat_with_options(
             &rec.slug,
@@ -567,10 +574,14 @@ fn nudge_home_pane(hub: &Arc<Hub>, rec: &BotRecord, _new_chat: bool, _title: &st
         host,
         bot_slug: rec.slug.clone(),
         target_chat_id: rec.home_chat_id.clone(),
+        thread_key: Some("home".into()),
+        title: None,
         mail_id: None,
+        mail_summary: None,
         msg_type: "item".into(),
         body: body.to_string(),
         policy: WakePolicy::NudgeIfOpen,
+        wake_mode: crate::hub::WakeMode::NudgeIfOpen,
         ack_on_push: true,
         queue_if_waiting: true,
         hop_count: 0,

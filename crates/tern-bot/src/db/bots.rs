@@ -242,35 +242,63 @@ impl Db {
     }
 
     pub fn ensure_home_chat(&self, bot: &BotRecord) -> Result<BotChatSummary, String> {
-        if let Some(chat_id) = &bot.home_chat_id
-            && let Some(c) = self.get_chat(chat_id)?
-        {
-            return Ok(c);
+        let mut found = if let Some(chat_id) = &bot.home_chat_id {
+            self.get_chat(chat_id)?
+        } else {
+            None
+        };
+        if found.is_none() {
+            let chats = self.list_chats(&bot.id, false)?;
+            if let Some(home) = chats.into_iter().find(|c| c.kind == "home") {
+                let conn = self.conn();
+                conn.execute(
+                    "UPDATE bots SET home_chat_id=?1 WHERE id=?2",
+                    params![home.id, bot.id],
+                )
+                .map_err(|e| format!("link home chat failed: {e}"))?;
+                found = Some(home);
+            }
         }
-        let chats = self.list_chats(&bot.id, false)?;
-        if let Some(home) = chats.into_iter().find(|c| c.kind == "home") {
+        let mut chat = match found {
+            Some(c) => c,
+            None => {
+                let init_sid = bot
+                    .agent
+                    .eq_ignore_ascii_case("omp")
+                    .then(|| uuid::Uuid::new_v4().to_string());
+                let created = self.create_thread_chat(
+                    &bot.id,
+                    "home",
+                    &format!("{} Chat", bot.name),
+                    &bot.agent,
+                    Some(format!("bot:{}", bot.slug)),
+                    Some("home"),
+                    init_sid.as_deref(),
+                )?;
+                let conn = self.conn();
+                conn.execute(
+                    "UPDATE bots SET home_chat_id=?1 WHERE id=?2",
+                    params![created.id, bot.id],
+                )
+                .map_err(|e| format!("save home chat id failed: {e}"))?;
+                created
+            }
+        };
+        if chat.thread_key.as_deref() != Some("home") {
             let conn = self.conn();
             conn.execute(
-                "UPDATE bots SET home_chat_id=?1 WHERE id=?2",
-                params![home.id, bot.id],
+                "UPDATE bot_chats SET thread_key = 'home' WHERE id = ?1 AND (thread_key IS NULL OR thread_key = '')",
+                [&chat.id],
             )
-            .map_err(|e| format!("link home chat failed: {e}"))?;
-            return Ok(home);
+            .map_err(|e| format!("set home thread_key failed: {e}"))?;
+            chat.thread_key = Some("home".into());
         }
-        let created = self.create_chat(
-            &bot.id,
-            "home",
-            &format!("{} Chat", bot.name),
-            &bot.agent,
-            Some(format!("bot:{}", bot.slug)),
-        )?;
-        let conn = self.conn();
-        conn.execute(
-            "UPDATE bots SET home_chat_id=?1 WHERE id=?2",
-            params![created.id, bot.id],
-        )
-        .map_err(|e| format!("save home chat id failed: {e}"))?;
-        Ok(created)
+        if chat.provider_session_id.is_none() && chat.agent.eq_ignore_ascii_case("omp") {
+            let sid = uuid::Uuid::new_v4().to_string();
+            self.set_chat_provider_session_id(&chat.id, Some(&sid))?;
+            chat.provider_session_id = Some(sid);
+        }
+        Ok(chat)
     }
 
     pub fn create_chat(
@@ -281,14 +309,47 @@ impl Db {
         agent: &str,
         tern_session_name: Option<String>,
     ) -> Result<BotChatSummary, String> {
+        let thread_key = (kind == "home").then_some("home");
+        self.create_thread_chat(
+            bot_id,
+            kind,
+            title,
+            agent,
+            tern_session_name,
+            thread_key,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_thread_chat(
+        &self,
+        bot_id: &str,
+        kind: &str,
+        title: &str,
+        agent: &str,
+        tern_session_name: Option<String>,
+        thread_key: Option<&str>,
+        provider_session_id: Option<&str>,
+    ) -> Result<BotChatSummary, String> {
         let now = now_unix_ms();
         let id = format!("chat_{}", uuid::Uuid::new_v4().simple());
         let conn = self.conn();
         conn.execute(
             "INSERT INTO bot_chats (
-                id, bot_id, kind, title, tern_session_name, agent, status, updated_at
-            ) VALUES (?1,?2,?3,?4,?5,?6,'open',?7)",
-            params![id, bot_id, kind, title, tern_session_name, agent, now],
+                id, bot_id, kind, title, tern_session_name, agent, provider_session_id, thread_key, status, updated_at
+            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,'open',?9)",
+            params![
+                id,
+                bot_id,
+                kind,
+                title,
+                tern_session_name,
+                agent,
+                provider_session_id,
+                thread_key,
+                now
+            ],
         )
         .map_err(|e| format!("create chat failed: {e}"))?;
         Ok(BotChatSummary {
@@ -298,6 +359,8 @@ impl Db {
             title: title.to_string(),
             tern_session_name,
             tern_pane_id: None,
+            provider_session_id: provider_session_id.map(ToString::to_string),
+            thread_key: thread_key.map(ToString::to_string),
             agent: agent.to_string(),
             status: "open".to_string(),
             last_ask: None,
@@ -309,7 +372,8 @@ impl Db {
     pub fn get_chat(&self, chat_id: &str) -> Result<Option<BotChatSummary>, String> {
         let conn = self.conn();
         conn.query_row(
-            "SELECT id, bot_id, kind, title, tern_session_name, tern_pane_id, agent, status, last_ask, last_answer, updated_at
+            "SELECT id, bot_id, kind, title, tern_session_name, tern_pane_id, agent, status,
+                    last_ask, last_answer, updated_at, provider_session_id, thread_key
              FROM bot_chats WHERE id = ?1",
             [chat_id],
             row_to_chat_summary,
@@ -321,7 +385,8 @@ impl Db {
     pub fn get_chat_by_pane(&self, pane_id: u64) -> Result<Option<BotChatSummary>, String> {
         let conn = self.conn();
         conn.query_row(
-            "SELECT id, bot_id, kind, title, tern_session_name, tern_pane_id, agent, status, last_ask, last_answer, updated_at
+            "SELECT id, bot_id, kind, title, tern_session_name, tern_pane_id, agent, status,
+                    last_ask, last_answer, updated_at, provider_session_id, thread_key
              FROM bot_chats WHERE tern_pane_id = ?1 ORDER BY updated_at DESC LIMIT 1",
             [pane_id as i64],
             row_to_chat_summary,
@@ -330,13 +395,34 @@ impl Db {
         .map_err(|e| format!("query chat by pane failed: {e}"))
     }
 
+    pub fn find_chat_by_thread(
+        &self,
+        bot_id: &str,
+        thread_key: &str,
+    ) -> Result<Option<BotChatSummary>, String> {
+        let conn = self.conn();
+        conn.query_row(
+            "SELECT id, bot_id, kind, title, tern_session_name, tern_pane_id, agent, status,
+                    last_ask, last_answer, updated_at, provider_session_id, thread_key
+             FROM bot_chats
+             WHERE bot_id = ?1 AND thread_key = ?2 AND status != 'closed'
+             ORDER BY updated_at DESC LIMIT 1",
+            params![bot_id, thread_key],
+            row_to_chat_summary,
+        )
+        .optional()
+        .map_err(|e| format!("query chat by thread failed: {e}"))
+    }
+
     pub fn list_chats(&self, bot_id: &str, include_closed: bool) -> Result<Vec<BotChatSummary>, String> {
         let conn = self.conn();
         let sql = if include_closed {
-            "SELECT id, bot_id, kind, title, tern_session_name, tern_pane_id, agent, status, last_ask, last_answer, updated_at
+            "SELECT id, bot_id, kind, title, tern_session_name, tern_pane_id, agent, status,
+                    last_ask, last_answer, updated_at, provider_session_id, thread_key
              FROM bot_chats WHERE bot_id = ?1 ORDER BY CASE WHEN kind='home' THEN 0 ELSE 1 END, updated_at DESC"
         } else {
-            "SELECT id, bot_id, kind, title, tern_session_name, tern_pane_id, agent, status, last_ask, last_answer, updated_at
+            "SELECT id, bot_id, kind, title, tern_session_name, tern_pane_id, agent, status,
+                    last_ask, last_answer, updated_at, provider_session_id, thread_key
              FROM bot_chats WHERE bot_id = ?1 AND status != 'closed' ORDER BY CASE WHEN kind='home' THEN 0 ELSE 1 END, updated_at DESC"
         };
         let mut stmt = conn.prepare(sql).map_err(|e| format!("prepare chats failed: {e}"))?;
@@ -348,6 +434,52 @@ impl Db {
             out.push(r.map_err(|e| format!("read chat row failed: {e}"))?);
         }
         Ok(out)
+    }
+
+    pub fn set_chat_provider_session_id(
+        &self,
+        chat_id: &str,
+        provider_session_id: Option<&str>,
+    ) -> Result<(), String> {
+        let conn = self.conn();
+        conn.execute(
+            "UPDATE bot_chats SET provider_session_id = ?1, updated_at = ?2 WHERE id = ?3",
+            params![provider_session_id, now_unix_ms(), chat_id],
+        )
+        .map_err(|e| format!("update provider_session_id failed: {e}"))?;
+        Ok(())
+    }
+
+    pub fn set_chat_status(
+        &self,
+        chat_id: &str,
+        status: &str,
+        last_answer: Option<&str>,
+    ) -> Result<(), String> {
+        let conn = self.conn();
+        conn.execute(
+            "UPDATE bot_chats
+             SET status = ?1,
+                 last_answer = COALESCE(?2, last_answer),
+                 updated_at = ?3
+             WHERE id = ?4",
+            params![status, last_answer, now_unix_ms(), chat_id],
+        )
+        .map_err(|e| format!("update chat status failed: {e}"))?;
+        Ok(())
+    }
+
+    pub fn count_working_headless_chats(&self, bot_id: &str, exclude_chat_id: &str) -> Result<u32, String> {
+        let conn = self.conn();
+        let n: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM bot_chats
+                 WHERE bot_id = ?1 AND id != ?2 AND status = 'working' AND tern_pane_id IS NULL",
+                params![bot_id, exclude_chat_id],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("count working headless chats failed: {e}"))?;
+        Ok(n.max(0) as u32)
     }
 
     pub fn update_chat_pane(
@@ -501,7 +633,7 @@ impl Db {
             let mut cstmt = conn
                 .prepare(
                     "SELECT id, bot_id, kind, title, tern_session_name, tern_pane_id, agent, status,
-                            last_ask, last_answer, updated_at
+                            last_ask, last_answer, updated_at, provider_session_id, thread_key
                      FROM bot_chats
                      WHERE status != 'closed'
                      ORDER BY CASE WHEN kind='home' THEN 0 ELSE 1 END, updated_at DESC",
@@ -987,6 +1119,8 @@ fn row_to_chat_summary(r: &rusqlite::Row<'_>) -> rusqlite::Result<BotChatSummary
         title: r.get(3)?,
         tern_session_name: r.get(4)?,
         tern_pane_id: pane_i.and_then(|v| u64::try_from(v).ok()),
+        provider_session_id: r.get(11)?,
+        thread_key: r.get(12)?,
         agent: r.get(6)?,
         status: r.get(7)?,
         last_ask: r.get(8)?,

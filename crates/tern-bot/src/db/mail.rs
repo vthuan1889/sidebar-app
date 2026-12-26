@@ -5,6 +5,10 @@ use crate::paths::now_unix_ms;
 
 use super::Db;
 
+const MAIL_SELECT_COLS: &str = "id, from_addr, to_addr, to_chat_id, run_id, dispatch_id, item_id, \
+    msg_type, subject, body, reply_to_id, thread_key, wake_state, wake_mode, wake_attempts, \
+    wake_error, delivery_id, acked_at, created_at";
+
 #[derive(Clone, Debug)]
 pub struct NewMailInput {
     pub from_addr: String,
@@ -18,6 +22,9 @@ pub struct NewMailInput {
     pub body: String,
     pub payload_json: Option<String>,
     pub reply_to_id: Option<String>,
+    pub thread_key: Option<String>,
+    pub wake_state: Option<String>,
+    pub wake_mode: Option<String>,
 }
 
 impl Db {
@@ -29,8 +36,9 @@ impl Db {
             conn.execute(
                 "INSERT INTO mail_messages (
                     id, from_addr, to_addr, to_chat_id, run_id, dispatch_id, item_id,
-                    msg_type, subject, body, payload_json, reply_to_id, created_at
-                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+                    msg_type, subject, body, payload_json, reply_to_id,
+                    thread_key, wake_state, wake_mode, wake_attempts, created_at
+                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,0,?16)",
                 params![
                     id,
                     input.from_addr,
@@ -44,6 +52,9 @@ impl Db {
                     input.body,
                     input.payload_json,
                     input.reply_to_id,
+                    input.thread_key,
+                    input.wake_state,
+                    input.wake_mode,
                     now
                 ],
             )
@@ -55,21 +66,19 @@ impl Db {
 
     pub fn get_mail(&self, id: &str) -> Result<Option<MailMessageSummary>, String> {
         let conn = self.conn();
-        conn.query_row(
-            "SELECT id, from_addr, to_addr, run_id, dispatch_id, item_id, msg_type, subject, body,
-                    reply_to_id, delivery_id, acked_at, created_at
-             FROM mail_messages WHERE id = ?1",
-            [id],
-            row_to_mail,
-        )
-        .optional()
-        .map_err(|e| format!("query mail failed: {e}"))
+        let sql = format!("SELECT {MAIL_SELECT_COLS} FROM mail_messages WHERE id = ?1");
+        conn.query_row(&sql, [id], row_to_mail)
+            .optional()
+            .map_err(|e| format!("query mail failed: {e}"))
     }
 
     pub fn ack_mail_delivery(&self, delivery_id: &str) -> Result<usize, String> {
         let conn = self.conn();
         conn.execute(
-            "UPDATE mail_messages SET acked_at = ?1 WHERE delivery_id = ?2 AND acked_at IS NULL",
+            "UPDATE mail_messages
+             SET acked_at = ?1,
+                 wake_state = CASE WHEN wake_state IS NOT NULL THEN 'delivered' ELSE NULL END
+             WHERE delivery_id = ?2 AND acked_at IS NULL",
             params![now_unix_ms(), delivery_id],
         )
         .map_err(|e| format!("ack delivery failed: {e}"))
@@ -88,7 +97,9 @@ impl Db {
                 "UPDATE mail_messages
                  SET delivery_id = ?1,
                      leased_at = COALESCE(leased_at, ?2),
-                     acked_at = COALESCE(acked_at, ?2)
+                     acked_at = COALESCE(acked_at, ?2),
+                     wake_state = CASE WHEN wake_state IS NOT NULL THEN 'delivered' ELSE NULL END,
+                     wake_error = NULL
                  WHERE id = ?3 AND acked_at IS NULL",
                 params![delivery_tag, now, mail_id],
             )
@@ -96,13 +107,225 @@ impl Db {
             conn.execute(
                 "UPDATE mail_messages
                  SET delivery_id = ?1,
-                     leased_at = COALESCE(leased_at, ?2)
+                     leased_at = COALESCE(leased_at, ?2),
+                     wake_state = CASE WHEN wake_state IS NOT NULL THEN 'delivered' ELSE NULL END,
+                     wake_error = NULL
                  WHERE id = ?3",
                 params![delivery_tag, now, mail_id],
             )
         }
         .map_err(|e| format!("mark mail delivered failed: {e}"))?;
         Ok(n > 0)
+    }
+
+    pub fn set_mail_wake_state(
+        &self,
+        mail_id: &str,
+        state: &str,
+        mode: Option<&str>,
+        error: Option<&str>,
+    ) -> Result<(), String> {
+        let conn = self.conn();
+        conn.execute(
+            "UPDATE mail_messages
+             SET wake_state = ?1,
+                 wake_mode = COALESCE(?2, wake_mode),
+                 wake_error = ?3
+             WHERE id = ?4",
+            params![state, mode, error, mail_id],
+        )
+        .map_err(|e| format!("set mail wake state failed: {e}"))?;
+        Ok(())
+    }
+
+    pub fn list_pending_wakes(
+        &self,
+        to_addr: Option<&str>,
+        thread_key: Option<&str>,
+        max_attempts: u32,
+        limit: usize,
+    ) -> Result<Vec<MailMessageSummary>, String> {
+        let conn = self.conn();
+        let mut sql = format!(
+            "SELECT {MAIL_SELECT_COLS} FROM mail_messages \
+             WHERE wake_state = 'pending' AND acked_at IS NULL AND wake_attempts < ?"
+        );
+        let mut args: Vec<rusqlite::types::Value> = vec![(max_attempts as i64).into()];
+        if let Some(to) = to_addr {
+            sql.push_str(" AND to_addr = ?");
+            args.push(to.to_string().into());
+        }
+        if let Some(tk) = thread_key {
+            sql.push_str(" AND COALESCE(thread_key, 'home') = ?");
+            args.push(tk.to_string().into());
+        }
+        sql.push_str(" ORDER BY created_at ASC LIMIT ?");
+        args.push((limit.clamp(1, 200) as i64).into());
+
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| format!("prepare pending wakes failed: {e}"))?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(args.iter()), row_to_mail)
+            .map_err(|e| format!("query pending wakes failed: {e}"))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| format!("read pending wake row failed: {e}"))?);
+        }
+        Ok(out)
+    }
+
+    pub fn has_any_pending_wakes(&self) -> Result<bool, String> {
+        let conn = self.conn();
+        let exists: i64 = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM mail_messages WHERE wake_state = 'pending' AND acked_at IS NULL)",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("check pending wakes failed: {e}"))?;
+        Ok(exists != 0)
+    }
+
+    pub fn count_pending_wakes_for_bot(&self, to_addr: &str) -> Result<usize, String> {
+        let conn = self.conn();
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM mail_messages WHERE to_addr = ?1 AND wake_state = 'pending' AND acked_at IS NULL",
+                [to_addr],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("count pending wakes failed: {e}"))?;
+        Ok(count.max(0) as usize)
+    }
+
+    pub fn claim_pending_wakes(&self, mail_ids: &[String]) -> Result<Vec<MailMessageSummary>, String> {
+        if mail_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let now = now_unix_ms();
+        let mut conn = self.conn();
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("begin claim tx failed: {e}"))?;
+        let select_sql = format!("SELECT {MAIL_SELECT_COLS} FROM mail_messages WHERE id = ?1");
+        let mut claimed = Vec::new();
+        for mid in mail_ids {
+            let n = tx
+                .execute(
+                    "UPDATE mail_messages
+                     SET wake_state = 'in_flight',
+                         wake_attempts = wake_attempts + 1,
+                         leased_at = ?1
+                     WHERE id = ?2 AND wake_state = 'pending' AND acked_at IS NULL",
+                    params![now, mid],
+                )
+                .map_err(|e| format!("claim wake failed: {e}"))?;
+            if n > 0
+                && let Some(row) = tx
+                    .query_row(&select_sql, [mid], row_to_mail)
+                    .optional()
+                    .map_err(|e| format!("read claimed wake failed: {e}"))?
+            {
+                claimed.push(row);
+            }
+        }
+        tx.commit().map_err(|e| format!("commit claim tx failed: {e}"))?;
+        Ok(claimed)
+    }
+
+    pub fn mark_wakes_delivered(
+        &self,
+        mail_ids: &[String],
+        delivery_tag: &str,
+        ack: bool,
+    ) -> Result<usize, String> {
+        if mail_ids.is_empty() {
+            return Ok(0);
+        }
+        let now = now_unix_ms();
+        let mut conn = self.conn();
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("begin mark delivered tx failed: {e}"))?;
+        let mut total = 0usize;
+        for mid in mail_ids {
+            let n = if ack {
+                tx.execute(
+                    "UPDATE mail_messages
+                     SET wake_state = 'delivered',
+                         delivery_id = ?1,
+                         leased_at = COALESCE(leased_at, ?2),
+                         acked_at = COALESCE(acked_at, ?2),
+                         wake_error = NULL
+                     WHERE id = ?3",
+                    params![delivery_tag, now, mid],
+                )
+            } else {
+                tx.execute(
+                    "UPDATE mail_messages
+                     SET wake_state = 'delivered',
+                         delivery_id = ?1,
+                         leased_at = COALESCE(leased_at, ?2),
+                         wake_error = NULL
+                     WHERE id = ?3",
+                    params![delivery_tag, now, mid],
+                )
+            }
+            .map_err(|e| format!("mark wake delivered failed: {e}"))?;
+            total += n;
+        }
+        tx.commit()
+            .map_err(|e| format!("commit mark delivered tx failed: {e}"))?;
+        Ok(total)
+    }
+
+    pub fn requeue_or_fail_wakes(
+        &self,
+        mail_ids: &[String],
+        error: &str,
+        max_attempts: u32,
+    ) -> Result<usize, String> {
+        if mail_ids.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.conn();
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("begin requeue tx failed: {e}"))?;
+        let mut total = 0usize;
+        for mid in mail_ids {
+            let n = tx
+                .execute(
+                    "UPDATE mail_messages
+                     SET wake_state = CASE WHEN wake_attempts >= ?1 THEN 'failed' ELSE 'pending' END,
+                         wake_error = ?2
+                     WHERE id = ?3 AND acked_at IS NULL",
+                    params![max_attempts as i64, error, mid],
+                )
+                .map_err(|e| format!("requeue wake failed: {e}"))?;
+            total += n;
+        }
+        tx.commit().map_err(|e| format!("commit requeue tx failed: {e}"))?;
+        Ok(total)
+    }
+
+    pub fn recover_stale_in_flight_wakes(
+        &self,
+        stale_before_ms: i64,
+        max_attempts: u32,
+    ) -> Result<usize, String> {
+        let conn = self.conn();
+        conn.execute(
+            "UPDATE mail_messages
+             SET wake_state = CASE WHEN wake_attempts >= ?1 THEN 'failed' ELSE 'pending' END,
+                 wake_error = COALESCE(wake_error, 'recovered_stale_in_flight')
+             WHERE wake_state = 'in_flight'
+               AND acked_at IS NULL
+               AND COALESCE(leased_at, created_at) < ?2",
+            params![max_attempts as i64, stale_before_ms],
+        )
+        .map_err(|e| format!("recover stale in_flight wakes failed: {e}"))
     }
 
     pub fn is_mail_acked(&self, mail_id: &str) -> Result<bool, String> {
@@ -133,11 +356,8 @@ impl Db {
 
         let now = now_unix_ms();
         let conn = self.conn();
-        let mut sql = String::from(
-            "SELECT id, from_addr, to_addr, run_id, dispatch_id, item_id, msg_type, subject, body,
-                    reply_to_id, delivery_id, acked_at, created_at
-             FROM mail_messages
-             WHERE to_addr = ? AND acked_at IS NULL",
+        let mut sql = format!(
+            "SELECT {MAIL_SELECT_COLS} FROM mail_messages WHERE to_addr = ? AND acked_at IS NULL"
         );
         let mut args: Vec<String> = vec![to_addr.to_string()];
         if !types_filter.is_empty() {
@@ -198,7 +418,10 @@ impl Db {
         {
             let conn = self.conn();
             let _ = conn.execute(
-                "UPDATE mail_messages SET acked_at = COALESCE(acked_at, ?1) WHERE id = ?2",
+                "UPDATE mail_messages
+                 SET acked_at = COALESCE(acked_at, ?1),
+                     wake_state = CASE WHEN wake_state IS NOT NULL THEN 'delivered' ELSE NULL END
+                 WHERE id = ?2",
                 params![now_unix_ms(), question_msg_id],
             );
         }
@@ -214,39 +437,44 @@ impl Db {
             body: body.to_string(),
             payload_json: None,
             reply_to_id: Some(question_msg_id.to_string()),
+            thread_key: orig.thread_key,
+            wake_state: None,
+            wake_mode: None,
         })
     }
 
     pub fn find_reply_for(&self, question_msg_id: &str) -> Result<Option<MailMessageSummary>, String> {
         let conn = self.conn();
-        conn.query_row(
-            "SELECT id, from_addr, to_addr, run_id, dispatch_id, item_id, msg_type, subject, body,
-                    reply_to_id, delivery_id, acked_at, created_at
-             FROM mail_messages
-             WHERE reply_to_id = ?1
-             ORDER BY created_at DESC LIMIT 1",
-            [question_msg_id],
-            row_to_mail,
-        )
-        .optional()
-        .map_err(|e| format!("query reply failed: {e}"))
+        let sql = format!(
+            "SELECT {MAIL_SELECT_COLS} FROM mail_messages WHERE reply_to_id = ?1 ORDER BY created_at DESC LIMIT 1"
+        );
+        conn.query_row(&sql, [question_msg_id], row_to_mail)
+            .optional()
+            .map_err(|e| format!("query reply failed: {e}"))
     }
 }
 
 fn row_to_mail(r: &rusqlite::Row<'_>) -> rusqlite::Result<MailMessageSummary> {
+    let attempts_i: Option<i64> = r.get(14)?;
     Ok(MailMessageSummary {
         id: r.get(0)?,
         from_addr: r.get(1)?,
         to_addr: r.get(2)?,
-        run_id: r.get(3)?,
-        dispatch_id: r.get(4)?,
-        item_id: r.get(5)?,
-        msg_type: r.get(6)?,
-        subject: r.get(7)?,
-        body: r.get(8)?,
-        reply_to_id: r.get(9)?,
-        delivery_id: r.get(10)?,
-        acked_at: r.get(11)?,
-        created_at: r.get(12)?,
+        to_chat_id: r.get(3)?,
+        run_id: r.get(4)?,
+        dispatch_id: r.get(5)?,
+        item_id: r.get(6)?,
+        msg_type: r.get(7)?,
+        subject: r.get(8)?,
+        body: r.get(9)?,
+        reply_to_id: r.get(10)?,
+        thread_key: r.get(11)?,
+        wake_state: r.get(12)?,
+        wake_mode: r.get(13)?,
+        wake_attempts: attempts_i.unwrap_or(0).max(0) as u32,
+        wake_error: r.get(15)?,
+        delivery_id: r.get(16)?,
+        acked_at: r.get(17)?,
+        created_at: r.get(18)?,
     })
 }

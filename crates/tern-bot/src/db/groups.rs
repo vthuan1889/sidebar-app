@@ -420,6 +420,24 @@ impl Db {
             created_at: now,
         })
     }
+
+    pub fn set_group_member_chat_id(
+        &self,
+        group_id: &str,
+        host_name: &str,
+        bot_slug: &str,
+        chat_id: &str,
+    ) -> Result<(), String> {
+        let conn = self.conn();
+        conn.execute(
+            "UPDATE bot_group_members
+             SET chat_id = ?1
+             WHERE group_id = ?2 AND LOWER(host_name) = LOWER(?3) AND LOWER(bot_slug) = LOWER(?4)",
+            params![chat_id, group_id, host_name, bot_slug],
+        )
+        .map_err(|e| format!("update group member chat_id failed: {e}"))?;
+        Ok(())
+    }
 }
 
 fn query_group_members(conn: &Connection, group_id: &str) -> Result<Vec<BotGroupMemberSummary>, String> {

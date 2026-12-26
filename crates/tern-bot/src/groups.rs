@@ -1,13 +1,16 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tern_bot_proto::{BotGroupMemberSummary, BotGroupMessageSummary};
+use tern_bot_proto::{
+    BotGroupMemberSummary, BotGroupMessageSummary, MailMessageSummary, WakeDeliveryReceipt,
+};
 
 use crate::db::mail::NewMailInput;
-use crate::hub::{Hub, WakePolicy, WakeRequest};
+use crate::headless::write_mail_file;
+use crate::hub::{Hub, WakeMode, WakePolicy, WakeRequest};
 
 pub const MAX_GROUP_HANDOFFS: u32 = 4;
 
@@ -15,6 +18,8 @@ pub const MAX_GROUP_HANDOFFS: u32 = 4;
 pub struct GroupPostResult {
     pub message: BotGroupMessageSummary,
     pub delivered_to: Vec<String>,
+    #[serde(default)]
+    pub deliveries: HashMap<String, WakeDeliveryReceipt>,
     pub delivery_errors: Vec<String>,
     pub handoff_capped: bool,
 }
@@ -302,6 +307,26 @@ pub fn post_group_message(
     text: &str,
     handoff_depth: u32,
 ) -> Result<GroupPostResult, String> {
+    post_group_message_with_mode(
+        hub,
+        group_id,
+        author_kind,
+        author_ref,
+        text,
+        handoff_depth,
+        WakeMode::Auto,
+    )
+}
+
+pub fn post_group_message_with_mode(
+    hub: &Arc<Hub>,
+    group_id: &str,
+    author_kind: &str,
+    author_ref: &str,
+    text: &str,
+    handoff_depth: u32,
+    wake_mode: WakeMode,
+) -> Result<GroupPostResult, String> {
     let grp = hub
         .engine
         .db
@@ -324,8 +349,10 @@ pub fn post_group_message(
     )?;
 
     let mut delivered_to = Vec::new();
+    let mut deliveries: HashMap<String, WakeDeliveryReceipt> = HashMap::new();
     let mut delivery_errors = Vec::new();
     let mut handoff_capped = false;
+    let thread_key = format!("group:{}", grp.id);
 
     if author_kind == "bot" && handoff_depth >= MAX_GROUP_HANDOFFS {
         handoff_capped = !targets.is_empty();
@@ -346,37 +373,53 @@ pub fn post_group_message(
                 "text": text,
                 "handoff_depth": next_depth,
                 "seq": msg.seq,
+                "wake_mode": wake_mode.as_str(),
             });
             match hub.route_rpc(&target.host_name, "groups.deliver_mention", payload) {
                 Ok(resp) => {
                     hub.notify_mail_change();
+                    let mail_summary: Option<MailMessageSummary> = resp
+                        .get("mail")
+                        .and_then(|m| serde_json::from_value(m.clone()).ok());
                     let mail_id = resp
                         .get("mail_id")
                         .or_else(|| resp.get("mail").and_then(|m| m.get("id")))
                         .and_then(Value::as_str)
                         .map(ToString::to_string);
-                    let full_target_ref = format!("{}/{}", target.host_name, target.bot_slug);
                     let body = group_mention_body(
                         &grp.name,
                         &grp.id,
                         author_ref,
                         next_depth as u64,
                         text,
-                        &full_target_ref,
+                        &full_ref,
                     );
-                    let _ = hub.deliver_bot_wake(WakeRequest {
+                    let receipt = hub.deliver_bot_wake(WakeRequest {
                         host: target.host_name.clone(),
                         bot_slug: target.bot_slug.clone(),
                         target_chat_id: None,
+                        thread_key: Some(thread_key.clone()),
+                        title: Some(format!("Group: {}", grp.name)),
                         mail_id,
+                        mail_summary,
                         msg_type: "group_mention".into(),
                         body,
                         policy: WakePolicy::AutoOpen,
+                        wake_mode,
                         ack_on_push: true,
                         queue_if_waiting: true,
                         hop_count: next_depth,
                         timeout: Duration::from_secs(5),
                     });
+                    if let Some(cid) = receipt.chat_id.as_deref() {
+                        let _ = hub.engine.db.set_group_member_chat_id(
+                            &grp.id,
+                            &target.host_name,
+                            &target.bot_slug,
+                            cid,
+                        );
+                    }
+                    deliveries.insert(full_ref.clone(), receipt);
                     delivered_to.push(full_ref);
                 }
                 Err(err) => {
@@ -390,6 +433,7 @@ pub fn post_group_message(
     Ok(GroupPostResult {
         message: msg,
         delivered_to,
+        deliveries,
         delivery_errors,
         handoff_capped,
     })
@@ -414,12 +458,16 @@ pub fn handle_local_group_mention(hub: &Arc<Hub>, params: &Value) -> Result<Valu
         .unwrap_or("owner");
     let text = params.get("text").and_then(Value::as_str).unwrap_or("");
     let next_depth = params.get("handoff_depth").and_then(Value::as_u64).unwrap_or(1);
+    let wake_mode = WakeMode::from_str_lossy(
+        params.get("wake_mode").and_then(Value::as_str).unwrap_or("auto"),
+    );
 
     let rec = hub
         .engine
         .db
         .get_bot_by_slug(bot_slug)?
         .ok_or_else(|| format!("bot_not_found: '{bot_slug}'"))?;
+    let thread_key = format!("group:{group_id}");
     let body = group_mention_body(
         group_name,
         group_id,
@@ -431,7 +479,7 @@ pub fn handle_local_group_mention(hub: &Arc<Hub>, params: &Value) -> Result<Valu
     let mail = hub.engine.db.send_mail(NewMailInput {
         from_addr: format!("group:{group_id}"),
         to_addr: format!("bot:{}/{}", hub.engine.local_host_name(), rec.slug),
-        to_chat_id: rec.home_chat_id.clone(),
+        to_chat_id: None,
         run_id: None,
         dispatch_id: None,
         item_id: None,
@@ -440,23 +488,39 @@ pub fn handle_local_group_mention(hub: &Arc<Hub>, params: &Value) -> Result<Valu
         body: body.clone(),
         payload_json: Some(params.to_string()),
         reply_to_id: None,
+        thread_key: Some(thread_key.clone()),
+        wake_state: Some("pending".into()),
+        wake_mode: Some(wake_mode.as_str().into()),
     })?;
+    let _ = write_mail_file(&hub.engine.paths.bot_home(&rec.slug), &mail);
     hub.notify_mail_change();
 
     let host = hub.engine.local_host_name();
-    let _ = hub.deliver_bot_wake(WakeRequest {
+    let receipt = hub.deliver_bot_wake(WakeRequest {
         host,
         bot_slug: rec.slug,
-        target_chat_id: rec.home_chat_id,
+        target_chat_id: None,
+        thread_key: Some(thread_key),
+        title: Some(format!("Group: {group_name}")),
         mail_id: Some(mail.id.clone()),
+        mail_summary: Some(mail.clone()),
         msg_type: "group_mention".into(),
         body,
         policy: WakePolicy::AutoOpen,
+        wake_mode,
         ack_on_push: true,
         queue_if_waiting: true,
         hop_count: next_depth as u32,
         timeout: Duration::from_secs(5),
     });
+    if let Some(cid) = receipt.chat_id.as_deref() {
+        let _ = hub.engine.db.set_group_member_chat_id(
+            group_id,
+            &rec.host_name,
+            bot_slug,
+            cid,
+        );
+    }
 
-    Ok(json!({ "ok": true, "mail_id": mail.id, "mail": mail }))
+    Ok(json!({ "ok": true, "mail_id": mail.id, "mail": mail, "delivery": receipt }))
 }

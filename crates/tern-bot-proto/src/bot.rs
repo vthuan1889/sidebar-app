@@ -311,6 +311,10 @@ pub struct BotChatSummary {
     #[serde(default)]
     pub tern_pane_id: Option<u64>,
     #[serde(default)]
+    pub provider_session_id: Option<String>,
+    #[serde(default)]
+    pub thread_key: Option<String>,
+    #[serde(default)]
     pub agent: String,
     #[serde(default)]
     pub status: String,

@@ -322,6 +322,21 @@ const MIGRATION_V6_INDEXES: &[(&str, &str, &str)] = &[
     ("idx_auto_runs_auto_started", "automation_runs", "automation_id, started_at DESC"),
 ];
 
+const MIGRATION_V7_COLUMNS: &[(&str, &str, &str)] = &[
+    ("bot_chats", "thread_key", "TEXT"),
+    ("mail_messages", "thread_key", "TEXT"),
+    ("mail_messages", "wake_state", "TEXT"),
+    ("mail_messages", "wake_mode", "TEXT"),
+    ("mail_messages", "wake_attempts", "INTEGER NOT NULL DEFAULT 0"),
+    ("mail_messages", "wake_error", "TEXT"),
+];
+
+const MIGRATION_V7_INDEXES: &[(&str, &str, &str)] = &[
+    ("idx_bot_chats_bot_thread", "bot_chats", "bot_id, thread_key, updated_at DESC"),
+    ("idx_mail_wake_pending", "mail_messages", "wake_state, to_addr, created_at ASC"),
+    ("idx_mail_thread", "mail_messages", "thread_key, created_at DESC"),
+];
+
 fn ensure_index_if_table_exists(
     conn: &Connection,
     index_name: &str,
@@ -437,6 +452,18 @@ pub fn apply_all(conn: &Connection) -> rusqlite::Result<()> {
         }
         conn.execute(
             "INSERT INTO schema_migrations(version, applied_at) VALUES (6, ?1)",
+            [now_unix_ms()],
+        )?;
+    }
+    if current < 7 {
+        for &(table, col, col_type) in MIGRATION_V7_COLUMNS {
+            ensure_column_if_table_exists(conn, table, col, col_type)?;
+        }
+        for &(index_name, table, cols) in MIGRATION_V7_INDEXES {
+            ensure_index_if_table_exists(conn, index_name, table, cols)?;
+        }
+        conn.execute(
+            "INSERT INTO schema_migrations(version, applied_at) VALUES (7, ?1)",
             [now_unix_ms()],
         )?;
     }

@@ -49,6 +49,8 @@ pub struct FleetPane {
     pub waiting_prompt: Option<String>,
     #[serde(default)]
     pub waiting_options: Vec<String>,
+    #[serde(default)]
+    pub provider_session_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

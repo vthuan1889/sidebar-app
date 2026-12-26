@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 use tern_bot::engine::LocalEngine;
 use tern_bot::groups::post_group_message;
-use tern_bot::hub::{Hub, WakePolicy, WakeRequest};
+use tern_bot::hub::{Hub, WakeMode, WakePolicy, WakeRequest};
 use tern_bot::paths::Paths;
 use tern_bot::transport::HostTransport;
 use tern_bot::transport::relay::{RPC_BEGIN_MARKER, RPC_END_MARKER, RelayExecFn, TernRelayTransport};
@@ -150,7 +150,37 @@ fn group_mention_wakes_idle_and_closed_bot_skips_paused_and_acks() {
     let _closed_chat = create_bot(&eng, "TT-PC-2", "closed-bot", "ClosedBot", BotRole::WorkerBot);
     let _paused_chat = create_bot(&eng, "TT-PC-2", "paused-bot", "PausedBot", BotRole::WorkerBot);
 
-    eng.db.update_chat_pane(&idle_chat, Some("bot:idle-bot"), Some(501), Some("open")).unwrap();
+    let grp = eng
+        .db
+        .create_group(
+            "WakeSquad",
+            "TT-PC-2",
+            &[
+                ("TT-PC-2".into(), "idle-bot".into(), "IdleBot".into(), false),
+                ("TT-PC-2".into(), "closed-bot".into(), "ClosedBot".into(), false),
+                ("TT-PC-2".into(), "paused-bot".into(), "PausedBot".into(), false),
+            ],
+        )
+        .unwrap();
+
+    // Under strict-thread, bind idle-bot's dedicated group:<id> chat to live pane 501 (not home).
+    let idle_bot = eng.db.get_bot_by_slug("idle-bot").unwrap().unwrap();
+    let idle_grp_chat = eng
+        .db
+        .create_thread_chat(
+            &idle_bot.id,
+            "thread",
+            "Group: WakeSquad",
+            "omp",
+            Some("bot:idle-bot".into()),
+            Some(&format!("group:{}", grp.id)),
+            None,
+        )
+        .unwrap();
+    let _ = idle_chat;
+    eng.db
+        .update_chat_pane(&idle_grp_chat.id, Some("bot:idle-bot"), Some(501), Some("open"))
+        .unwrap();
     eng.db.set_bot_paused("paused-bot", true).unwrap();
 
     hub.apply_fleet_snapshot(make_fleet(
@@ -168,19 +198,6 @@ fn group_mention_wakes_idle_and_closed_bot_skips_paused_and_acks() {
         )],
     ));
 
-    let grp = eng
-        .db
-        .create_group(
-            "WakeSquad",
-            "TT-PC-2",
-            &[
-                ("TT-PC-2".into(), "idle-bot".into(), "IdleBot".into(), false),
-                ("TT-PC-2".into(), "closed-bot".into(), "ClosedBot".into(), false),
-                ("TT-PC-2".into(), "paused-bot".into(), "PausedBot".into(), false),
-            ],
-        )
-        .unwrap();
-
     bridge.take_cmds();
     let res = post_group_message(
         &hub,
@@ -192,6 +209,18 @@ fn group_mention_wakes_idle_and_closed_bot_skips_paused_and_acks() {
     )
     .unwrap();
     assert_eq!(res.delivered_to.len(), 3);
+    assert_eq!(
+        res.deliveries.get("TT-PC-2/idle-bot").map(|d| d.status.as_str()),
+        Some("pushed")
+    );
+    assert_eq!(
+        res.deliveries.get("TT-PC-2/closed-bot").map(|d| d.status.as_str()),
+        Some("opened")
+    );
+    assert_eq!(
+        res.deliveries.get("TT-PC-2/paused-bot").map(|d| d.status.as_str()),
+        Some("skipped_paused")
+    );
 
     let cmds = bridge.take_cmds();
     // idle-bot -> SendToPane(501)
@@ -262,6 +291,9 @@ fn busy_pane_queues_and_coalesces_wakes_until_idle() {
             body: "first wake body".into(),
             payload_json: None,
             reply_to_id: None,
+            thread_key: Some("home".into()),
+            wake_state: Some("pending".into()),
+            wake_mode: Some("auto".into()),
         })
         .unwrap();
     let m2 = eng
@@ -278,6 +310,9 @@ fn busy_pane_queues_and_coalesces_wakes_until_idle() {
             body: "second wake body".into(),
             payload_json: None,
             reply_to_id: None,
+            thread_key: Some("home".into()),
+            wake_state: Some("pending".into()),
+            wake_mode: Some("auto".into()),
         })
         .unwrap();
 
@@ -285,10 +320,14 @@ fn busy_pane_queues_and_coalesces_wakes_until_idle() {
         host: "TT-PC-2".into(),
         bot_slug: "busy-bot".into(),
         target_chat_id: Some(chat_id.clone()),
+        thread_key: Some("home".into()),
+        title: None,
         mail_id: Some(m1.id.clone()),
+        mail_summary: Some(m1.clone()),
         msg_type: "group_mention".into(),
         body: "first wake body".into(),
         policy: WakePolicy::AutoOpen,
+        wake_mode: WakeMode::Auto,
         ack_on_push: true,
         queue_if_waiting: true,
         hop_count: 1,
@@ -298,35 +337,43 @@ fn busy_pane_queues_and_coalesces_wakes_until_idle() {
         host: "TT-PC-2".into(),
         bot_slug: "busy-bot".into(),
         target_chat_id: Some(chat_id.clone()),
+        thread_key: Some("home".into()),
+        title: None,
         mail_id: Some(m2.id.clone()),
+        mail_summary: Some(m2.clone()),
         msg_type: "group_mention".into(),
         body: "second wake body".into(),
         policy: WakePolicy::AutoOpen,
+        wake_mode: WakeMode::Auto,
         ack_on_push: true,
         queue_if_waiting: true,
         hop_count: 1,
         timeout: Duration::from_secs(5),
     });
-    assert_eq!(r1, "queued_busy");
-    assert_eq!(r2, "queued_busy");
+    assert_eq!(r1.status, "queued_busy");
+    assert_eq!(r2.status, "queued_busy");
     assert_eq!(hub.pending_wake_count("TT-PC-2", "busy-bot"), 2);
     assert!(bridge.take_cmds().is_empty(), "must NOT push while pane is working");
 
-    // Duplicate mail_id should be deduplicated.
+    // Duplicate mail_id stays deduplicated in SQLite.
     let r_dup = hub.deliver_bot_wake(WakeRequest {
         host: "TT-PC-2".into(),
         bot_slug: "busy-bot".into(),
         target_chat_id: Some(chat_id),
+        thread_key: Some("home".into()),
+        title: None,
         mail_id: Some(m2.id.clone()),
+        mail_summary: Some(m2.clone()),
         msg_type: "group_mention".into(),
         body: "second wake body".into(),
         policy: WakePolicy::AutoOpen,
+        wake_mode: WakeMode::Auto,
         ack_on_push: true,
         queue_if_waiting: true,
         hop_count: 1,
         timeout: Duration::from_secs(5),
     });
-    assert_eq!(r_dup, "queued_busy");
+    assert_eq!(r_dup.status, "queued_busy");
     assert_eq!(hub.pending_wake_count("TT-PC-2", "busy-bot"), 2);
 
     // Transition pane 601 to idle via TernEvent -> flushes ONE coalesced SendToPane.
@@ -444,16 +491,20 @@ fn worker_done_wakes_idle_orchestrator_and_skips_already_acked() {
         host: "TT-PC-2".into(),
         bot_slug: "orch".into(),
         target_chat_id: Some(orch_chat),
+        thread_key: Some("home".into()),
+        title: None,
         mail_id: Some(mail_id),
+        mail_summary: None,
         msg_type: "worker_done".into(),
         body: "duplicate".into(),
         policy: WakePolicy::NudgeIfOpen,
+        wake_mode: WakeMode::NudgeIfOpen,
         ack_on_push: false,
         queue_if_waiting: true,
         hop_count: 0,
         timeout: Duration::from_secs(5),
     });
-    assert_eq!(res, "skipped_acked");
+    assert_eq!(res.status, "skipped_acked");
     assert!(bridge.take_cmds().is_empty());
 }
 
@@ -774,4 +825,483 @@ fn builtin_global_skill_syncs_all_harnesses_idempotently_with_lf() {
     assert!(warnings2.is_empty(), "unexpected warnings: {warnings2:?}");
     let healed = std::fs::read_to_string(&stale_path).unwrap();
     assert_eq!(healed, contents[0]);
+}
+
+#[test]
+fn hol_blocking_eliminated_and_strict_thread_isolates_from_home() {
+    let paths = temp_paths("hol_strict");
+    let eng = Arc::new(LocalEngine::open(paths).unwrap());
+    eng.set_local_host_name("TT-PC-2");
+    let hub = Arc::new(Hub::new(Arc::clone(&eng)));
+    let bridge = spawn_mock_bridge(&hub, 1201);
+
+    // Reproduce TT-PC-2/kkworkspace-2: home closed, task pane (agy) waiting on item:28.
+    let _home_id = create_bot(&eng, "TT-PC-2", "kkworkspace-2", "KKWorkspace", BotRole::WorkerBot);
+    let bot = eng.db.get_bot_by_slug("kkworkspace-2").unwrap().unwrap();
+    let task28 = eng
+        .db
+        .create_thread_chat(
+            &bot.id,
+            "task",
+            "Task #28",
+            "agy",
+            Some("bot:kkworkspace-2".into()),
+            Some("item:28"),
+            None,
+        )
+        .unwrap();
+    eng.db
+        .update_chat_pane(&task28.id, Some("bot:kkworkspace-2"), Some(888), Some("waiting"))
+        .unwrap();
+    hub.apply_fleet_snapshot(make_fleet(
+        "TT-PC-2",
+        vec![(
+            "bot:kkworkspace-2".into(),
+            FleetPane {
+                id: 888,
+                title: "agy".into(),
+                is_agent: true,
+                agent_kind: Some("agy".into()),
+                agent_state: Some("waiting_input".into()),
+                status: Some("waiting".into()),
+                ..Default::default()
+            },
+        )],
+    ));
+    bridge.take_cmds();
+
+    // Send item:30 with nudge -> must NOT block on pane 888, opens dedicated item:30 chat <200ms.
+    let t0 = Instant::now();
+    let r1 = hub.handle_daemon_rpc(RpcRequest {
+        id: "m1".into(),
+        method: "hub.mail_send".into(),
+        params: json!({
+            "from": "bot:devmain/kkworkspace",
+            "to": "bot:TT-PC-2/kkworkspace-2",
+            "item_id": 30,
+            "subject": "Work Item #30",
+            "body": "Start item 30",
+            "nudge": true,
+        }),
+    });
+    let elapsed = t0.elapsed();
+    assert!(r1.ok, "{:?}", r1.error);
+    assert!(elapsed < Duration::from_millis(500), "item:30 took too long: {elapsed:?}");
+    let v1 = r1.result.unwrap();
+    assert_eq!(v1["delivery"]["status"].as_str(), Some("opened"));
+    assert_eq!(v1["delivery"]["thread_key"].as_str(), Some("item:30"));
+    let item30_chat_id = v1["delivery"]["chat_id"].as_str().unwrap().to_string();
+    assert_ne!(item30_chat_id, task28.id);
+    let cmds1 = bridge.take_cmds();
+    assert!(
+        cmds1.iter().any(|c| matches!(c, UiCommandOp::OpenBotChat { chat_id, focus: false, .. } if chat_id == &item30_chat_id)),
+        "expected dedicated OpenBotChat for item:30, got {cmds1:?}"
+    );
+    assert!(
+        !cmds1.iter().any(|c| matches!(c, UiCommandOp::SendToPane { pane_id: 888, .. })),
+        "must NEVER hijack waiting task pane 888: {cmds1:?}"
+    );
+
+    // Mark pane 1201 idle in fleet snapshot; second item:30 message must reuse pane 1201 (0 new opens).
+    hub.apply_fleet_snapshot(make_fleet(
+        "TT-PC-2",
+        vec![
+            (
+                "bot:kkworkspace-2".into(),
+                FleetPane {
+                    id: 1201,
+                    title: "omp".into(),
+                    is_agent: true,
+                    agent_kind: Some("omp".into()),
+                    agent_state: Some("idle".into()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "bot:kkworkspace-2".into(),
+                FleetPane {
+                    id: 888,
+                    title: "agy".into(),
+                    is_agent: true,
+                    agent_kind: Some("agy".into()),
+                    agent_state: Some("waiting_input".into()),
+                    status: Some("waiting".into()),
+                    ..Default::default()
+                },
+            ),
+        ],
+    ));
+    bridge.take_cmds();
+
+    let r2 = hub.handle_daemon_rpc(RpcRequest {
+        id: "m2".into(),
+        method: "hub.mail_send".into(),
+        params: json!({
+            "from": "bot:devmain/kkworkspace",
+            "to": "bot:TT-PC-2/kkworkspace-2",
+            "item_id": 30,
+            "subject": "Follow-up",
+            "body": "Second ping on item 30",
+            "nudge": true,
+        }),
+    });
+    assert!(r2.ok, "{:?}", r2.error);
+    let v2 = r2.result.unwrap();
+    assert_eq!(v2["delivery"]["status"].as_str(), Some("pushed"));
+    assert_eq!(v2["delivery"]["pane_id"].as_u64(), Some(1201));
+    let cmds2 = bridge.take_cmds();
+    assert_eq!(cmds2.len(), 1);
+    assert!(matches!(&cmds2[0], UiCommandOp::SendToPane { pane_id: 1201, .. }));
+
+    // Strict-thread: even while home pane is Idle, a brand-new item:31 gets its own chat!
+    let home_id = bot.home_chat_id.unwrap();
+    eng.db.update_chat_pane(&home_id, Some("bot:kkworkspace-2"), Some(1300), Some("open")).unwrap();
+    hub.apply_fleet_snapshot(make_fleet(
+        "TT-PC-2",
+        vec![(
+            "bot:kkworkspace-2".into(),
+            FleetPane {
+                id: 1300,
+                title: "omp".into(),
+                is_agent: true,
+                agent_kind: Some("omp".into()),
+                agent_state: Some("idle".into()),
+                ..Default::default()
+            },
+        )],
+    ));
+    bridge.take_cmds();
+    let r3 = hub.handle_daemon_rpc(RpcRequest {
+        id: "m3".into(),
+        method: "hub.mail_send".into(),
+        params: json!({
+            "from": "bot:devmain/kkworkspace",
+            "to": "bot:TT-PC-2/kkworkspace-2",
+            "item_id": 31,
+            "subject": "Item 31",
+            "body": "Strict thread test",
+            "nudge": true,
+        }),
+    });
+    let v3 = r3.result.unwrap();
+    assert_eq!(v3["delivery"]["status"].as_str(), Some("opened"));
+    assert_ne!(v3["delivery"]["chat_id"].as_str(), Some(home_id.as_str()));
+}
+
+#[test]
+fn db_wake_queue_survives_pane_close_and_daemon_restart() {
+    let paths = temp_paths("db_restart");
+    let eng1 = Arc::new(LocalEngine::open(paths.clone()).unwrap());
+    eng1.set_local_host_name("TT-PC-2");
+    let hub1 = Arc::new(Hub::new(Arc::clone(&eng1)));
+    let _bridge1 = spawn_mock_bridge(&hub1, 1401);
+
+    let _ = create_bot(&eng1, "TT-PC-2", "dur-bot", "DurBot", BotRole::WorkerBot);
+    let bot = eng1.db.get_bot_by_slug("dur-bot").unwrap().unwrap();
+    let chat30 = eng1
+        .db
+        .create_thread_chat(
+            &bot.id,
+            "thread",
+            "Item #30",
+            "omp",
+            Some("bot:dur-bot".into()),
+            Some("item:30"),
+            Some("22222222-3333-4444-5555-666666666666"),
+        )
+        .unwrap();
+    eng1.db.update_chat_pane(&chat30.id, Some("bot:dur-bot"), Some(1400), Some("working")).unwrap();
+    hub1.apply_fleet_snapshot(make_fleet(
+        "TT-PC-2",
+        vec![(
+            "bot:dur-bot".into(),
+            FleetPane {
+                id: 1400,
+                title: "omp".into(),
+                is_agent: true,
+                agent_kind: Some("omp".into()),
+                agent_state: Some("working".into()),
+                busy: true,
+                ..Default::default()
+            },
+        )],
+    ));
+
+    let s1 = hub1.handle_daemon_rpc(RpcRequest {
+        id: "q1".into(),
+        method: "hub.mail_send".into(),
+        params: json!({
+            "from": "bot:devmain/kk",
+            "to": "bot:TT-PC-2/dur-bot",
+            "item_id": 30,
+            "body": "queued msg 1",
+            "nudge": true,
+        }),
+    });
+    let s2 = hub1.handle_daemon_rpc(RpcRequest {
+        id: "q2".into(),
+        method: "hub.mail_send".into(),
+        params: json!({
+            "from": "bot:devmain/kk",
+            "to": "bot:TT-PC-2/dur-bot",
+            "item_id": 30,
+            "body": "queued msg 2",
+            "nudge": true,
+        }),
+    });
+    let id1 = s1.result.as_ref().unwrap()["mail"]["id"].as_str().unwrap().to_string();
+    let id2 = s2.result.as_ref().unwrap()["mail"]["id"].as_str().unwrap().to_string();
+    assert_eq!(s1.result.unwrap()["delivery"]["status"].as_str(), Some("queued_busy"));
+    assert_eq!(s2.result.unwrap()["delivery"]["status"].as_str(), Some("queued_busy"));
+
+    // Simulate pane close + complete daemon restart (brand-new Engine + Hub on same SQLite DB).
+    eng1.db.clear_closed_pane_id(1400).unwrap();
+    drop(hub1);
+    drop(eng1);
+
+    let eng2 = Arc::new(LocalEngine::open(paths).unwrap());
+    eng2.set_local_host_name("TT-PC-2");
+    let hub2 = Arc::new(Hub::new(Arc::clone(&eng2)));
+    let bridge2 = spawn_mock_bridge(&hub2, 1502);
+    assert_eq!(hub2.pending_wake_count("TT-PC-2", "dur-bot"), 2);
+
+    hub2.recover_and_flush_pending_wakes();
+    assert_eq!(hub2.pending_wake_count("TT-PC-2", "dur-bot"), 0);
+    let cmds = bridge2.take_cmds();
+    assert_eq!(cmds.len(), 1, "expected 1 coalesced reopen recovery command, got {cmds:?}");
+    match &cmds[0] {
+        UiCommandOp::OpenBotChat {
+            chat_id,
+            args,
+            initial_prompt,
+            focus,
+            ..
+        } => {
+            assert_eq!(chat_id, &chat30.id);
+            assert!(!focus);
+            assert!(
+                args.iter().any(|a| a == "--session-id=22222222-3333-4444-5555-666666666666"),
+                "reopened chat must resume saved session ID: {args:?}"
+            );
+            let p = initial_prompt.as_deref().unwrap_or("");
+            assert!(p.contains("queued msg 1") && p.contains("queued msg 2"), "missing coalesced bodies: {p}");
+        }
+        other => panic!("expected OpenBotChat, got {other:?}"),
+    }
+    assert!(eng2.db.is_mail_acked(&id1).unwrap());
+    assert!(eng2.db.is_mail_acked(&id2).unwrap());
+}
+
+#[test]
+fn pointer_envelope_preserves_3914b_utf8_and_returns_delivery_receipt() {
+    let paths = temp_paths("ptr_env");
+    let eng = Arc::new(LocalEngine::open(paths.clone()).unwrap());
+    eng.set_local_host_name("TT-PC-2");
+    let hub = Arc::new(Hub::new(Arc::clone(&eng)));
+    let bridge = spawn_mock_bridge(&hub, 1601);
+
+    let _ = create_bot(&eng, "TT-PC-2", "kk2", "KK2", BotRole::WorkerBot);
+    let bot = eng.db.get_bot_by_slug("kk2").unwrap().unwrap();
+    let chat30 = eng
+        .db
+        .create_thread_chat(&bot.id, "thread", "Item #30", "agy", Some("bot:kk2".into()), Some("item:30"), None)
+        .unwrap();
+    eng.db.update_chat_pane(&chat30.id, Some("bot:kk2"), Some(1600), Some("open")).unwrap();
+    hub.apply_fleet_snapshot(make_fleet(
+        "TT-PC-2",
+        vec![(
+            "bot:kk2".into(),
+            FleetPane {
+                id: 1600,
+                title: "agy".into(),
+                is_agent: true,
+                agent_kind: Some("agy".into()),
+                agent_state: Some("idle".into()),
+                ..Default::default()
+            },
+        )],
+    ));
+    bridge.take_cmds();
+
+    let mut body = String::from("Chào KKWorkspace — kiểm tra $id='abc' & \"quoted\"\n```ps1\nWrite-Host $x\n```\n");
+    while body.len() < 3914 {
+        body.push_str("Nội dung tiếng Việt dài giữ nguyên 100% $VAR 'x' \"y\"\n");
+    }
+    body.truncate(3914);
+    while !body.is_char_boundary(3914) {
+        body.pop();
+    }
+
+    let resp = hub.handle_daemon_rpc(RpcRequest {
+        id: "big1".into(),
+        method: "hub.mail_send".into(),
+        params: json!({
+            "from": "bot:devmain/kkworkspace",
+            "to": "bot:TT-PC-2/kk2",
+            "item_id": 30,
+            "subject": "KKAUTO-518 Phase 4 + 5 — tiếng Việt",
+            "body": body,
+            "nudge": true,
+        }),
+    });
+    assert!(resp.ok, "{:?}", resp.error);
+    let val = resp.result.unwrap();
+    let mail_id = val["mail"]["id"].as_str().unwrap().to_string();
+    assert_eq!(val["delivery"]["status"].as_str(), Some("pushed"));
+    assert_eq!(val["delivery"]["thread_key"].as_str(), Some("item:30"));
+
+    // Pane receives <= 220 B single-line ASCII pointer (never flattened 3.9 KB Markdown).
+    let cmds = bridge.take_cmds();
+    assert_eq!(cmds.len(), 1);
+    match &cmds[0] {
+        UiCommandOp::SendToPane { pane_id, text, .. } => {
+            assert_eq!(*pane_id, 1600);
+            assert!(text.len() <= 220, "pointer exceeded 220 B: {} B ({text})", text.len());
+            assert!(!text.contains('\n') && !text.contains('\r'));
+            assert!(text.is_ascii());
+            assert!(text.contains(&mail_id));
+            assert!(text.contains("item:30"));
+            assert!(text.contains("bot:devmain/kkworkspace"));
+        }
+        other => panic!("expected SendToPane, got {other:?}"),
+    }
+
+    // mail.get AND runtime/mail/<id>.md preserve 100% exact UTF-8 bytes.
+    let read_res = eng.handle_rpc(RpcRequest {
+        id: "rd".into(),
+        method: "mail.get".into(),
+        params: json!({ "id": mail_id }),
+    });
+    assert_eq!(read_res.result.unwrap()["mail"]["body"].as_str(), Some(body.as_str()));
+    let mf = tern_bot::headless::mail_file_path(&paths.bot_home("kk2"), &mail_id);
+    let mf_text = std::fs::read_to_string(&mf).unwrap();
+    assert!(mf_text.ends_with(&body), "mail file did not match original UTF-8 body byte-for-byte");
+}
+
+#[test]
+fn cross_host_mail_reply_and_headless_first_plus_session_sync_zero_wal() {
+    let paths = temp_paths("reply_hl");
+    let eng = Arc::new(LocalEngine::open(paths.clone()).unwrap());
+    eng.set_local_host_name("TT-PC-2");
+    let spawned = Arc::new(Mutex::new(Vec::<(String, String, String)>::new()));
+    let spawned_c = Arc::clone(&spawned);
+    eng.set_headless_spawner(Some(Arc::new(move |slug, chat_id, thread| {
+        spawned_c.lock().unwrap().push((slug.into(), chat_id.into(), thread.into()));
+        Ok(4242)
+    })));
+    let hub = Arc::new(Hub::new(Arc::clone(&eng)));
+
+    let _ = create_bot(&eng, "TT-PC-2", "hl-bot", "HLBot", BotRole::WorkerBot);
+    // Register mock remote transport for devmain.
+    struct MockRemote(Arc<Mutex<Vec<(String, serde_json::Value)>>>);
+    impl HostTransport for MockRemote {
+        fn transport_kind(&self) -> tern_bot_proto::HostTransportKind {
+            tern_bot_proto::HostTransportKind::Ssh
+        }
+        fn is_online(&self) -> bool {
+            true
+        }
+        fn call(&self, method: &str, params: serde_json::Value, _timeout: Duration) -> Result<serde_json::Value, String> {
+            self.0.lock().unwrap().push((method.into(), params.clone()));
+            match method {
+                "mail.send" => Ok(json!({
+                    "mail": {
+                        "id": "msg_remote_reply",
+                        "from_addr": params["from"],
+                        "to_addr": params["to"],
+                        "msg_type": "reply",
+                        "body": params["body"],
+                        "thread_key": params["thread_key"],
+                    }
+                })),
+                "bots.resolve_thread_chat" => Ok(json!({
+                    "chat": {
+                        "id": "chat_rem_30",
+                        "bot_id": "b_rem",
+                        "kind": "thread",
+                        "title": "Item #30",
+                        "agent": "omp",
+                        "status": "open",
+                        "thread_key": params["thread_key"],
+                    },
+                    "created": true,
+                })),
+                "bots.run_headless_turn" => Ok(json!({ "ok": true, "started": true, "pid": 9999 })),
+                _ => Ok(json!({ "ok": true })),
+            }
+        }
+    }
+    let rem_calls = Arc::new(Mutex::new(Vec::new()));
+    hub.register_transport("devmain", Arc::new(MockRemote(Arc::clone(&rem_calls))));
+
+    // 1. Headless-first: closed local bot receives item:30 nudge -> starts headless (no GUI bridge required!).
+    let s1 = hub.handle_daemon_rpc(RpcRequest {
+        id: "hl1".into(),
+        method: "hub.mail_send".into(),
+        params: json!({
+            "from": "bot:devmain/kkworkspace",
+            "to": "bot:TT-PC-2/hl-bot",
+            "item_id": 30,
+            "body": "Run headless",
+            "nudge": true,
+        }),
+    });
+    let v1 = s1.result.unwrap();
+    assert_eq!(v1["delivery"]["status"].as_str(), Some("headless_started"));
+    assert_eq!(v1["delivery"]["mode"].as_str(), Some("headless"));
+    let orig_mail_id = v1["mail"]["id"].as_str().unwrap().to_string();
+    assert_eq!(spawned.lock().unwrap().len(), 1);
+    assert_eq!(spawned.lock().unwrap()[0].2, "item:30");
+
+    // 2. Cross-host hub.mail_reply inherits item:30, mirrors to devmain, triggers remote headless turn!
+    let rep = hub.handle_daemon_rpc(RpcRequest {
+        id: "rep1".into(),
+        method: "hub.mail_reply".into(),
+        params: json!({
+            "id": orig_mail_id,
+            "from": "bot:TT-PC-2/hl-bot",
+            "body": "Done from TT-PC-2",
+            "nudge": true,
+        }),
+    });
+    assert!(rep.ok, "{:?}", rep.error);
+    let rep_val = rep.result.unwrap();
+    assert_eq!(rep_val["mail"]["thread_key"].as_str(), Some("item:30"));
+    assert_eq!(rep_val["delivery"]["status"].as_str(), Some("headless_started"));
+    let seen_methods: Vec<String> = rem_calls.lock().unwrap().iter().map(|(m, _)| m.clone()).collect();
+    assert!(seen_methods.contains(&"mail.send".into()), "reply must mirror to remote host: {seen_methods:?}");
+    assert!(seen_methods.contains(&"bots.run_headless_turn".into()), "remote reply must wake peer: {seen_methods:?}");
+
+    // 3. FleetPane.provider_session_id persists once and causes 0 WAL growth on repeated identical snapshots.
+    let chat30_id = v1["delivery"]["chat_id"].as_str().unwrap().to_string();
+    eng.db.update_chat_pane(&chat30_id, Some("bot:hl-bot"), Some(2100), Some("open")).unwrap();
+    let snap = make_fleet(
+        "TT-PC-2",
+        vec![(
+            "bot:hl-bot".into(),
+            FleetPane {
+                id: 2100,
+                title: "agy".into(),
+                is_agent: true,
+                agent_kind: Some("agy".into()),
+                agent_state: Some("idle".into()),
+                provider_session_id: Some("conv-live-87654321".into()),
+                ..Default::default()
+            },
+        )],
+    );
+    // Clear pending wakes so apply_fleet_snapshot only checks session sync.
+    eng.db.mark_wakes_delivered(&[orig_mail_id], "test", true).unwrap();
+    hub.apply_fleet_snapshot(snap.clone());
+    assert_eq!(
+        eng.db.get_chat(&chat30_id).unwrap().unwrap().provider_session_id.as_deref(),
+        Some("conv-live-87654321")
+    );
+    let wal_path = paths.root.join("bots.db-wal");
+    let wal_before = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+    for _ in 0..100 {
+        hub.apply_fleet_snapshot(snap.clone());
+    }
+    let wal_after = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+    assert_eq!(wal_after, wal_before, "100 identical snapshots with provider_session_id must cause 0 WAL writes");
 }

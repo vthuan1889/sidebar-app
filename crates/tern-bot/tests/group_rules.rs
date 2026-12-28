@@ -188,6 +188,7 @@ fn rig(tag: &str) -> Rig {
             effort: None,
             role: None,
             default_cwd: None,
+            working_dirs: Vec::new(),
         })
         .unwrap();
     }

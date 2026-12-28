@@ -11,15 +11,6 @@ fn default_active_true() -> bool {
     true
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct PendingTerminalWait {
-    pub waiting_kind: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub waiting_prompt: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub waiting_options: Option<Vec<String>>,
-}
-
 fn is_false(b: &bool) -> bool {
     !*b
 }
@@ -36,8 +27,6 @@ pub struct AgyConvState {
     pub waiting_prompt: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting_options: Option<Vec<String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pending_terminal_wait: Option<PendingTerminalWait>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub is_side_or_child: bool,
     #[serde(default)]

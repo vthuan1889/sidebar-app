@@ -10,17 +10,15 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::Value;
-use tern_bot_proto::{AskOption, NeedsYouAsk, WorkItemStatus};
 
 use crate::db::connectors::ConnectorRecord;
-use crate::db::items::{NewItemInput, UpdateItemInput};
 use crate::db::mail::NewMailInput;
 use crate::hub::{Hub, WakePolicy, WakeRequest};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExternalDispatchOutcome {
     Delivered { mail_id: String },
-    PendingApproval { item_id: i64, member_id: String },
+    PendingApproval { member_id: String },
     Denied,
 }
 
@@ -52,74 +50,8 @@ pub fn handle_incoming_external_message(
     };
 
     if !member.allowed {
-        // Avoid duplicating an unanswered NeedsYou approval item for the same member.
-        let marker = format!("[allow-member:{}]", member.id);
-        let existing_items = hub.engine.db.list_items(None, false).unwrap_or_default();
-        if let Some(prev) = existing_items.into_iter().find(|it| {
-            it.status == WorkItemStatus::NeedsYou
-                && it
-                    .description
-                    .as_deref()
-                    .map(|d| d.contains(&marker))
-                    .unwrap_or(false)
-        }) {
-            return Ok(ExternalDispatchOutcome::PendingApproval {
-                item_id: prev.id,
-                member_id: member.id,
-            });
-        }
-
-        let created = hub.engine.db.add_item(NewItemInput {
-            bot_id: bot_id.to_string(),
-            origin_chat_id: None,
-            title: format!("Duyệt {source}: {display_name}"),
-            description: Some(format!(
-                "{marker}\nSender '{display_name}' ({external_user_id}) từ kênh {source} muốn gửi tin nhắn tới Bot {bot_ref}.\nNội dung đầu tiên: {}",
-                text.chars().take(240).collect::<String>()
-            )),
-            done_means: Some("Approved or denied by owner".into()),
-            status: WorkItemStatus::NeedsYou,
-            links: vec![tern_bot_proto::WorkItemLink {
-                kind: "member".into(),
-                ref_value: member.id.clone(),
-                label: Some(display_name.to_string()),
-            }],
-        })?;
-        let _ = hub.engine.db.update_item(UpdateItemInput {
-            item_id: created.id,
-            expected_version: Some(created.version),
-            origin_chat_id: None,
-            title: None,
-            description: None,
-            done_means: None,
-            status: Some(WorkItemStatus::NeedsYou),
-            wait_note: None,
-            comment_body: Some(format!("Tin nhắn từ {source} ({display_name}): {text}")),
-            ask: Some(NeedsYouAsk {
-                comment_id: String::new(),
-                context: format!("Allowlist kiểm soát kênh {source}"),
-                question: format!(
-                    "Cho phép {display_name} ({source}:{external_user_id}) nhắn tin với {bot_ref}?"
-                ),
-                options: vec![
-                    AskOption {
-                        label: "Cho phép".into(),
-                        detail: Some("Thêm vào allowlist và nhận tin từ người này".into()),
-                    },
-                    AskOption {
-                        label: "Từ chối".into(),
-                        detail: Some("Giữ trạng thái chặn".into()),
-                    },
-                ],
-                recommended: Some(2),
-                multi: false,
-            }),
-            force: false,
-            reason: None,
-        })?;
         hub.broadcast_snapshot();
         return Ok(ExternalDispatchOutcome::PendingApproval {
-            item_id: created.id,
             member_id: member.id,
         });
     }
@@ -183,7 +115,6 @@ pub fn handle_incoming_external_message(
             policy: WakePolicy::NudgeIfOpen,
             wake_mode: crate::hub::WakeMode::NudgeIfOpen,
             ack_on_push: true,
-            queue_if_waiting: true,
             hop_count: 0,
             timeout: Duration::from_secs(5),
         });

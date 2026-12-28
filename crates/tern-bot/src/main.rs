@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
-use tern_bot_proto::{AskOption, BotRef, BotRole, CreateBotInput, RpcRequest};
+use tern_bot_proto::{BotRef, BotRole, CreateBotInput, RpcRequest};
 
 use tern_bot::bridge::run_bridge_stdio;
 use tern_bot::daemon::{call_daemon_rpc, read_daemon_endpoint, run_daemon};
@@ -82,6 +82,8 @@ enum Commands {
         role: Option<String>,
         #[arg(long)]
         cwd: Option<String>,
+        #[arg(long = "work-dir")]
+        work_dirs: Vec<String>,
     },
     /// List bots across local and connected remote hosts
     List {
@@ -135,6 +137,16 @@ enum Commands {
         // [omp-persistent:end]
         #[arg(long)]
         clear_auto_override: bool,
+        #[arg(long = "work-dir")]
+        work_dirs: Vec<String>,
+        #[arg(long = "add-work-dir")]
+        add_work_dirs: Vec<String>,
+        #[arg(long = "rm-work-dir")]
+        rm_work_dirs: Vec<String>,
+        #[arg(long = "clear-work-dirs")]
+        clear_work_dirs: bool,
+        #[arg(long = "discover-work-dirs")]
+        discover_work_dirs: bool,
     },
     /// Pause a bot
     Pause { bot: String },
@@ -166,7 +178,7 @@ enum Commands {
         #[command(subcommand)]
         sub: FleetCommands,
     },
-    /// Manage Work Items & Needs You decisions
+    /// Manage Work Items
     Item {
         #[command(subcommand)]
         sub: ItemCommands,
@@ -482,8 +494,8 @@ enum MailCommands {
     Send {
         #[arg(long)]
         to: String,
-        #[arg(long, default_value = "owner")]
-        from: String,
+        #[arg(long)]
+        from: Option<String>,
         #[arg(long, default_value = "note")]
         msg_type: String,
         #[arg(long, default_value = "")]
@@ -521,8 +533,6 @@ enum MailCommands {
         timeout_ms: u64,
         #[arg(long)]
         resume: Option<String>,
-        #[arg(long)]
-        escalate_item: bool,
         #[arg(long)]
         thread: Option<String>,
         #[arg(long)]
@@ -832,6 +842,12 @@ enum ItemCommands {
         done_means: Option<String>,
         #[arg(long)]
         status: Option<String>,
+        #[arg(long)]
+        dispatch: bool,
+        #[arg(long, default_value = "auto")]
+        wake_mode: String,
+        #[arg(long)]
+        from: Option<String>,
     },
     List {
         #[arg(long)]
@@ -863,26 +879,9 @@ enum ItemCommands {
         #[arg(long)]
         comment: Option<String>,
         #[arg(long)]
-        ask: Option<String>,
-        #[arg(long = "option")]
-        options: Vec<String>,
-        #[arg(long)]
-        recommended: Option<usize>,
-        #[arg(long)]
-        multi: bool,
-        #[arg(long)]
         force: bool,
         #[arg(long)]
         reason: Option<String>,
-    },
-    Answer {
-        id: i64,
-        #[arg(long, default_value = "local")]
-        host: String,
-        #[arg(long)]
-        comment_id: Option<String>,
-        #[arg(long)]
-        text: String,
     },
     Done {
         id: i64,
@@ -966,6 +965,36 @@ fn env_chat_and_pane() -> (Option<String>, Option<u64>) {
         .ok()
         .and_then(|s| s.trim().parse::<u64>().ok());
     (chat_id, pane_id)
+}
+
+fn resolve_cli_from_addr(explicit: Option<String>, fallback: &str) -> String {
+    let env_slug = std::env::var("TERN_BOT_SLUG")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let env_host = std::env::var("TERN_BOT_HOST")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    match explicit.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        None => {
+            if let (Some(h), Some(sl)) = (env_host, env_slug) {
+                format!("bot:{h}/{sl}")
+            } else {
+                fallback.to_string()
+            }
+        }
+        Some(raw) => {
+            if !raw.contains(':')
+                && let (Some(h), Some(sl)) = (env_host, env_slug)
+                && raw.eq_ignore_ascii_case(&sl)
+            {
+                format!("bot:{h}/{sl}")
+            } else {
+                raw
+            }
+        }
+    }
 }
 
 fn resolve_dispatch_id_from_env(paths: &Paths, explicit: Option<String>) -> Option<String> {
@@ -1112,10 +1141,6 @@ fn run(cli: Cli) -> Result<(), String> {
                             .and_then(Value::as_array)
                             .map(|a| a.len())
                             .unwrap_or(0);
-                        let ny = snap
-                            .get("needs_you_total")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(0);
                         let hosts = snap
                             .get("hosts")
                             .and_then(Value::as_array)
@@ -1126,7 +1151,6 @@ fn run(cli: Cli) -> Result<(), String> {
                             "local_build_id": snap.get("local_build_id").cloned().unwrap_or(json!(tern_bot::version::BUILD_ID)),
                             "hosts": hosts,
                             "bots": bots_count,
-                            "needs_you": ny,
                         })
                     })
                 }
@@ -1134,7 +1158,6 @@ fn run(cli: Cli) -> Result<(), String> {
             };
             if let Some(st) = daemon_up {
                 let bots_count = st.get("bots").and_then(Value::as_u64).unwrap_or(0) as usize;
-                let ny = st.get("needs_you").and_then(Value::as_u64).unwrap_or(0);
                 let hosts = st.get("hosts").and_then(Value::as_u64).unwrap_or(1) as usize;
                 let out = json!({
                     "ok": true,
@@ -1143,33 +1166,29 @@ fn run(cli: Cli) -> Result<(), String> {
                     "local_build_id": st.get("local_build_id").cloned().unwrap_or(json!(tern_bot::version::BUILD_ID)),
                     "hosts": hosts,
                     "bots": bots_count,
-                    "needs_you": ny,
                 });
                 print_val(&out, cli.json, || {
                     format!(
-                        "tern-bot daemon ({}): running · {hosts} host(s) · {bots_count} bot(s) · {ny} needs you",
+                        "tern-bot daemon ({}): running · {hosts} host(s) · {bots_count} bot(s)",
                         tern_bot::version::BUILD_ID
                     )
                 });
             } else {
                 let eng = LocalEngine::open(paths)?;
                 let bots = eng.list_bots()?;
-                let ny: usize = 0;
                 let out = json!({
                     "ok": true,
                     "daemon_running": false,
                     "build_id": tern_bot::version::BUILD_ID,
                     "host": eng.local_host_name(),
                     "bots": bots.len(),
-                    "needs_you": ny,
                 });
                 print_val(&out, cli.json, || {
                     format!(
-                        "tern-bot local ({}) · {} · {} bot(s) · {} needs you",
+                        "tern-bot local ({}) · {} · {} bot(s)",
                         tern_bot::version::BUILD_ID,
                         eng.local_host_name(),
-                        bots.len(),
-                        ny
+                        bots.len()
                     )
                 });
             }
@@ -1186,6 +1205,7 @@ fn run(cli: Cli) -> Result<(), String> {
             effort,
             role,
             cwd,
+            work_dirs,
         } => {
             let input = CreateBotInput {
                 host: host.clone(),
@@ -1198,6 +1218,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 effort,
                 role: role.as_deref().map(BotRole::from_str_lossy),
                 default_cwd: cwd,
+                working_dirs: work_dirs,
             };
             let res = call_host_or_local(
                 &paths,
@@ -1273,6 +1294,11 @@ fn run(cli: Cli) -> Result<(), String> {
             auto_omp_verify_timeout,
             // [omp-persistent:end]
             clear_auto_override,
+            work_dirs,
+            add_work_dirs,
+            rm_work_dirs,
+            clear_work_dirs,
+            discover_work_dirs,
         } => {
             let br = BotRef::parse(&bot)?;
             let mut params = serde_json::Map::new();
@@ -1291,6 +1317,20 @@ fn run(cli: Cli) -> Result<(), String> {
             }
             if let Some(r) = role {
                 params.insert("role".into(), json!(r));
+            }
+            if clear_work_dirs {
+                params.insert("clear_working_dirs".into(), json!(true));
+            } else if !work_dirs.is_empty() {
+                params.insert("working_dirs".into(), json!(work_dirs));
+            }
+            if !add_work_dirs.is_empty() {
+                params.insert("add_working_dirs".into(), json!(add_work_dirs));
+            }
+            if !rm_work_dirs.is_empty() {
+                params.insert("remove_working_dirs".into(), json!(rm_work_dirs));
+            }
+            if discover_work_dirs {
+                params.insert("discover_working_dirs".into(), json!(true));
             }
             let auto_exec = AutoExecArgs {
                 coord_agent: auto_coord_agent,
@@ -1384,15 +1424,33 @@ fn run(cli: Cli) -> Result<(), String> {
             }
             ChatCommands::Open { bot, chat, new } => {
                 let br = BotRef::parse(&bot)?;
-                let res = call_host_or_local(
+                if read_daemon_endpoint(&paths).is_none() {
+                    return Err("daemon_not_running: cannot open GUI chat tab without a running daemon + Tern window bridge".into());
+                }
+                let res = call_daemon_rpc(
                     &paths,
-                    &br.host,
-                    "bots.prepare_open_chat",
-                    json!({ "slug": br.slug, "chat_id": chat, "new_chat": new, "focus": true }),
+                    "hub.open_chat",
+                    json!({
+                        "host": br.host,
+                        "slug": br.slug,
+                        "chat_id": chat,
+                        "new_chat": new,
+                        "focus": true,
+                    }),
                 )?;
-                let out = json!({ "ok": true, "prepared": res });
+                let out = json!({
+                    "ok": true,
+                    "opened": res.get("opened").and_then(Value::as_bool).unwrap_or(true),
+                    "chat": res["chat"],
+                    "pane_id": res["pane_id"],
+                    "delivered_mail_ids": res.get("delivered_mail_ids").cloned().unwrap_or_else(|| json!([])),
+                });
                 print_val(&out, cli.json, || {
-                    format!("Prepared chat for {br}: {}", res["chat"]["id"].as_str().unwrap_or(""))
+                    format!(
+                        "Opened chat for {br}: {} (pane {:?})",
+                        out["chat"]["id"].as_str().unwrap_or(""),
+                        out["pane_id"].as_u64()
+                    )
                 });
                 Ok(())
             }
@@ -1582,30 +1640,120 @@ fn run(cli: Cli) -> Result<(), String> {
                 description,
                 done_means,
                 status,
+                dispatch,
+                wake_mode,
+                from,
             } => {
                 let br = BotRef::parse(&bot)?;
                 let (origin_chat_id, pane_id) = env_chat_and_pane();
-                let res = call_host_or_local(
-                    &paths,
-                    &br.host,
-                    "items.add",
-                    json!({
-                        "slug": br.slug,
-                        "title": title,
-                        "description": description,
-                        "done_means": done_means,
-                        "status": status,
-                        "origin_chat_id": origin_chat_id,
-                        "pane_id": pane_id,
-                    }),
-                )?;
-                let out = json!({ "ok": true, "item": res["item"] });
+                let resolved_from = resolve_cli_from_addr(from, "owner");
+                let res = if dispatch {
+                    if read_daemon_endpoint(&paths).is_some() {
+                        call_daemon_rpc(
+                            &paths,
+                            "hub.item_add",
+                            json!({
+                                "host": br.host,
+                                "slug": br.slug,
+                                "title": title,
+                                "description": description,
+                                "done_means": done_means,
+                                "status": status,
+                                "origin_chat_id": origin_chat_id,
+                                "pane_id": pane_id,
+                                "dispatch": true,
+                                "wake_mode": wake_mode,
+                                "from": resolved_from,
+                            }),
+                        )?
+                    } else {
+                        let added = call_host_or_local(
+                            &paths,
+                            &br.host,
+                            "items.add",
+                            json!({
+                                "slug": br.slug,
+                                "title": title,
+                                "description": description,
+                                "done_means": done_means,
+                                "status": status,
+                                "origin_chat_id": origin_chat_id,
+                                "pane_id": pane_id,
+                            }),
+                        )?;
+                        let item_id = added["item"]["id"].as_i64().unwrap_or(0);
+                        let mut body_parts = vec![format!("# Work Item #{item_id}: {title}")];
+                        if let Some(d) = description.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                            body_parts.push(d.to_string());
+                        }
+                        if let Some(dm) = done_means.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                            body_parts.push(format!("Done means: {dm}"));
+                        }
+                        body_parts.push(format!("Inspect details with: `tern-bot item show {item_id}`"));
+                        let sent = call_host_or_local(
+                            &paths,
+                            &br.host,
+                            "mail.send",
+                            json!({
+                                "from": resolved_from,
+                                "to": format!("bot:{}/{}", br.host, br.slug),
+                                "item_id": item_id,
+                                "thread_key": format!("item:{item_id}"),
+                                "msg_type": "note",
+                                "subject": title,
+                                "body": body_parts.join("\n\n"),
+                                "wake_state": "pending",
+                                "wake_mode": wake_mode,
+                            }),
+                        )?;
+                        json!({
+                            "item": added["item"],
+                            "mail": sent["mail"],
+                            "delivery": { "status": "queued_no_daemon" },
+                        })
+                    }
+                } else {
+                    call_host_or_local(
+                        &paths,
+                        &br.host,
+                        "items.add",
+                        json!({
+                            "slug": br.slug,
+                            "title": title,
+                            "description": description,
+                            "done_means": done_means,
+                            "status": status,
+                            "origin_chat_id": origin_chat_id,
+                            "pane_id": pane_id,
+                        }),
+                    )?
+                };
+                let mut out = json!({ "ok": true, "item": res["item"] });
+                if let Some(m) = res.get("mail")
+                    && !m.is_null()
+                {
+                    out["mail"] = m.clone();
+                }
+                if let Some(d) = res.get("delivery")
+                    && !d.is_null()
+                {
+                    out["delivery"] = d.clone();
+                }
                 print_val(&out, cli.json, || {
-                    format!(
+                    let base = format!(
                         "Item #{}: {}",
                         out["item"]["id"].as_i64().unwrap_or(0),
                         out["item"]["title"].as_str().unwrap_or("")
-                    )
+                    );
+                    if let Some(st) = out
+                        .get("delivery")
+                        .and_then(|d| d.get("status"))
+                        .and_then(Value::as_str)
+                    {
+                        format!("{base} ({st})")
+                    } else {
+                        base
+                    }
                 });
                 Ok(())
             }
@@ -1653,29 +1801,9 @@ fn run(cli: Cli) -> Result<(), String> {
                 status,
                 note,
                 comment,
-                ask,
-                options,
-                recommended,
-                multi,
                 force,
                 reason,
             } => {
-                let parsed_opts: Vec<AskOption> = options
-                    .into_iter()
-                    .map(|raw| {
-                        if let Some((lbl, det)) = raw.split_once('|') {
-                            AskOption {
-                                label: lbl.trim().to_string(),
-                                detail: Some(det.trim().to_string()),
-                            }
-                        } else {
-                            AskOption {
-                                label: raw.trim().to_string(),
-                                detail: None,
-                            }
-                        }
-                    })
-                    .collect();
                 let (origin_chat_id, pane_id) = env_chat_and_pane();
                 let res = call_host_or_local(
                     &paths,
@@ -1690,10 +1818,6 @@ fn run(cli: Cli) -> Result<(), String> {
                         "status": status,
                         "note": note,
                         "comment": comment,
-                        "ask": ask,
-                        "options": parsed_opts,
-                        "recommended": recommended,
-                        "multi": multi,
                         "force": force,
                         "reason": reason,
                         "origin_chat_id": origin_chat_id,
@@ -1709,22 +1833,6 @@ fn run(cli: Cli) -> Result<(), String> {
                         out["item"]["version"].as_i64().unwrap_or(1)
                     )
                 });
-                Ok(())
-            }
-            ItemCommands::Answer {
-                id,
-                host,
-                comment_id,
-                text,
-            } => {
-                let res = call_host_or_local(
-                    &paths,
-                    &host,
-                    "items.answer",
-                    json!({ "id": id, "comment_id": comment_id, "text": text, "actor": "owner" }),
-                )?;
-                let out = json!({ "ok": true, "item": res["item"] });
-                print_val(&out, cli.json, || format!("Answered item #{id}"));
                 Ok(())
             }
             ItemCommands::Done {
@@ -2157,8 +2265,9 @@ fn run(cli: Cli) -> Result<(), String> {
                 wake_mode,
             } => {
                 let body_text = resolve_text_input(body, body_file, "--body", "--body-file")?;
+                let resolved_from = resolve_cli_from_addr(from, "owner");
                 let params = json!({
-                    "from": from,
+                    "from": resolved_from,
                     "to": to,
                     "msg_type": msg_type,
                     "subject": subject,
@@ -2215,7 +2324,6 @@ fn run(cli: Cli) -> Result<(), String> {
                 options,
                 timeout_ms,
                 resume,
-                escalate_item,
                 thread,
                 nudge,
                 wake_mode,
@@ -2244,7 +2352,6 @@ fn run(cli: Cli) -> Result<(), String> {
                         "subject": "Question",
                         "body": question,
                         "options": opt_vec,
-                        "escalate_item": escalate_item,
                         "thread_key": thread,
                         "nudge": nudge,
                         "wake_mode": wake_mode,
@@ -2332,6 +2439,28 @@ fn run(cli: Cli) -> Result<(), String> {
                             .collect()
                     })
                     .unwrap_or_default();
+                let target_host = to
+                    .strip_prefix("bot:")
+                    .and_then(|rest| rest.split_once('/'))
+                    .map(|(h, _)| h)
+                    .unwrap_or("local");
+                if !wait && read_daemon_endpoint(&paths).is_some() {
+                    match call_daemon_rpc(
+                        &paths,
+                        "hub.mail_check",
+                        json!({ "to": to, "types": type_vec, "ack": ack }),
+                    ) {
+                        Ok(res) => {
+                            let out = json!({ "ok": true, "messages": res["messages"] });
+                            print_val(&out, cli.json, || {
+                                serde_json::to_string_pretty(&out["messages"]).unwrap_or_default()
+                            });
+                            return Ok(());
+                        }
+                        Err(e) if !e.contains("unknown_method") => return Err(e),
+                        Err(_) => {}
+                    }
+                }
                 if wait && read_daemon_endpoint(&paths).is_some() {
                     let wait_timeout =
                         std::time::Duration::from_millis(timeout_ms.saturating_add(2_000));
@@ -2362,7 +2491,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 loop {
                     let res = call_host_or_local(
                         &paths,
-                        "local",
+                        target_host,
                         "mail.check",
                         json!({ "to": to, "types": type_vec, "ack": ack }),
                     )?;

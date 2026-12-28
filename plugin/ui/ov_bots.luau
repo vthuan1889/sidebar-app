@@ -391,7 +391,7 @@ local function render_left_pane(kit: any, parent: any, bdata: any, st: any, redr
 			local bi = kit.el(row, "i", "div", { class = "ov-bot-info" })
 			kit.el(bi, "nm", "span", { class = "ov-bot-nm", text = tostring(b.name or b.slug) })
 			kit.el(bi, "sb", "span", { class = "ov-bot-sb", text = tostring(b.host_name) .. " · " .. st_lbl })
-			local wb_cnt = tonumber(b.waiting_badge_count) or tonumber(b.needs_you_count) or 0
+			local wb_cnt = tonumber(b.waiting_badge_count) or 0
 			local wk_cnt = tonumber(b.active_workers_count) or #(b.workers or {})
 			if wb_cnt > 0 then
 				kit.el(row, "ny", "span", { class = "ov-badge wait", text = tostring(wb_cnt) })
@@ -400,7 +400,7 @@ local function render_left_pane(kit: any, parent: any, bdata: any, st: any, redr
 			end
 			local dot_cls = if live_st == "working"
 				then "st-working pulse"
-				elseif b.has_needs_you == true then "st-waiting pulse"
+				elseif b.has_waiting == true then "st-waiting pulse"
 				elseif live_st == "unread" then "st-unread"
 				elseif live_st == "active" then "st-read"
 				else "st-none"
@@ -436,6 +436,16 @@ local function render_items_tab(kit: any, parent: any, bot: any, bdata: any, st:
 				end,
 			},
 		})
+		kit.el(f, "desc", "input", {
+			class = "ov-input",
+			placeholder = "Mô tả chi tiết (tùy chọn)…",
+			value = st.new_item_desc or "",
+			on = {
+				input = function(_u, ev)
+					st.new_item_desc = ev.value or ""
+				end,
+			},
+		})
 		kit.el(f, "dm", "input", {
 			class = "ov-input",
 			placeholder = "Tiêu chí hoàn thành (done means, tùy chọn)…",
@@ -446,10 +456,41 @@ local function render_items_tab(kit: any, parent: any, bot: any, bdata: any, st:
 				end,
 			},
 		})
+		local drow = kit.el(f, "dopts", "div", { class = "ov-chip-row" })
+		local do_dispatch = (st.new_item_dispatch == true)
+		kit.el(drow, "disp", "button", {
+			class = if do_dispatch then "ov-chip on" else "ov-chip",
+			text = if do_dispatch then "☑ Giao & đánh thức bot ngay" else "☐ Giao & đánh thức bot ngay",
+			on = {
+				click = function(u)
+					st.new_item_dispatch = not do_dispatch
+					redraw(u)
+				end,
+			},
+		})
+		if do_dispatch then
+			local cur_wm = tostring(st.new_item_wake_mode or "auto")
+			for _, wm in ipairs({
+				{ id = "auto", lbl = "Auto" },
+				{ id = "gui", lbl = "UI" },
+				{ id = "headless", lbl = "Headless" },
+			}) do
+				kit.el(drow, "wm_" .. wm.id, "button", {
+					class = if cur_wm == wm.id then "ov-chip on" else "ov-chip",
+					text = wm.lbl,
+					on = {
+						click = function(u)
+							st.new_item_wake_mode = wm.id
+							redraw(u)
+						end,
+					},
+				})
+			end
+		end
 		local foot = kit.el(f, "foot", "div", { class = "ov-form-foot" })
 		kit.el(foot, "ok", "button", {
 			class = "ov-primary-btn",
-			text = "Tạo công việc",
+			text = if do_dispatch then "Tạo & giao việc" else "Tạo công việc",
 			on = {
 				click = function(u)
 					local t = shared.trim(st.new_item_title)
@@ -457,16 +498,29 @@ local function render_items_tab(kit: any, parent: any, bot: any, bdata: any, st:
 						shared.send(u, "bot_add_item", {
 							bot_ref = bref,
 							title = t,
+							description = shared.trim(st.new_item_desc),
 							done_means = shared.trim(st.new_item_done),
+							dispatch = do_dispatch,
+							wake_mode = st.new_item_wake_mode or "auto",
 						})
 						st.new_item_title = ""
+						st.new_item_desc = ""
 						st.new_item_done = ""
+						st.new_item_dispatch = false
+						st.new_item_wake_mode = "auto"
 						st.new_item_open = false
 						redraw(u)
 					end
 				end,
 			},
 		})
+	end
+
+	local chat_by_thread: { [string]: any } = {}
+	for _, c in ipairs(bot.chats or {}) do
+		if type(c.thread_key) == "string" and c.thread_key ~= "" then
+			chat_by_thread[string.lower(c.thread_key)] = c
+		end
 	end
 
 	local items: { any } = {}
@@ -482,10 +536,13 @@ local function render_items_tab(kit: any, parent: any, bot: any, bdata: any, st:
 
 	for _, it in ipairs(items) do
 		local iid = tonumber(it.id) or 0
-		local is_ny = (it.status == "needs_you")
+		local is_wait = (it.status == "waiting")
 		local ikey = parent.key .. "/it_" .. tostring(iid)
+		local item_tk = "item:" .. tostring(iid)
+		local item_chat = chat_by_thread[item_tk]
+		local pending_wakes = tonumber(it.pending_wakes_count) or 0
 		local card = kit.el(parent, "it_" .. tostring(iid), "div", {
-			class = if is_ny then "ov-item-card wait" else "ov-item-card",
+			class = if is_wait then "ov-item-card wait" else "ov-item-card",
 			on = {
 				confirm = function(u, ev)
 					if ev.value == "confirm" then
@@ -502,11 +559,33 @@ local function render_items_tab(kit: any, parent: any, bot: any, bdata: any, st:
 		local top = kit.el(card, "top", "div", { class = "ov-auto-top" })
 		kit.el(top, "id", "span", { class = "ov-code-chip", text = "#" .. tostring(iid) })
 		kit.el(top, "t", "span", { class = "ov-auto-nm", text = tostring(it.title or "") })
+		if pending_wakes > 0 then
+			kit.el(top, "pw", "span", { class = "ov-badge wait", text = tostring(pending_wakes) .. " mail chờ" })
+		end
 		kit.el(top, "st", "span", {
-			class = if is_ny then "ov-badge wait" elseif it.status == "done" then "ov-badge ok" elseif it.status == "in_progress" then "ov-badge run" else "ov-badge total",
+			class = if is_wait then "ov-badge wait" elseif it.status == "done" then "ov-badge ok" elseif it.status == "in_progress" then "ov-badge run" else "ov-badge total",
 			text = shared.item_status_label(it.status),
 		})
+		kit.el(top, "open", "button", {
+			class = "ov-jump-btn",
+			text = "Mở chat #" .. tostring(iid),
+			on = {
+				click = function(u)
+					shared.send(u, "bot_open_chat", {
+						bot_ref = bref,
+						chat_id = if item_chat then item_chat.id else nil,
+						thread_key = item_tk,
+						title = "Item #" .. tostring(iid),
+						new_chat = false,
+						close_overview = true,
+					})
+				end,
+			},
+		})
 
+		if is_wait and type(it.wait_note) == "string" and it.wait_note ~= "" then
+			kit.el(card, "wn", "div", { class = "ov-auto-meta", text = "Đang chờ: " .. it.wait_note })
+		end
 		if type(it.done_means) == "string" and it.done_means ~= "" then
 			kit.el(card, "dm", "div", { class = "ov-auto-prompt", text = "Hoàn thành khi: " .. it.done_means })
 		elseif type(it.description) == "string" and it.description ~= "" then
@@ -903,7 +982,20 @@ end
 local function render_settings_tab(kit: any, parent: any, bot: any, bdata: any, st: any, redraw: (any) -> ())
 	local bref = tostring(bot.bot_ref or "")
 	local catalog = bdata.agent_catalog or {}
+	local cur_wdirs: { string } = {}
+	if type(bot.working_dirs) == "table" then
+		for _, d in ipairs(bot.working_dirs) do
+			if type(d) == "string" and d ~= "" then
+				table.insert(cur_wdirs, d)
+			end
+		end
+	end
+	local cur_wdirs_sig = table.concat(cur_wdirs, "\0")
 	if not st.bot_settings_draft or st.bot_settings_draft.bot_ref ~= bref then
+		local wcopy: { string } = {}
+		for _, d in ipairs(cur_wdirs) do
+			table.insert(wcopy, d)
+		end
 		st.bot_settings_draft = {
 			bot_ref = bref,
 			base = {
@@ -912,8 +1004,18 @@ local function render_settings_tab(kit: any, parent: any, bot: any, bdata: any, 
 				effort = bot.effort,
 			},
 			auto_cfg = shared.clone_exec_config(bot.automation_config),
+			working_dirs = wcopy,
+			new_wdir_input = "",
+			synced_wdirs_sig = cur_wdirs_sig,
 			delete_folder = false,
 		}
+	elseif st.bot_settings_draft.synced_wdirs_sig ~= cur_wdirs_sig then
+		local wcopy: { string } = {}
+		for _, d in ipairs(cur_wdirs) do
+			table.insert(wcopy, d)
+		end
+		st.bot_settings_draft.working_dirs = wcopy
+		st.bot_settings_draft.synced_wdirs_sig = cur_wdirs_sig
 	end
 	local draft = st.bot_settings_draft
 
@@ -953,6 +1055,106 @@ local function render_settings_tab(kit: any, parent: any, bot: any, bdata: any, 
 	-- [omp-persistent]
 	auto_ui.render_omp_persistent_fields(kit, parent, "bot_omp_p", draft.auto_cfg, draft.auto_cfg.coordinator.agent or draft.base.agent, true, redraw)
 
+	-- Bot Home & Working Directories
+	local dir_sid = if bot.primary_live_target and bot.primary_live_target.session_id
+		then bot.primary_live_target.session_id
+		elseif type(bot.live_session_ids) == "table" and bot.live_session_ids[1] then bot.live_session_ids[1]
+		else 0
+	local dir_hkind = if bot.host_is_local then "local" else "remote"
+	local dirs_box = kit.el(parent, "dirs", "div", { class = "ov-dir-box" })
+	local dirs_h = kit.el(dirs_box, "h", "div", { class = "ov-dir-h" })
+	kit.el(dirs_h, "t", "span", { class = "ov-lbl-sm", text = "Thư mục Bot & Thư mục làm việc" })
+	local btn_scan = kit.el(dirs_h, "scan", "button", {
+		class = "ov-pill-btn sm",
+		on = {
+			click = function(u)
+				shared.send(u, "bot_discover_working_dirs", { bot_ref = bref })
+			end,
+		},
+	})
+	kit.el(btn_scan, "i", "span", { class = "ov-ico-sm", icon = "search" })
+	kit.el(btn_scan, "t", "span", { text = "Quét từ SOUL.md" })
+
+	local bot_home = tostring(bot.home_dir or "")
+	if bot_home ~= "" then
+		local hrow = kit.el(dirs_box, "home", "div", { class = "ov-dir-row" })
+		kit.el(hrow, "tag", "span", { class = "ov-code-chip", text = "Bot Home" })
+		kit.el(hrow, "p", "span", { class = "ov-dir-path", text = bot_home, title = bot_home })
+		local bopen = kit.el(hrow, "open", "button", {
+			class = "ov-pill-btn sm",
+			title = "Mở trong Files: " .. bot_home,
+			on = {
+				click = function(u)
+					shared.send(u, "open_files_dir", {
+						session_id = dir_sid,
+						host_name = bot.host_name,
+						host_kind = dir_hkind,
+						path = bot_home,
+					})
+				end,
+			},
+		})
+		kit.el(bopen, "i", "span", { class = "ov-ico-sm", icon = "folder" })
+	end
+
+	local wlist = draft.working_dirs or {}
+	for i, wdir in ipairs(wlist) do
+		local wrow = kit.el(dirs_box, "wd_" .. tostring(i), "div", { class = "ov-dir-row" })
+		kit.el(wrow, "p", "span", { class = "ov-dir-path", text = wdir, title = wdir })
+		local wopen = kit.el(wrow, "open", "button", {
+			class = "ov-pill-btn sm",
+			title = "Mở trong Files: " .. wdir,
+			on = {
+				click = function(u)
+					shared.send(u, "open_files_dir", {
+						session_id = dir_sid,
+						host_name = bot.host_name,
+						host_kind = dir_hkind,
+						path = wdir,
+					})
+				end,
+			},
+		})
+		kit.el(wopen, "i", "span", { class = "ov-ico-sm", icon = "folder-open" })
+		local wrm = kit.el(wrow, "rm", "button", {
+			class = "ov-pill-btn sm",
+			title = "Gỡ thư mục",
+			on = {
+				click = function(u)
+					table.remove(draft.working_dirs, i)
+					redraw(u)
+				end,
+			},
+		})
+		kit.el(wrm, "i", "span", { class = "ov-ico-sm", icon = "x" })
+	end
+
+	local add_row = kit.el(dirs_box, "add", "div", { class = "ov-dir-add" })
+	kit.el(add_row, "in", "input", {
+		class = "ov-input mono",
+		placeholder = "Đường dẫn thư mục làm việc...",
+		value = draft.new_wdir_input or "",
+		on = {
+			input = function(_u, ev)
+				draft.new_wdir_input = ev.value or ""
+			end,
+		},
+	})
+	kit.el(add_row, "btn", "button", {
+		class = "ov-pill-btn sm",
+		text = "Thêm",
+		on = {
+			click = function(u)
+				local trimmed = shared.trim(draft.new_wdir_input)
+				if trimmed ~= "" then
+					table.insert(draft.working_dirs, trimmed)
+					draft.new_wdir_input = ""
+					redraw(u)
+				end
+			end,
+		},
+	})
+
 	local foot = kit.el(parent, "foot", "div", { class = "ov-form-foot" })
 	kit.el(foot, "save", "button", {
 		class = "ov-primary-btn",
@@ -965,6 +1167,7 @@ local function render_settings_tab(kit: any, parent: any, bot: any, bdata: any, 
 					model = draft.base.model or "",
 					effort = draft.base.effort or "",
 					automation_config = shared.clean_exec_config(draft.auto_cfg),
+					working_dirs = draft.working_dirs or {},
 				})
 			end,
 		},

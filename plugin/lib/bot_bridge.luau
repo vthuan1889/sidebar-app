@@ -580,12 +580,21 @@ local function serve_bot_ui_command(cx: WindowCx, cmd: { [string]: any })
 
 			local target_sid: number? = nil
 			local created_new_session = false
+			local switched_existing_remote = false
 			if existing_sid then
 				target_sid = existing_sid
 				close_transient(auto_sids, target_sid)
-				pcall(function()
-					tcx.sessions:switch(target_sid)
+				local ok_cs, cur_s = pcall(function()
+					return tcx.sessions:current()
 				end)
+				if not ok_cs or not cur_s or cur_s.id ~= target_sid then
+					pcall(function()
+						tcx.sessions:switch(target_sid)
+					end)
+					if info.target_kind == "remote" then
+						switched_existing_remote = true
+					end
+				end
 			else
 				local ok_c, created = pcall(function()
 					if norm_cwd then
@@ -843,6 +852,16 @@ local function serve_bot_ui_command(cx: WindowCx, cmd: { [string]: any })
 					end
 					tern.timer(30, wait_initial)
 				end
+			elseif switched_existing_remote then
+				tern.timer(30, function(scx: WindowCx?)
+					if not scx or unloading then
+						release_local_suppress()
+						info.release_suppress()
+						ack_bot_ui(cmd_id, false, nil, target_sid, nil, "window unloading")
+						return
+					end
+					launch_and_cleanup(scx, {})
+				end)
 			else
 				launch_and_cleanup(tcx, {})
 			end

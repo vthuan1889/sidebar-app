@@ -9,7 +9,7 @@ use crate::extended::{
     BotMemberSummary, ConnectorSummary, RunSummary,
 };
 use crate::fleet::FleetSnapshot;
-use crate::items::{LiveHarnessNeedsYou, WorkItemSummary};
+use crate::items::WorkItemSummary;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct BotsSnapshot {
@@ -20,8 +20,6 @@ pub struct BotsSnapshot {
     #[serde(default)]
     pub items: Vec<WorkItemSummary>,
     #[serde(default)]
-    pub live_needs_you: Vec<LiveHarnessNeedsYou>,
-    #[serde(default)]
     pub runs: Vec<RunSummary>,
     #[serde(default)]
     pub automations: Vec<AutomationSummary>,
@@ -31,8 +29,6 @@ pub struct BotsSnapshot {
     pub connectors: Vec<ConnectorSummary>,
     #[serde(default)]
     pub members: Vec<BotMemberSummary>,
-    #[serde(default)]
-    pub needs_you_total: u32,
     #[serde(default)]
     pub active_workers_total: u32,
     #[serde(default)]
@@ -184,6 +180,11 @@ pub enum BridgeToHub {
         effort: Option<String>,
         #[serde(default)]
         automation_config: Option<AutomationExecConfig>,
+        #[serde(default)]
+        working_dirs: Option<Vec<String>>,
+    },
+    BotDiscoverWorkingDirs {
+        bot_ref: String,
     },
     BotAutoDefaultsUpdate {
         config: AutomationExecConfig,
@@ -197,6 +198,10 @@ pub enum BridgeToHub {
         bot_ref: String,
         #[serde(default)]
         chat_id: Option<String>,
+        #[serde(default)]
+        thread_key: Option<String>,
+        #[serde(default)]
+        title: Option<String>,
         #[serde(default)]
         new_chat: bool,
         #[serde(default)]
@@ -216,20 +221,6 @@ pub enum BridgeToHub {
         session_name: Option<String>,
         #[serde(default)]
         pane_id: Option<u64>,
-    },
-    BotAnswerItem {
-        bot_ref: String,
-        item_id: i64,
-        #[serde(default)]
-        comment_id: Option<String>,
-        answer_text: String,
-    },
-    BotReplyPane {
-        host: String,
-        pane_id: u64,
-        text: String,
-        #[serde(default)]
-        use_agent_ask: bool,
     },
     BotDelete {
         bot_ref: String,
@@ -251,6 +242,10 @@ pub enum BridgeToHub {
         description: Option<String>,
         #[serde(default)]
         done_means: Option<String>,
+        #[serde(default)]
+        dispatch: bool,
+        #[serde(default)]
+        wake_mode: Option<String>,
     },
     BotUpdateItemStatus {
         bot_ref: String,

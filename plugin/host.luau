@@ -832,15 +832,8 @@ local function poll_host_status()
 				return
 			end
 			local bots = tonumber(data.bots) or 0
-			local ny = tonumber(data.needs_you) or 0
 			local next_text = tostring(bots) .. " bots"
-			local next_tone = "muted"
-			if ny > 0 then
-				next_text ..= " · " .. tostring(ny) .. " chờ"
-				next_tone = "warn"
-			elseif bots > 0 then
-				next_tone = "accent"
-			end
+			local next_tone = if bots > 0 then "accent" else "muted"
 			if next_text ~= widget_cache.text or next_tone ~= widget_cache.tone then
 				widget_cache.text = next_text
 				widget_cache.tone = next_tone
@@ -852,7 +845,7 @@ end
 
 tern.chrome.widget("bots-host", {
 	name = "TTbot (Host)",
-	description = "Bots and Needs-You count on this machine",
+	description = "Bot count on this machine",
 	icon = "sparkle",
 	styles = { "text" },
 	render = function(_pane: StatusPaneInfo?): WidgetView?

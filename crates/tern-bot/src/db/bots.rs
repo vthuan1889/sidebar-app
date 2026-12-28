@@ -22,6 +22,7 @@ pub struct BotRecord {
     pub purpose: String,
     pub paused: bool,
     pub default_cwd: Option<String>,
+    pub working_dirs: Vec<String>,
     pub avatar_color: String,
     pub home_chat_id: Option<String>,
     pub created_at: i64,
@@ -84,12 +85,18 @@ pub fn pick_avatar_color(slug: &str) -> &'static str {
 impl Db {
     pub fn insert_bot(&self, rec: &BotRecord) -> Result<(), String> {
         let auto_cfg_json = encode_auto_cfg(&rec.automation_config)?;
+        let synced_default_cwd = rec
+            .working_dirs
+            .first()
+            .cloned()
+            .or_else(|| rec.default_cwd.clone());
+        let working_dirs_json = encode_working_dirs(&rec.working_dirs)?;
         let conn = self.conn();
         conn.execute(
             "INSERT INTO bots (
                 id, slug, name, host_name, agent, model, effort, automation_config_json, role, purpose,
-                paused, default_cwd, avatar_color, home_chat_id, created_at, updated_at
-            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
+                paused, default_cwd, working_dirs_json, avatar_color, home_chat_id, created_at, updated_at
+            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
             params![
                 rec.id,
                 rec.slug,
@@ -102,7 +109,8 @@ impl Db {
                 rec.role.as_str(),
                 rec.purpose,
                 if rec.paused { 1 } else { 0 },
-                rec.default_cwd,
+                synced_default_cwd,
+                working_dirs_json,
                 rec.avatar_color,
                 rec.home_chat_id,
                 rec.created_at,
@@ -118,7 +126,7 @@ impl Db {
         conn.query_row(
             "SELECT id, slug, name, host_name, agent, model, effort, role, purpose,
                     paused, default_cwd, avatar_color, home_chat_id, created_at, updated_at,
-                    automation_config_json
+                    automation_config_json, working_dirs_json
              FROM bots WHERE slug = ?1",
             [slug],
             row_to_bot_record,
@@ -133,7 +141,7 @@ impl Db {
             .prepare(
                 "SELECT id, slug, name, host_name, agent, model, effort, role, purpose,
                         paused, default_cwd, avatar_color, home_chat_id, created_at, updated_at,
-                        automation_config_json
+                        automation_config_json, working_dirs_json
                  FROM bots
                  ORDER BY CASE WHEN role = 'orchestrator' THEN 0 ELSE 1 END, created_at ASC",
             )
@@ -213,6 +221,27 @@ impl Db {
             ],
         )
         .map_err(|e| format!("update bot failed: {e}"))?;
+        Ok(cur)
+    }
+
+    pub fn set_bot_working_dirs(
+        &self,
+        slug: &str,
+        working_dirs: Vec<String>,
+    ) -> Result<BotRecord, String> {
+        let mut cur = self
+            .get_bot_by_slug(slug)?
+            .ok_or_else(|| format!("bot_not_found: '{slug}'"))?;
+        cur.default_cwd = working_dirs.first().cloned();
+        let encoded = encode_working_dirs(&working_dirs)?;
+        cur.working_dirs = working_dirs;
+        cur.updated_at = now_unix_ms();
+        let conn = self.conn();
+        conn.execute(
+            "UPDATE bots SET working_dirs_json=?1, default_cwd=?2, updated_at=?3 WHERE slug=?4",
+            params![encoded, cur.default_cwd, cur.updated_at, slug],
+        )
+        .map_err(|e| format!("update bot working_dirs failed: {e}"))?;
         Ok(cur)
     }
 
@@ -580,6 +609,57 @@ impl Db {
         Ok(())
     }
 
+    pub fn reconcile_live_panes(
+        &self,
+        live_pane_ids: &[u64],
+        grace_cutoff_ms: i64,
+    ) -> Result<usize, String> {
+        let live_set: std::collections::HashSet<u64> = live_pane_ids.iter().copied().collect();
+        let now = now_unix_ms();
+        let mut conn = self.conn();
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("begin reconcile_live_panes tx failed: {e}"))?;
+        let candidates: Vec<(String, i64)> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT id, tern_pane_id
+                     FROM bot_chats
+                     WHERE tern_pane_id IS NOT NULL AND updated_at < ?1",
+                )
+                .map_err(|e| format!("prepare reconcile_live_panes failed: {e}"))?;
+            let rows = stmt
+                .query_map([grace_cutoff_ms], |r| Ok((r.get(0)?, r.get(1)?)))
+                .map_err(|e| format!("query reconcile_live_panes failed: {e}"))?;
+            let mut v = Vec::new();
+            for r in rows {
+                v.push(r.map_err(|e| format!("read reconcile_live_panes row: {e}"))?);
+            }
+            v
+        };
+        let mut cleared = 0usize;
+        for (chat_id, pid_i) in candidates {
+            let pid = u64::try_from(pid_i).unwrap_or(0);
+            if live_set.contains(&pid) {
+                continue;
+            }
+            let n = tx
+                .execute(
+                    "UPDATE bot_chats
+                     SET tern_pane_id = NULL,
+                         status = CASE WHEN status IN ('working', 'waiting') THEN 'open' ELSE status END,
+                         updated_at = ?1
+                     WHERE id = ?2 AND tern_pane_id = ?3",
+                    params![now, chat_id, pid_i],
+                )
+                .map_err(|e| format!("clear stale pane failed: {e}"))?;
+            cleared += n;
+        }
+        tx.commit()
+            .map_err(|e| format!("commit reconcile_live_panes tx failed: {e}"))?;
+        Ok(cleared)
+    }
+
     pub fn record_memory_change(
         &self,
         bot_id: &str,
@@ -675,7 +755,7 @@ impl Db {
             std::collections::HashMap::new();
         let mut workers_by_bot: std::collections::HashMap<String, Vec<BotWorkerSummary>> =
             std::collections::HashMap::new();
-        let mut item_counts_by_bot: std::collections::HashMap<String, (u32, u32)> =
+        let mut item_counts_by_bot: std::collections::HashMap<String, u32> =
             std::collections::HashMap::new();
         {
             let conn = self.conn();
@@ -745,7 +825,7 @@ impl Db {
             }
             drop(wstmt);
 
-            // Bulk item counts per bot (open items only; needs_you is derived from live panes in Hub).
+            // Bulk item counts per bot (open items only).
             let mut istmt = conn
                 .prepare(
                     "SELECT owner_bot_id,
@@ -758,12 +838,12 @@ impl Db {
                 .query_map([], |r| {
                     let bid: String = r.get(0)?;
                     let open: i64 = r.get(1)?;
-                    Ok((bid, (0u32, open.max(0) as u32)))
+                    Ok((bid, open.max(0) as u32))
                 })
                 .map_err(|e| format!("query bulk item counts failed: {e}"))?;
             for r in irows {
-                let (bid, counts) = r.map_err(|e| format!("read bulk item count row failed: {e}"))?;
-                item_counts_by_bot.insert(bid, counts);
+                let (bid, open) = r.map_err(|e| format!("read bulk item count row failed: {e}"))?;
+                item_counts_by_bot.insert(bid, open);
             }
         }
 
@@ -771,10 +851,8 @@ impl Db {
         for rec in records {
             let chats = chats_by_bot.remove(&rec.id).unwrap_or_default();
             let workers = workers_by_bot.remove(&rec.id).unwrap_or_default();
-            let (needs_you_count, open_items_count) =
-                item_counts_by_bot.remove(&rec.id).unwrap_or((0, 0));
+            let open_items_count = item_counts_by_bot.remove(&rec.id).unwrap_or(0);
             let any_chat_working = chats.iter().any(|c| c.status == "working");
-            let any_chat_waiting = chats.iter().any(|c| c.status == "waiting");
             let any_worker_working = workers.iter().any(|w| {
                 matches!(
                     w.status.as_str(),
@@ -783,8 +861,6 @@ impl Db {
             });
             let status = if rec.paused {
                 BotRunStatus::Paused
-            } else if any_chat_waiting {
-                BotRunStatus::NeedsYou
             } else if any_chat_working || any_worker_working {
                 BotRunStatus::Working
             } else {
@@ -805,9 +881,10 @@ impl Db {
                 status,
                 avatar_color: rec.avatar_color,
                 home_chat_id: rec.home_chat_id,
+                home_dir: None,
+                working_dirs: rec.working_dirs,
                 chats,
                 workers,
-                needs_you_count,
                 open_items_count,
                 updated_at: rec.updated_at,
             });
@@ -1135,10 +1212,49 @@ fn decode_auto_cfg(raw: Option<String>) -> AutomationExecConfig {
         .unwrap_or_default()
 }
 
+fn encode_working_dirs(dirs: &[String]) -> Result<Option<String>, String> {
+    if dirs.is_empty() {
+        Ok(None)
+    } else {
+        serde_json::to_string(dirs)
+            .map(Some)
+            .map_err(|e| format!("encode working_dirs failed: {e}"))
+    }
+}
+
+fn decode_working_dirs(raw: Option<String>, fallback_default_cwd: Option<&str>) -> Vec<String> {
+    let parsed: Vec<String> = match raw {
+        Some(s) if !s.trim().is_empty() => {
+            serde_json::from_str::<Vec<String>>(&s).unwrap_or_default()
+        }
+        _ => fallback_default_cwd
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| vec![s.to_string()])
+            .unwrap_or_default(),
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for d in parsed {
+        let t = d.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let k = crate::paths::dir_compare_key(t);
+        if seen.insert(k) {
+            out.push(t.to_string());
+        }
+    }
+    out
+}
+
 fn row_to_bot_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<BotRecord> {
     let role_s: String = r.get(7)?;
     let paused_i: i64 = r.get(9)?;
+    let default_cwd: Option<String> = r.get(10)?;
     let auto_cfg_raw: Option<String> = r.get(15)?;
+    let working_dirs_raw: Option<String> = r.get(16)?;
+    let working_dirs = decode_working_dirs(working_dirs_raw, default_cwd.as_deref());
     Ok(BotRecord {
         id: r.get(0)?,
         slug: r.get(1)?,
@@ -1151,7 +1267,8 @@ fn row_to_bot_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<BotRecord> {
         role: BotRole::from_str_lossy(&role_s),
         purpose: r.get(8)?,
         paused: paused_i != 0,
-        default_cwd: r.get(10)?,
+        default_cwd,
+        working_dirs,
         avatar_color: r.get(11)?,
         home_chat_id: r.get(12)?,
         created_at: r.get(13)?,

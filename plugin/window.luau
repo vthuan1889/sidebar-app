@@ -21,8 +21,6 @@ local resizing_active = false
 local push_timer: TimerHandle? = nil
 local plan_sweep_started = false
 local tabless_sweep_started = false
-local notified_asks: { [string]: string } = {}
-local last_att_by_key: { [string]: any } = {}
 
 -- Detached Pop-out Window state
 local my_window_key = ""
@@ -137,43 +135,6 @@ local function update_overview_mount(snap: any, bots_snap: any, force: boolean?)
 	pcall(tern.ui.update, "overview", model)
 end
 
-local function reconcile_attention_notifications(cx: WindowCx, att: any)
-	local active_keys = state.collect_active_waiting_keys(att)
-	for wk, notif_id in pairs(notified_asks) do
-		if active_keys[wk] == nil then
-			pcall(function()
-				cx:remove_notification(notif_id)
-			end)
-			notified_asks[wk] = nil
-		end
-	end
-
-	local next_by_key: { [string]: any } = {}
-	for _, item in ipairs((att and att.waiting) or {}) do
-		local ikey = tostring(item.key or "")
-		if ikey ~= "" then
-			next_by_key[ikey] = item
-		end
-		local wk = item.waiting_key
-		if type(wk) == "string" and wk ~= "" and notified_asks[wk] == nil then
-			local nid = if ikey ~= "" then ikey else wk
-			notified_asks[wk] = nid
-			local title = tostring(item.session_name or "") .. " · " .. tostring(item.detail or "chờ trả lời")
-			local body = tostring(item.waiting_prompt or item.tab_title or "")
-			local pane_arg: number? = if type(item.pane_id) == "number" then item.pane_id else nil
-			pcall(function()
-				cx:notify({
-					id = nid,
-					title = title,
-					body = body,
-					pane = pane_arg,
-				})
-			end)
-		end
-	end
-	last_att_by_key = next_by_key
-end
-
 local function update_chrome(snap: any, bots_snap: any)
 	local summary, rows, targets = state.build_chrome_summary(snap, bots_snap)
 	local ok_e, fp = pcall(tern.json.encode, { s = summary, r = rows })
@@ -196,11 +157,10 @@ sync_views = function(cx: WindowCx, force: boolean?)
 	if actions.is_snapshot_suppressed() then
 		return
 	end
+	state.refresh_office_depts(os.time(), force == true)
 	state.apply_snapshot(snap, os.time())
 	local bots_snap = bot_bridge.get_last_snapshot()
 	bot_bridge.push_fleet(snap, force)
-	local att = state.collect_attention(snap, bots_snap)
-	reconcile_attention_notifications(cx, att)
 	update_chrome(snap, bots_snap)
 	apply_layout_css(nil)
 	update_sidebar_mount(snap, bots_snap, force)
@@ -425,6 +385,78 @@ on_ui_event = function(ev: { key: string, ev: string, value: string, [string]: a
 			after_action
 		)
 	elseif act == "new_tab" then
+		local function resolve_bot_home_for_new_tab(): string?
+			local bots_list = if type(bots_snap) == "table" and type(bots_snap.bots) == "table" then bots_snap.bots else nil
+			if not bots_list then
+				return nil
+			end
+			local sname = if type(p.session_name) == "string" then p.session_name else ""
+			local hname = if type(p.host_name) == "string" and p.host_name ~= "" then p.host_name else ""
+			local sid = tonumber(p.session_id) or 0
+			if (sname == "" or hname == "") and sid > 0 then
+				local ok_s, slist = pcall(function()
+					return cx.sessions:list()
+				end)
+				if ok_s and type(slist) == "table" then
+					for _, s in ipairs(slist) do
+						if s.id == sid then
+							if sname == "" and type(s.name) == "string" then
+								sname = s.name
+							end
+							if hname == "" then
+								local ok_h, hlist = pcall(function()
+									return cx.hosts:list()
+								end)
+								if ok_h and type(hlist) == "table" then
+									for _, h in ipairs(hlist) do
+										if h.id == s.host then
+											hname = tostring(h.name or "")
+											break
+										end
+									end
+								end
+							end
+							break
+						end
+					end
+				end
+			end
+			local sname_low = string.lower(sname)
+			local slug_from_name = string.match(sname_low, "^bot:(.+)$") or string.match(sname_low, "^ttbot:(.+)$")
+			local bref = if type(p.bot_ref) == "string" and p.bot_ref ~= "" then string.lower(p.bot_ref) else ""
+			if p.is_bot ~= true and bref == "" and slug_from_name == nil then
+				return nil
+			end
+			local hlow = string.lower(hname)
+			local slug_only_hit: string? = nil
+			local slug_only_count = 0
+			for _, b in ipairs(bots_list) do
+				if type(b) == "table" and type(b.home_dir) == "string" and b.home_dir ~= "" then
+					local bh = string.lower(tostring(b.host_name or "local"))
+					local bs = string.lower(tostring(b.slug or ""))
+					local full = bh .. "/" .. bs
+					if bref ~= "" and (full == bref or (string.find(bref, "/", 1, true) == nil and bs == bref)) then
+						return b.home_dir
+					end
+					if slug_from_name ~= nil and bs == slug_from_name then
+						if hlow ~= "" and (bh == hlow or (hlow == "local" and bh ~= "")) then
+							return b.home_dir
+						end
+						slug_only_hit = b.home_dir
+						slug_only_count += 1
+					end
+				end
+			end
+			if slug_only_count == 1 then
+				return slug_only_hit
+			end
+			return nil
+		end
+		local bot_home = resolve_bot_home_for_new_tab()
+		if bot_home ~= nil then
+			p.cwd = bot_home
+			p.is_bot = true
+		end
 		actions.new_tab(cx, p, after_action)
 	elseif act == "rename_tab" then
 		local tid = tonumber(p.tab_id)
@@ -456,16 +488,6 @@ on_ui_event = function(ev: { key: string, ev: string, value: string, [string]: a
 		if type(p.skey) == "string" and type(p.stage) == "string" then
 			state.move_session_to(p.skey, p.stage, tonumber(p.pos), snap, bots_snap)
 			sync_views(cx, true)
-		end
-	elseif act == "quick_reply" then
-		local pid = tonumber(p.pane_id)
-		if pid and type(p.text) == "string" then
-			if type(p.item_key) == "string" and p.item_key ~= "" then
-				pcall(function()
-					cx:remove_notification(p.item_key)
-				end)
-			end
-			actions.quick_reply_pane(cx, pid, tonumber(p.session_id), p.text, p.use_agent_ask == true, after_action)
 		end
 	elseif act == "toggle_visible" then
 		state.toggle_visible(if type(p.visible) == "boolean" then p.visible else nil)
@@ -663,8 +685,22 @@ on_ui_event = function(ev: { key: string, ev: string, value: string, [string]: a
 			role = if type(p.role) == "string" and p.role ~= "" then p.role else "worker_bot",
 			default_cwd = if type(p.default_cwd) == "string" and p.default_cwd ~= "" then p.default_cwd else nil,
 		})
+	elseif act == "open_files_dir" then
+		actions.open_files_dir(cx, p, after_action)
 	elseif act == "bot_update_settings" then
 		if type(p.bot_ref) == "string" then
+			local wdirs_arr: any = nil
+			if type(p.working_dirs) == "table" then
+				wdirs_arr = tern.json.array({})
+				for _, d in ipairs(p.working_dirs) do
+					if type(d) == "string" then
+						local trimmed = string.gsub(d, "^%s*(.-)%s*$", "%1")
+						if trimmed ~= "" then
+							table.insert(wdirs_arr, trimmed)
+						end
+					end
+				end
+			end
 			bot_bridge.send({
 				type = "bot_update_settings",
 				bot_ref = p.bot_ref,
@@ -672,7 +708,57 @@ on_ui_event = function(ev: { key: string, ev: string, value: string, [string]: a
 				model = if type(p.model) == "string" then p.model else nil,
 				effort = if type(p.effort) == "string" then p.effort else nil,
 				automation_config = if type(p.automation_config) == "table" then p.automation_config else nil,
+				working_dirs = wdirs_arr,
 			})
+		end
+	elseif act == "bot_discover_working_dirs" then
+		if type(p.bot_ref) == "string" and p.bot_ref ~= "" then
+			bot_bridge.send({
+				type = "bot_discover_working_dirs",
+				bot_ref = p.bot_ref,
+			})
+		end
+	elseif act == "bot_add_working_dir" then
+		local bref = if type(p.bot_ref) == "string" then p.bot_ref else ""
+		if bref ~= "" then
+			cx:prompt({
+				placeholder = "Đường dẫn thư mục (VD: D:\\Projects\\app hoặc /home/user/repo)…",
+				icon = "folder",
+				action = "Thêm",
+			}):next(function(val, _err, pcx)
+				if not pcx or type(val) ~= "string" then
+					return
+				end
+				local trimmed = string.gsub(val, "^%s*(.-)%s*$", "%1")
+				if trimmed == "" then
+					return
+				end
+				local wdirs_arr = tern.json.array({})
+				local snap = bot_bridge.get_last_snapshot()
+				if type(snap) == "table" and type(snap.bots) == "table" then
+					local want_low = string.lower(bref)
+					for _, b in ipairs(snap.bots) do
+						if type(b) == "table" then
+							local ref = string.lower(tostring(b.host_name or "local") .. "/" .. tostring(b.slug or ""))
+							if ref == want_low and type(b.working_dirs) == "table" then
+								for _, d in ipairs(b.working_dirs) do
+									if type(d) == "string" and d ~= "" then
+										table.insert(wdirs_arr, d)
+									end
+								end
+								break
+							end
+						end
+					end
+				end
+				table.insert(wdirs_arr, trimmed)
+				bot_bridge.send({
+					type = "bot_update_settings",
+					bot_ref = bref,
+					working_dirs = wdirs_arr,
+				})
+				after_action(pcx)
+			end)
 		end
 	elseif act == "bot_auto_defaults_update" then
 		if type(p.config) == "table" then
@@ -695,6 +781,8 @@ on_ui_event = function(ev: { key: string, ev: string, value: string, [string]: a
 				type = "bot_open_chat",
 				bot_ref = p.bot_ref,
 				chat_id = if type(p.chat_id) == "string" and p.chat_id ~= "" then p.chat_id else nil,
+				thread_key = if type(p.thread_key) == "string" and p.thread_key ~= "" then p.thread_key else nil,
+				title = if type(p.title) == "string" and p.title ~= "" then p.title else nil,
 				new_chat = p.new_chat == true,
 				agent = if type(p.agent) == "string" and p.agent ~= "" then p.agent else nil,
 			})
@@ -722,23 +810,6 @@ on_ui_event = function(ev: { key: string, ev: string, value: string, [string]: a
 			session_name = if type(p.session_name) == "string" and p.session_name ~= "" then p.session_name else nil,
 			pane_id = tonumber(p.pane_id),
 		})
-	elseif act == "bot_reply_pane" then
-		local pid = tonumber(p.pane_id)
-		if pid and type(p.text) == "string" then
-			if type(p.item_key) == "string" and p.item_key ~= "" then
-				pcall(function()
-					cx:remove_notification(p.item_key)
-				end)
-			end
-			bot_bridge.send({
-				type = "bot_reply_pane",
-				host = tostring(p.host or "local"),
-				pane_id = pid,
-				text = p.text,
-				use_agent_ask = p.use_agent_ask == true,
-			})
-			sync_views(cx, true)
-		end
 	elseif act == "bot_delete" then
 		if type(p.bot_ref) == "string" then
 			if inspected_bot_ref == p.bot_ref then
@@ -775,6 +846,8 @@ on_ui_event = function(ev: { key: string, ev: string, value: string, [string]: a
 				title = p.title,
 				description = if type(p.description) == "string" and p.description ~= "" then p.description else nil,
 				done_means = if type(p.done_means) == "string" and p.done_means ~= "" then p.done_means else nil,
+				dispatch = p.dispatch == true,
+				wake_mode = if type(p.wake_mode) == "string" and p.wake_mode ~= "" then p.wake_mode else nil,
 			})
 		end
 	elseif act == "bot_update_item_status" then
@@ -937,7 +1010,7 @@ on_ui_event = function(ev: { key: string, ev: string, value: string, [string]: a
 end
 
 -- ---------------------------------------------------------------------------
--- Periodic sweeps (plan_pending + agy 2s, tabless_working 30s)
+-- Periodic sweeps (agy 2s, tabless_working 30s)
 -- ---------------------------------------------------------------------------
 local function schedule_plan_tick()
 	tern.timer(2000, function(cx: WindowCx?)
@@ -945,8 +1018,10 @@ local function schedule_plan_tick()
 			plan_sweep_started = false
 			return
 		end
-		pcall(agy.refresh_plan_pending, cx)
 		pcall(agy.refresh, cx)
+		if state.refresh_office_depts(os.time(), false) then
+			schedule_push(cx)
+		end
 		if last_snap then
 			local ok_cs, cur_s = pcall(function()
 				return cx.sessions:current()
@@ -1236,20 +1311,6 @@ tern.on("widget_action", function(ev: WidgetActionEvent, cx: WindowCx): boolean?
 	return true
 end)
 
-tern.on("notification_action", function(ev: NotificationActionEvent, cx: WindowCx)
-	if popout_mode then
-		return
-	end
-	local item = if type(ev.id) == "string" then last_att_by_key[ev.id] else nil
-	if item and (item.pane_id or (type(item.session_id) == "number" and item.session_id > 0)) then
-		actions.focus_session_tab_pane(cx, item.session_id, item.tab_id, item.pane_id, after_action)
-	elseif type(ev.pane) == "number" and ev.pane > 0 then
-		actions.focus_session_tab_pane(cx, nil, nil, ev.pane, after_action)
-	else
-		open_overview(cx, { tab = "needs_you" })
-	end
-end)
-
 tern.chrome.tab_title(function(tab: TabInfo): string?
 	if type(tab.name) == "string" and tab.name ~= "" then
 		return nil
@@ -1442,8 +1503,6 @@ tern.on("unload", function(_cx: WindowCx?)
 	agy.cleanup()
 	bot_bridge.stop()
 	close_overview()
-	notified_asks = {}
-	last_att_by_key = {}
 	if sidebar_mounted then
 		pcall(tern.ui.unmount, "sidebar")
 		sidebar_mounted = false

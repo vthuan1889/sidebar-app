@@ -14,9 +14,9 @@ use crate::db::bots::BotRecord;
 use crate::db::mail::NewMailInput;
 use crate::engine::LocalEngine;
 use crate::home::{assert_bot_home_present, read_home_files};
-use crate::hub::{Hub, WakePolicy, WakeRequest};
+use crate::hub::{Hub, WakeMode, WakePolicy, WakeRequest};
 use crate::paths::{atomic_write_text, now_unix_ms};
-use crate::preamble::{BOT_QUIET_MARKER, MEMORY_INDEX_LINE_CAP, materialize_preamble};
+use crate::preamble::{MEMORY_INDEX_LINE_CAP, materialize_preamble};
 
 pub fn compute_initial_next_run(
     trigger_kind: &str,
@@ -170,7 +170,6 @@ pub fn build_look_around_digest(hub: &Hub, bot_slug: &str) -> (String, String) {
         .filter(|i| i.bot_ref.ends_with(&format!("/{bot_slug}")))
         .count();
     let active_workers = snap.active_workers_total;
-    let ny = snap.needs_you_total;
     let fleet = hub.fleet_snapshot();
     let waiting_panes: usize = fleet
         .sessions
@@ -181,11 +180,11 @@ pub fn build_look_around_digest(hub: &Hub, bot_slug: &str) -> (String, String) {
         .count();
 
     let fp = format!(
-        "{}:{:?}:{}:{}:{}:{}",
-        online_hosts, offline_hosts, open_items, active_workers, ny, waiting_panes
+        "{}:{:?}:{}:{}:{}",
+        online_hosts, offline_hosts, open_items, active_workers, waiting_panes
     );
     let text = format!(
-        "Look-Around: {online_hosts}/{} hosts online, {waiting_panes} agent pane(s) waiting, {active_workers} active workers, {open_items} open work items, {ny} needs-you.",
+        "Look-Around: {online_hosts}/{} hosts online, {waiting_panes} agent pane(s) waiting, {active_workers} active workers, {open_items} open work items.",
         snap.hosts.len()
     );
     (fp, text)
@@ -330,14 +329,14 @@ fn run_body(
             let unchanged = state.lock().unwrap().look_around_fps.get(&auto.id).map(String::as_str)
                 == Some(fp.as_str());
             if unchanged {
-                return Ok(("quiet".into(), BOT_QUIET_MARKER.into()));
+                return Ok(("quiet".into(), "quiet".into()));
             }
             let prompt_body = if auto.prompt.trim().is_empty() {
                 digest.clone()
             } else {
                 format!("{digest}\nPrompt: {}", auto.prompt)
             };
-            hub.engine.db.send_mail(NewMailInput {
+            let mail = hub.engine.db.send_mail(NewMailInput {
                 from_addr: format!("auto:{}", auto.id),
                 to_addr: format!("bot:{}", auto.bot_ref),
                 to_chat_id: rec.home_chat_id.clone(),
@@ -353,9 +352,13 @@ fn run_body(
                 wake_state: None,
                 wake_mode: None,
             })?;
+            let _ = crate::headless::write_mail_file(
+                &hub.engine.paths.bot_home(&rec.slug),
+                &mail,
+            );
             hub.notify_mail_change();
             state.lock().unwrap().look_around_fps.insert(auto.id.clone(), fp);
-            dispatch_automation_execution(hub, auto, rec, arun_id, &prompt_body)?;
+            dispatch_automation_execution(hub, auto, rec, arun_id, &prompt_body, &mail)?;
             Ok(("succeeded".into(), digest))
         }
         _ => {
@@ -364,7 +367,7 @@ fn run_body(
             } else {
                 auto.prompt.clone()
             };
-            hub.engine.db.send_mail(NewMailInput {
+            let mail = hub.engine.db.send_mail(NewMailInput {
                 from_addr: format!("auto:{}", auto.id),
                 to_addr: format!("bot:{}", auto.bot_ref),
                 to_chat_id: rec.home_chat_id.clone(),
@@ -380,10 +383,47 @@ fn run_body(
                 wake_state: None,
                 wake_mode: None,
             })?;
+            let _ = crate::headless::write_mail_file(
+                &hub.engine.paths.bot_home(&rec.slug),
+                &mail,
+            );
             hub.notify_mail_change();
-            dispatch_automation_execution(hub, auto, rec, arun_id, &body)?;
+            dispatch_automation_execution(hub, auto, rec, arun_id, &body, &mail)?;
             Ok(("succeeded".into(), body))
         }
+    }
+}
+
+fn eval_automation_wake_receipt(
+    receipt: &tern_bot_proto::WakeDeliveryReceipt,
+) -> Result<(), String> {
+    match receipt.status.as_str() {
+        "headless_started"
+        | "pushed"
+        | "opened"
+        | "queued_busy"
+        | "queued_waiting"
+        | "skipped_paused"
+        | "skipped_acked" => Ok(()),
+        "queued_no_bridge" => {
+            let err_s = receipt.error.as_deref().unwrap_or("");
+            if err_s.contains("headless_bin_unavailable")
+                || err_s.contains("headless_disabled")
+                || err_s.contains("gui_attached")
+            {
+                Ok(())
+            } else {
+                Err(if err_s.is_empty() {
+                    "queued_no_bridge".into()
+                } else {
+                    err_s.to_string()
+                })
+            }
+        }
+        other => Err(receipt
+            .error
+            .clone()
+            .unwrap_or_else(|| other.to_string())),
     }
 }
 
@@ -393,6 +433,7 @@ fn dispatch_automation_execution(
     rec: &BotRecord,
     arun_id: &str,
     body: &str,
+    mail: &tern_bot_proto::MailMessageSummary,
 ) -> Result<(), String> {
     let db = &hub.engine.db;
     let defaults = db.get_automation_defaults()?;
@@ -432,12 +473,18 @@ fn dispatch_automation_execution(
         };
         let orch_run_id = orch_run.as_ref().map(|r| r.id.clone());
 
-        let chat = db.create_chat(
+        let eff_thread_key = auto
+            .linked_item_id
+            .map(|id| format!("item:{id}"))
+            .unwrap_or_else(|| format!("auto:{arun_id}"));
+        let chat = db.create_thread_chat(
             &rec.id,
             "automation",
             &chat_title,
             &resolved.coordinator.agent,
             Some(format!("bot:{}", rec.slug)),
+            Some(&eff_thread_key),
+            None,
         )?;
         if let Some(rid) = &orch_run_id {
             let _ = db.set_run_origin_chat(rid, &chat.id);
@@ -508,55 +555,104 @@ fn dispatch_automation_execution(
             skip_permissions: true,
             is_new_session: false,
         };
-        let prep = hub.engine.prepare_open_chat_with_options(
-            &rec.slug,
-            Some(&chat.id),
-            false,
-            "automation",
-            Some(&chat_title),
-            Some(initial_prompt),
-            false,
-            overrides,
-            Some(chat_title.clone()),
-        )?;
-
-        if hub.has_bridge_subscriber() {
-            let host = if rec.host_name == "local" {
-                hub.engine.local_host_name()
-            } else {
-                rec.host_name.clone()
-            };
-            hub.dispatch_prepared_chat(&host, prep)?;
-        }
-        return Ok(());
-    }
-
-    // Legacy "home" mode: nudge existing Home Chat pane (or open it if not running yet).
-    if hub.has_bridge_subscriber()
-        && let Ok(prep) = hub.engine.prepare_open_chat_with_options(
-            &rec.slug,
-            rec.home_chat_id.as_deref(),
-            false,
-            "home",
-            Some(&auto.name),
-            Some(body.to_string()),
-            false,
-            LaunchOverrides::default(),
-            None,
-        )
-    {
-        if let Some(pid) = prep.chat.tern_pane_id {
-            let _ = hub.push_bot_turn(&rec.slug, &prep.chat.id, pid, body, true, Duration::from_secs(6));
+        let host = if rec.host_name == "local" {
+            hub.engine.local_host_name()
         } else {
-            let host = if rec.host_name == "local" {
-                hub.engine.local_host_name()
-            } else {
-                rec.host_name.clone()
-            };
-            let _ = hub.dispatch_prepared_chat(&host, prep);
+            rec.host_name.clone()
+        };
+        if hub.has_bridge_subscriber() {
+            let prep = hub.engine.prepare_open_chat_with_options(
+                &rec.slug,
+                Some(&chat.id),
+                false,
+                "automation",
+                Some(&chat_title),
+                Some(initial_prompt),
+                false,
+                overrides,
+                Some(chat_title.clone()),
+            )?;
+            let pid_opt = hub.dispatch_prepared_chat(&host, prep)?;
+            let tag = pid_opt
+                .map(|p| format!("pane:{p}"))
+                .unwrap_or_else(|| "gui_open".into());
+            let _ = db.mark_mail_delivered(&mail.id, &tag, true);
+            return Ok(());
         }
+
+        let armed_mail = db
+            .arm_mail_for_wake(
+                &mail.id,
+                Some(&chat.id),
+                Some(&eff_thread_key),
+                Some(&initial_prompt),
+                WakeMode::Auto.as_str(),
+            )?
+            .unwrap_or_else(|| mail.clone());
+        let _ = crate::headless::write_mail_file(
+            &hub.engine.paths.bot_home(&rec.slug),
+            &armed_mail,
+        );
+        let receipt = hub.deliver_bot_wake(WakeRequest {
+            host,
+            bot_slug: rec.slug.clone(),
+            target_chat_id: Some(chat.id.clone()),
+            thread_key: Some(eff_thread_key),
+            title: Some(chat_title),
+            mail_id: Some(armed_mail.id.clone()),
+            mail_summary: Some(armed_mail),
+            msg_type: "automation".into(),
+            body: initial_prompt,
+            policy: WakePolicy::AutoOpen,
+            wake_mode: WakeMode::Auto,
+            ack_on_push: true,
+            hop_count: 0,
+            timeout: Duration::from_secs(6),
+        });
+        return eval_automation_wake_receipt(&receipt);
     }
-    Ok(())
+
+    // Legacy "home" mode: route through unified wake engine so remote hosts run headless 24/7
+    // and UI failures are propagated instead of reported as phantom successes.
+    let host = if rec.host_name == "local" {
+        hub.engine.local_host_name()
+    } else {
+        rec.host_name.clone()
+    };
+    let eff_thread_key = auto
+        .linked_item_id
+        .map(|id| format!("item:{id}"))
+        .unwrap_or_else(|| "home".into());
+    let armed_mail = db
+        .arm_mail_for_wake(
+            &mail.id,
+            rec.home_chat_id.as_deref(),
+            Some(&eff_thread_key),
+            Some(body),
+            WakeMode::Auto.as_str(),
+        )?
+        .unwrap_or_else(|| mail.clone());
+    let _ = crate::headless::write_mail_file(
+        &hub.engine.paths.bot_home(&rec.slug),
+        &armed_mail,
+    );
+    let receipt = hub.deliver_bot_wake(WakeRequest {
+        host,
+        bot_slug: rec.slug.clone(),
+        target_chat_id: rec.home_chat_id.clone(),
+        thread_key: Some(eff_thread_key),
+        title: Some(auto.name.clone()),
+        mail_id: Some(armed_mail.id.clone()),
+        mail_summary: Some(armed_mail),
+        msg_type: "automation".into(),
+        body: body.to_string(),
+        policy: WakePolicy::AutoOpen,
+        wake_mode: WakeMode::Auto,
+        ack_on_push: true,
+        hop_count: 0,
+        timeout: Duration::from_secs(6),
+    });
+    eval_automation_wake_receipt(&receipt)
 }
 
 /// If the bot's chat pane is open in a Tern window, routes the message through the unified wake engine.
@@ -580,7 +676,6 @@ fn nudge_home_pane(hub: &Arc<Hub>, rec: &BotRecord, _new_chat: bool, _title: &st
         policy: WakePolicy::NudgeIfOpen,
         wake_mode: crate::hub::WakeMode::NudgeIfOpen,
         ack_on_push: true,
-        queue_if_waiting: true,
         hop_count: 0,
         timeout: Duration::from_secs(6),
     });

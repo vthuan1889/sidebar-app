@@ -1,14 +1,26 @@
 --!strict
--- [ui.sidebar] Redesigned native Bots tab:
--- Status/Host view toggle, live interactive status filter strip,
--- Status columns (WORKING -> ĐANG MỞ -> STANDBY -> TẠM DỪNG), unmistakable
--- solid-vs-hollow session state indicators, 1-click open & smart-confirm close session actions.
+-- [ui.sidebar] Bots tab unified with Refined Minimal Card + Left Scanline Status grammar:
+-- Status/Host view toggle, live interactive status filter strip, single-line expanded headers,
+-- left-axis tab/worker status dots, compact status chips, and floating 1-click hover capsule.
 
 local shared = require("ui_shared")
 
 local M = {}
 
 local CARD_MOTION = table.freeze({ flip = 200, bounce = 0.05 })
+
+local function tab_status_dot_info(status: string?): (string, string)
+	if status == "waiting" then
+		return "sb-tab-dot st-waiting pulse", "Agent đang chờ"
+	elseif status == "working" then
+		return "sb-tab-dot st-working pulse", "Agent đang chạy"
+	elseif status == "unread" then
+		return "sb-tab-dot st-unread", "Làm xong · chưa xem"
+	elseif status == "read" then
+		return "sb-tab-dot st-read", "Đã xong · đã xem"
+	end
+	return "sb-tab-dot st-none", ""
+end
 
 local COL_EMPTY_TEXT: { [string]: string } = {
 	working = "Không có bot đang chạy",
@@ -87,7 +99,7 @@ local function is_bot_folded(bot: any, fold_bots: { [string]: boolean }, q_lower
 	end
 	-- Smart default: expand bots needing attention, working, focused, with active workers, or multi-tab
 	if
-		bot.has_needs_you == true
+		bot.has_waiting == true
 		or bot.live_state == "working"
 		or bot.is_current == true
 		or #(bot.active_workers or {}) > 0
@@ -100,7 +112,7 @@ end
 
 local function bot_matches_filter(bot: any, filter_key: string): boolean
 	if filter_key == "needs_you" then
-		return bot.has_needs_you == true
+		return bot.has_waiting == true
 	elseif filter_key == "working" then
 		return bot.status_col == "working"
 	elseif filter_key == "active" then
@@ -147,19 +159,59 @@ local function trigger_close_session(u: any, st: any, hkey: string, bot: any)
 	end
 end
 
-local function bot_subtitle_text(bot: any, now_sec: number?): string
+local function safe_dept_class(dept_id: string?): string
+	local s = string.lower(tostring(dept_id or ""))
+	if s == "" then
+		return "dept-none"
+	end
+	s = string.gsub(s, "[^%w_%-]", "")
+	if s == "" then
+		return "dept-none"
+	end
+	return "dept-" .. s
+end
+
+local function render_dept_divider(
+	kit: any,
+	parent: any,
+	key: string,
+	host_lbl: string,
+	dept_id: string,
+	dept_name: string,
+	dept_color: string,
+	count: number
+)
+	local div = kit.el(parent, key, "div", { class = "sb-dept-div" })
+	kit.el(div, "d", "span", {
+		class = "sb-dept-dot " .. safe_dept_class(dept_id),
+		["--sb-dept-c"] = if dept_color ~= "" then dept_color else nil,
+	})
+	kit.el(div, "host", "span", { class = "sb-dept-host", text = host_lbl })
+	kit.el(div, "sep", "span", { class = "sb-dept-sep", text = "·" })
+	kit.el(div, "lbl", "span", { class = "sb-dept-lbl", text = dept_name })
+	kit.el(div, "ln", "span", { class = "sb-dept-line" })
+	kit.el(div, "cnt", "span", { class = "sb-dept-cnt", text = tostring(count) })
+end
+
+local function bot_subtitle_text(bot: any, now_sec: number?, include_dept: boolean?): string
 	local parts: { string } = {}
 	local tab_cnt = tonumber(bot.live_tab_count) or 0
 	local wk_cnt = tonumber(bot.active_workers_count) or 0
-	local ny_cnt = tonumber(bot.needs_you_count) or 0
 	local live_wait = tonumber(bot.live_waiting_count) or 0
 
-	local wait_cnt = tonumber(bot.waiting_badge_count) or math.max(live_wait, ny_cnt)
+	local wait_cnt = tonumber(bot.waiting_badge_count) or live_wait
 
 	if tab_cnt > 0 then
-		table.insert(parts, tostring(tab_cnt))
+		table.insert(parts, tostring(tab_cnt) .. " tab")
 	else
 		table.insert(parts, shared.bot_live_status_label(bot))
+	end
+	if include_dept == true and not bot.has_live_session then
+		local did = tostring(bot.dept_id or "")
+		local dnm = tostring(bot.dept_name or "")
+		if did ~= "" and dnm ~= "" then
+			table.insert(parts, dnm)
+		end
 	end
 	if wk_cnt > 0 then
 		table.insert(parts, tostring(wk_cnt) .. " wk")
@@ -316,7 +368,9 @@ local function render_bot_card(
 	now_sec: number?,
 	show_host_chip: boolean,
 	host_is_remote: boolean,
-	drag_scope: string
+	drag_scope: string,
+	disable_drag: boolean?,
+	show_dept_sub: boolean?
 )
 	local bref = tostring(bot.bot_ref or (tostring(bot.host_name) .. "/" .. tostring(bot.slug)))
 	local live_state = tostring(bot.live_state or "standby")
@@ -335,11 +389,14 @@ local function render_bot_card(
 		.. (if can_focus then " can-focus" else "")
 		.. (if has_kids and not folded then " has-kids" else "")
 
-	local card = kit.place(scope, "bot:" .. bref, parent, "div", {
+	local card_props: { [string]: any } = {
 		class = card_cls,
-		drag = { payload = "botcard:" .. drag_scope .. ":" .. bref, axis = "y", threshold = 5 },
 		motion = CARD_MOTION,
-	})
+	}
+	if disable_drag ~= true then
+		card_props.drag = { payload = "botcard:" .. drag_scope .. ":" .. bref, axis = "y", threshold = 5 }
+	end
+	local card = kit.place(scope, "bot:" .. bref, parent, "div", card_props)
 	local hkey = card.key .. "/h"
 	local head = kit.el(card, "h", "div", {
 		class = "sb-bot-head",
@@ -365,6 +422,8 @@ local function render_bot_card(
 				table.insert(rows, { id = "detail", label = "Chi tiết Bot" })
 				table.insert(rows, { id = "automations", label = "Automations" })
 				table.insert(rows, { id = "soul", label = "SOUL & MEMORY" })
+				table.insert(rows, { id = "add_wdir", label = "Thêm thư mục làm việc…" })
+				table.insert(rows, { id = "discover_wdirs", label = "Quét thư mục từ SOUL.md" })
 				table.insert(rows, "-")
 				table.insert(rows, { id = "pause", label = if bot.paused then "Tiếp tục bot" else "Tạm dừng bot" })
 				table.insert(rows, { id = "delete", label = "Xóa bot", destructive = true })
@@ -397,6 +456,10 @@ local function render_bot_card(
 					shared.send(u, "open_overview", { tab = "bots", bot_ref = bref, detail_tab = "automations" })
 				elseif id == "soul" then
 					shared.send(u, "open_overview", { tab = "bots", bot_ref = bref, detail_tab = "soul" })
+				elseif id == "add_wdir" then
+					shared.send(u, "bot_add_working_dir", { bot_ref = bref })
+				elseif id == "discover_wdirs" then
+					shared.send(u, "bot_discover_working_dirs", { bot_ref = bref })
 				elseif id == "pause" then
 					shared.send(u, "bot_toggle_pause", { bot_ref = bref, paused = not bot.paused })
 				elseif id == "delete" then
@@ -481,13 +544,9 @@ local function render_bot_card(
 		else "sb-bot-sdot hollow"
 	kit.el(av, "sd", "span", { class = sdot_cls })
 
-	-- 2-line body
+	-- Body: single-line header when live kids are expanded; 2-line subtitle when folded or closed
 	local body = kit.el(main, "body", "div", { class = "sb-bot-body" })
 	local top = kit.el(body, "top", "div", { class = "sb-bot-top" })
-	kit.el(top, "nm", "span", { class = "sb-bot-nm", text = tostring(bot.name or bot.slug) })
-	if bot.role == "orchestrator" then
-		kit.el(top, "role", "span", { class = "sb-role-tag", text = "Orch" })
-	end
 	if show_host_chip and tostring(bot.host_name or "") ~= "" then
 		local hchip_cls = if live_state == "offline"
 			then "sb-bot-host-chip off"
@@ -495,62 +554,55 @@ local function render_bot_card(
 			else "sb-bot-host-chip"
 		kit.el(top, "host", "span", { class = hchip_cls, text = tostring(bot.host_name) })
 	end
-	kit.el(body, "sub", "span", {
-		class = "sb-bot-sub",
-		text = bot_subtitle_text(bot, now_sec),
-	})
+	kit.el(top, "nm", "span", { class = "sb-bot-nm", text = tostring(bot.name or bot.slug) })
+	if bot.role == "orchestrator" then
+		kit.el(top, "role", "span", { class = "sb-role-tag", text = "Orch" })
+	end
+	if folded or (not has_kids) then
+		kit.el(body, "sub", "span", {
+			class = "sb-bot-sub",
+			text = bot_subtitle_text(bot, now_sec, show_dept_sub),
+		})
+	end
 
-	-- Right controls (badges swap cleanly to hover acts; session toggle stays pinned)
+	-- Right status badges (always visible, zero hover-swap jitter)
 	local ctrl = kit.el(head, "ctrl", "div", { class = "sb-bot-ctrl" })
 	local badges = kit.el(ctrl, "badges", "div", { class = "sb-bot-stat-badges" })
-	local wb_cnt = tonumber(bot.waiting_badge_count) or tonumber(bot.needs_you_count) or 0
+	local wb_cnt = tonumber(bot.waiting_badge_count) or 0
 	if bot.is_current == true then
 		kit.el(badges, "cur", "span", { class = "sb-cur-tag", text = "Đang mở" })
 	elseif wb_cnt > 0 then
-		kit.el(badges, "ny", "span", { class = "sb-badge wait", text = tostring(wb_cnt) })
+		local nyb = kit.el(badges, "ny", "span", { class = "sb-badge wait", title = "Cần trả lời" })
+		kit.el(nyb, "d", "span", { class = "sb-bdot st-waiting pulse" })
+		kit.el(nyb, "n", "span", { class = "sb-bnum", text = tostring(wb_cnt) })
 	elseif (tonumber(bot.active_workers_count) or 0) > 0 then
-		kit.el(badges, "wk", "span", { class = "sb-badge run", text = tostring(bot.active_workers_count) .. " wk" })
+		local wkb = kit.el(badges, "wk", "span", { class = "sb-badge run", title = "Worker đang chạy" })
+		kit.el(wkb, "d", "span", { class = "sb-bdot st-working" })
+		kit.el(wkb, "n", "span", { class = "sb-bnum", text = tostring(bot.active_workers_count) .. " wk" })
+	elseif has_live and folded and (tonumber(bot.live_tab_count) or 0) > 0 then
+		kit.el(badges, "tc", "span", { class = "sb-card-cnt", text = tostring(bot.live_tab_count) })
 	end
 
-	local hacts = kit.el(ctrl, "hacts", "div", { class = "sb-bot-hover-acts" })
-	if has_live and live_state ~= "offline" and not bot.paused then
-		local btn_ho = kit.el(hacts, "omp", "button", {
-			class = "sb-mini-btn",
-			title = "Tạo AI Agent OMP mới (omp)",
-			on = {
-				click = function(u)
-					create_bot_agent_tab(u, bot, "omp")
-				end,
-			},
+	-- Floating 1-click hover action capsule (zero permanent standby buttons, zero layout shift)
+	local acts = kit.el(head, "acts", "div", { class = "sb-bot-acts" })
+	if live_state ~= "offline" then
+		local target_sid = if bot.primary_live_target and bot.primary_live_target.session_id
+			then bot.primary_live_target.session_id
+			elseif type(bot.live_session_ids) == "table" and bot.live_session_ids[1] then bot.live_session_ids[1]
+			else 0
+		shared.render_bot_dir_buttons(kit, acts, {
+			home_dir = bot.home_dir,
+			working_dirs = bot.working_dirs,
+			session_id = target_sid,
+			host_name = bot.host_name,
+			host_kind = if bot.host_is_local then "local" else "remote",
+			show_sep = true,
 		})
-		kit.el(btn_ho, "i", "span", { class = "sb-ico-sm", icon = shared.safe_icon(shared.agent_icon("omp"), "app-omp") })
-
-		local btn_ha = kit.el(hacts, "agy", "button", {
-			class = "sb-mini-btn",
-			title = "Tạo AI Agent Agy mới (agy '--dangerously-skip-permissions')",
-			on = {
-				click = function(u)
-					create_bot_agent_tab(u, bot, "agy")
-				end,
-			},
-		})
-		kit.el(btn_ha, "i", "span", { class = "sb-ico-sm", icon = shared.safe_icon(shared.agent_icon("agy"), "sparkle") })
 	end
-	local btn_ps = kit.el(hacts, "ps", "button", {
-		class = "sb-mini-btn",
-		title = if bot.paused then "Tiếp tục bot" else "Tạm dừng bot",
-		on = {
-			click = function(u)
-				shared.send(u, "bot_toggle_pause", { bot_ref = bref, paused = not bot.paused })
-			end,
-		},
-	})
-	kit.el(btn_ps, "i", "span", { class = "sb-ico-sm", icon = if bot.paused then "play" else "pause" })
-
 	if live_state ~= "offline" and not bot.paused then
 		local def_ag = tostring(bot.agent or "omp")
-		local btn_new = kit.el(ctrl, "new_ag", "button", {
-			class = "sb-sess-btn open",
+		local btn_new = kit.el(acts, "new_ag", "button", {
+			class = "sb-mini-btn open",
 			title = "Tạo AI Agent mặc định (" .. def_ag .. ")",
 			["aria-label"] = "Tạo AI Agent mặc định (" .. def_ag .. ")",
 			on = {
@@ -561,37 +613,45 @@ local function render_bot_card(
 		})
 		kit.el(btn_new, "i", "span", { class = "sb-ico-sm", icon = "plus" })
 
-		if not has_live then
-			local btn_omp = kit.el(ctrl, "new_omp", "button", {
-				class = "sb-sess-btn agent",
-				title = "Tạo AI Agent OMP mới (omp)",
-				["aria-label"] = "Tạo AI Agent OMP mới",
-				on = {
-					click = function(u)
-						create_bot_agent_tab(u, bot, "omp")
-					end,
-				},
-			})
-			kit.el(btn_omp, "i", "span", { class = "sb-ico-sm", icon = shared.safe_icon(shared.agent_icon("omp"), "app-omp") })
+		local btn_omp = kit.el(acts, "new_omp", "button", {
+			class = "sb-mini-btn",
+			title = "Tạo AI Agent OMP mới (omp)",
+			["aria-label"] = "Tạo AI Agent OMP mới",
+			on = {
+				click = function(u)
+					create_bot_agent_tab(u, bot, "omp")
+				end,
+			},
+		})
+		kit.el(btn_omp, "i", "span", { class = "sb-ico-sm", icon = shared.safe_icon(shared.agent_icon("omp"), "app-omp") })
 
-			local btn_agy = kit.el(ctrl, "new_agy", "button", {
-				class = "sb-sess-btn agent",
-				title = "Tạo AI Agent Agy mới (agy '--dangerously-skip-permissions')",
-				["aria-label"] = "Tạo AI Agent Agy mới",
-				on = {
-					click = function(u)
-						create_bot_agent_tab(u, bot, "agy")
-					end,
-				},
-			})
-			kit.el(btn_agy, "i", "span", { class = "sb-ico-sm", icon = shared.safe_icon(shared.agent_icon("agy"), "sparkle") })
-		end
+		local btn_agy = kit.el(acts, "new_agy", "button", {
+			class = "sb-mini-btn",
+			title = "Tạo AI Agent Agy mới (agy '--dangerously-skip-permissions')",
+			["aria-label"] = "Tạo AI Agent Agy mới",
+			on = {
+				click = function(u)
+					create_bot_agent_tab(u, bot, "agy")
+				end,
+			},
+		})
+		kit.el(btn_agy, "i", "span", { class = "sb-ico-sm", icon = shared.safe_icon(shared.agent_icon("agy"), "sparkle") })
 	end
-
+	local btn_ps = kit.el(acts, "ps", "button", {
+		class = if bot.paused then "sb-mini-btn open" else "sb-mini-btn",
+		title = if bot.paused then "Tiếp tục bot" else "Tạm dừng bot",
+		["aria-label"] = if bot.paused then "Tiếp tục bot" else "Tạm dừng bot",
+		on = {
+			click = function(u)
+				shared.send(u, "bot_toggle_pause", { bot_ref = bref, paused = not bot.paused })
+			end,
+		},
+	})
+	kit.el(btn_ps, "i", "span", { class = "sb-ico-sm", icon = if bot.paused then "play" else "pause" })
 	if has_live then
 		local close_title = if bot.has_active_work then "Đóng tất cả tab (hỏi xác nhận)" else "Đóng tất cả tab của Bot"
-		local btn_cl = kit.el(ctrl, "sess", "button", {
-			class = "sb-sess-btn close",
+		local btn_cl = kit.el(acts, "close", "button", {
+			class = "sb-mini-btn close",
 			title = close_title,
 			["aria-label"] = close_title,
 			on = {
@@ -601,18 +661,6 @@ local function render_bot_card(
 			},
 		})
 		kit.el(btn_cl, "i", "span", { class = "sb-ico-sm", icon = "x" })
-	elseif bot.paused == true and live_state ~= "offline" then
-		local btn_res = kit.el(ctrl, "sess", "button", {
-			class = "sb-sess-btn open",
-			title = "Tiếp tục bot",
-			["aria-label"] = "Tiếp tục bot",
-			on = {
-				click = function(u)
-					shared.send(u, "bot_toggle_pause", { bot_ref = bref, paused = false })
-				end,
-			},
-		})
-		kit.el(btn_res, "i", "span", { class = "sb-ico-sm", icon = "play" })
 	end
 
 	-- Collapsible children: ONLY live open chat tabs & active workers (closed tabs disappear cleanly)
@@ -666,7 +714,8 @@ local function render_bot_card(
 				local t_status = tostring(t.status or "none")
 				local t_cls = "sb-bot-tab"
 					.. (if t.active == true then " on" else "")
-					.. (if t_status == "waiting" then " st-waiting" elseif t_status == "working" then " st-working" elseif t_status == "unread" then " st-unread" else " st-active")
+					.. " "
+					.. shared.status_class(t_status)
 				local t_wrap = kit.place(scope, "bottab:" .. bref .. ":" .. tostring(t.tab_id), tabs_box, "div", {
 					class = "sb-bot-tab-wrap",
 					drag = { payload = "bottab:" .. tostring(sid) .. ":" .. tostring(t.tab_id), axis = "y", threshold = 5 },
@@ -723,22 +772,31 @@ local function render_bot_card(
 						end,
 					},
 				})
+				local tdot_cls, tdot_tip = tab_status_dot_info(t_status)
+				kit.el(tmain, "sdot", "span", { class = tdot_cls, title = tdot_tip })
 				kit.el(tmain, "ico", "span", {
 					class = "sb-tab-ico",
 					icon = shared.safe_icon(t.icon, "terminal"),
 				})
 				kit.el(tmain, "t", "span", { class = "sb-tab-t", text = tab_label })
 				if t_status == "waiting" then
-					local wtag = if t.waiting_kind == "plan"
-						then "plan"
-						elseif t.waiting_kind == "permission" then "quyền"
-						else "chờ"
-					kit.el(tmain, "wt", "span", { class = "sb-bot-wtag", text = wtag })
-					kit.el(tmain, "d", "span", { class = "sb-dot st-waiting pulse" })
+					kit.el(tmain, "st", "span", {
+						class = "sb-tab-st st-waiting",
+						title = "Agent đang chờ",
+						text = "chờ",
+					})
 				elseif t_status == "working" then
-					kit.el(tmain, "d", "span", { class = "sb-dot st-working pulse" })
+					kit.el(tmain, "st", "span", {
+						class = "sb-tab-st st-working",
+						title = "Agent đang chạy",
+						text = "chạy",
+					})
 				elseif t_status == "unread" then
-					kit.el(tmain, "d", "span", { class = "sb-dot st-unread" })
+					kit.el(tmain, "st", "span", {
+						class = "sb-tab-st st-unread",
+						title = "Làm xong · chưa xem",
+						text = "mới",
+					})
 				end
 				local tx = kit.el(trow, "x", "button", {
 					class = "sb-bot-kid-x",
@@ -821,14 +879,19 @@ local function render_bot_card(
 					end,
 				},
 			})
+			kit.el(wmain, "sdot", "span", {
+				class = if w_live_st == "waiting" then "sb-tab-dot st-waiting pulse" else "sb-tab-dot st-working pulse",
+				title = if w_live_st == "waiting" then "Worker đang chờ" else "Worker đang chạy",
+			})
 			kit.el(wmain, "i", "span", { class = "sb-bot-wk-ico", icon = "bolt" })
 			kit.el(wmain, "t", "span", { class = "sb-tab-t", text = tostring(w.title or "Worker") })
 			local whost = tostring(w.host_name or "")
 			if whost ~= "" and string.lower(whost) ~= string.lower(tostring(bot.host_name or "")) then
 				kit.el(wmain, "hc", "span", { class = "sb-bot-host-chip remote", text = whost })
 			end
-			kit.el(wmain, "d", "span", {
-				class = if w_live_st == "waiting" then "sb-dot st-waiting pulse" else "sb-dot st-working pulse",
+			kit.el(wmain, "st", "span", {
+				class = if w_live_st == "waiting" then "sb-tab-st st-waiting" else "sb-tab-st st-working",
+				text = if w_live_st == "waiting" then "chờ" else "worker",
 			})
 
 			local wacts = kit.el(wwrap, "wa", "div", { class = "sb-bot-wk-acts" })
@@ -880,18 +943,23 @@ local function render_bot_list(
 	now_sec: number?,
 	host_is_remote_map: { [string]: boolean },
 	multi_host: boolean,
-	force_hide_host_chip: boolean
+	force_hide_host_chip: boolean,
+	group_by_dept: boolean?,
+	show_dept_sub: boolean?
 )
+	local is_grouped = (group_by_dept == true)
 	local scope_brefs: { string } = {}
 	for _, b in ipairs(bot_list) do
 		local br = tostring(b.bot_ref or (tostring(b.host_name or "local") .. "/" .. tostring(b.slug or "")))
 		table.insert(scope_brefs, br)
 	end
 
-	local bl = kit.el(parent, "bl", "div", {
+	local bl_props: { [string]: any } = {
 		class = "sb-stage-list",
-		["data-drop-accept"] = "botcard:" .. drag_scope .. ":",
-		on = {
+	}
+	if not is_grouped then
+		bl_props["data-drop-accept"] = "botcard:" .. drag_scope .. ":"
+		bl_props.on = {
 			drop = function(u, ev)
 				local bref, slot_s = string.match(ev.value or "", "^botcard:[%w_%-]+:([^\t]+)\t(%d+)\t")
 				local slot = tonumber(slot_s or "")
@@ -915,13 +983,58 @@ local function render_bot_list(
 					scope_brefs = scope_brefs,
 				})
 			end,
-		},
-	})
-	for _, b in ipairs(bot_list) do
-		local bhl = string.lower(tostring(b.host_name or "local"))
-		local is_rem = host_is_remote_map[bhl] == true
-		local show_hc = (not force_hide_host_chip) and (is_rem or multi_host)
-		render_bot_card(kit, scope, bl, b, fold_bots, st, q_lower, now_sec, show_hc, is_rem, drag_scope)
+		}
+	end
+	local bl = kit.el(parent, "bl", "div", bl_props)
+
+	if is_grouped then
+		local run_counts: { number } = {}
+		local cur_rk: string? = nil
+		local run_idx = 0
+		for _, b in ipairs(bot_list) do
+			local rk = string.lower(tostring(b.host_name or "local")) .. ":" .. tostring(b.dept_id or "")
+			if rk ~= cur_rk then
+				cur_rk = rk
+				run_idx += 1
+				run_counts[run_idx] = 1
+			else
+				run_counts[run_idx] += 1
+			end
+		end
+
+		cur_rk = nil
+		run_idx = 0
+		for _, b in ipairs(bot_list) do
+			local h_lbl = tostring(b.host_name or "local")
+			local did = tostring(b.dept_id or "")
+			local rk = string.lower(h_lbl) .. ":" .. did
+			if rk ~= cur_rk then
+				cur_rk = rk
+				run_idx += 1
+				local d_name = if type(b.dept_name) == "string" and b.dept_name ~= "" then b.dept_name else "Chưa phân phòng"
+				render_dept_divider(
+					kit,
+					bl,
+					"bdg_" .. tostring(run_idx),
+					h_lbl,
+					did,
+					d_name,
+					tostring(b.dept_color or ""),
+					run_counts[run_idx] or 1
+				)
+			end
+			local bhl = string.lower(h_lbl)
+			local is_rem = host_is_remote_map[bhl] == true
+			local show_hc = (not force_hide_host_chip) and (is_rem or multi_host)
+			render_bot_card(kit, scope, bl, b, fold_bots, st, q_lower, now_sec, show_hc, is_rem, drag_scope, true, false)
+		end
+	else
+		for _, b in ipairs(bot_list) do
+			local bhl = string.lower(tostring(b.host_name or "local"))
+			local is_rem = host_is_remote_map[bhl] == true
+			local show_hc = (not force_hide_host_chip) and (is_rem or multi_host)
+			render_bot_card(kit, scope, bl, b, fold_bots, st, q_lower, now_sec, show_hc, is_rem, drag_scope, false, show_dept_sub)
+		end
 	end
 end
 
@@ -1017,7 +1130,7 @@ function M.render(kit: any, scope: any, parent: any, model: any, st: any, cb: an
 		filter_pill(kit, fstrip, "active", "Đang mở", tonumber(bdata.live_sessions_total) or 0, active_filter == "active", "sb-dot st-unread", "live", function(u)
 			cb.set_bot_filter(u, "active")
 		end)
-		local ny_bots = tonumber(bdata.needs_you_bots) or 0
+		local ny_bots = tonumber(bdata.waiting_bots) or 0
 		if ny_bots > 0 then
 			filter_pill(kit, fstrip, "ny", "Chờ", ny_bots, active_filter == "needs_you", "sb-dot st-waiting pulse", "wait", function(u)
 				cb.set_bot_filter(u, "needs_you")
@@ -1029,7 +1142,44 @@ function M.render(kit: any, scope: any, parent: any, model: any, st: any, cb: an
 		render_create_drawer(kit, wrap, bdata, st, cb)
 	end
 
-	local scroll = kit.el(wrap, "list", "div", { class = "sb-board" })
+	local has_active_filter = (active_filter ~= "all") or (q_lower ~= "")
+	local function passes_filters(bot: any): boolean
+		return bot_matches_filter(bot, active_filter) and shared.bot_matches_query(bot, q_lower)
+	end
+
+	local bot_host_w = 0
+	if bdata.available and #all_bots > 0 and group_by == "status" and multi_host then
+		local visible_hosts: { string } = {}
+		for _, sg in ipairs(bdata.status_groups or {}) do
+			local folded = (sg.folded == true) and (q_lower == "")
+			if not folded then
+				local cnt = 0
+				local sg_hosts: { string } = {}
+				for _, b in ipairs(sg.bots or {}) do
+					if passes_filters(b) then
+						cnt += 1
+						local hn = tostring(b.host_name or "")
+						if hn ~= "" then
+							table.insert(sg_hosts, hn)
+						end
+					end
+				end
+				if cnt > 0 then
+					for _, hn in ipairs(sg_hosts) do
+						table.insert(visible_hosts, hn)
+					end
+				end
+			end
+		end
+		if #visible_hosts > 0 then
+			bot_host_w = shared.estimate_host_pill_width(visible_hosts)
+		end
+	end
+
+	local scroll = kit.el(wrap, "list", "div", {
+		class = "sb-board sb-bots-board",
+		["--sb-host-w"] = if bot_host_w > 0 then (tostring(bot_host_w) .. "px") else nil,
+	})
 	if not bdata.available then
 		local box = kit.el(scroll, "off", "div", { class = "sb-empty-box" })
 		kit.el(box, "t", "div", { class = "sb-empty", text = "tern-bot chưa chạy hoặc chưa build cạnh plugin." })
@@ -1058,11 +1208,6 @@ function M.render(kit: any, scope: any, parent: any, model: any, st: any, cb: an
 			},
 		})
 		return
-	end
-
-	local has_active_filter = (active_filter ~= "all") or (q_lower ~= "")
-	local function passes_filters(bot: any): boolean
-		return bot_matches_filter(bot, active_filter) and shared.bot_matches_query(bot, q_lower)
 	end
 
 	local total_matched = 0
@@ -1156,7 +1301,13 @@ function M.render(kit: any, scope: any, parent: any, model: any, st: any, cb: an
 					then "sb-badge run"
 					elseif sg_id == "active" and #filtered > 0 then "sb-badge live"
 					else "sb-badge total"
-				kit.el(head, "cnt", "span", { class = cnt_cls, text = tostring(#filtered) })
+				local cnt_el = kit.el(head, "cnt", "span", { class = cnt_cls })
+				if sg_id == "working" and #filtered > 0 then
+					kit.el(cnt_el, "d", "span", { class = "sb-bdot st-working" })
+				elseif sg_id == "active" and #filtered > 0 then
+					kit.el(cnt_el, "d", "span", { class = "sb-bdot st-done" })
+				end
+				kit.el(cnt_el, "n", "span", { class = "sb-bnum", text = tostring(#filtered) })
 
 				if not folded then
 					if #filtered == 0 then
@@ -1166,7 +1317,8 @@ function M.render(kit: any, scope: any, parent: any, model: any, st: any, cb: an
 						})
 					else
 						local ds = "st_" .. string.gsub(sg_id, "[^%w_%-]", "_")
-						render_bot_list(kit, scope, sec, ds, filtered, fold_bots, st, q_lower, now_sec, host_is_remote_map, multi_host, false)
+						local auto_dept = (sg_id == "standby" or sg_id == "paused")
+						render_bot_list(kit, scope, sec, ds, filtered, fold_bots, st, q_lower, now_sec, host_is_remote_map, multi_host, false, auto_dept, false)
 					end
 				end
 			end
@@ -1293,7 +1445,7 @@ function M.render(kit: any, scope: any, parent: any, model: any, st: any, cb: an
 						kit.el(sec, "none", "div", { class = "sb-bots-col-empty", text = "Chưa có bot trên host này" })
 					else
 						local ds = "h_" .. string.gsub(hkey, "[^%w_%-]", "_")
-						render_bot_list(kit, scope, sec, ds, hbots, fold_bots, st, q_lower, now_sec, host_is_remote_map, multi_host, true)
+						render_bot_list(kit, scope, sec, ds, hbots, fold_bots, st, q_lower, now_sec, host_is_remote_map, multi_host, true, false, true)
 					end
 				end
 			end

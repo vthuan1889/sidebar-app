@@ -187,6 +187,51 @@ impl Db {
         Ok(exists != 0)
     }
 
+    pub fn count_all_pending_wakes(&self, max_attempts: u32) -> Result<usize, String> {
+        let conn = self.conn();
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM mail_messages
+                 WHERE wake_state = 'pending' AND acked_at IS NULL AND wake_attempts < ?1",
+                [max_attempts as i64],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("count all pending wakes failed: {e}"))?;
+        Ok(count.max(0) as usize)
+    }
+
+    pub fn sqlite_data_version(&self) -> Result<i64, String> {
+        let conn = self.conn();
+        conn.query_row("PRAGMA data_version", [], |r| r.get(0))
+            .map_err(|e| format!("query PRAGMA data_version failed: {e}"))
+    }
+
+    pub fn arm_mail_for_wake(
+        &self,
+        mail_id: &str,
+        to_chat_id: Option<&str>,
+        thread_key: Option<&str>,
+        body: Option<&str>,
+        wake_mode: &str,
+    ) -> Result<Option<MailMessageSummary>, String> {
+        {
+            let conn = self.conn();
+            conn.execute(
+                "UPDATE mail_messages
+                 SET to_chat_id = COALESCE(?1, to_chat_id),
+                     thread_key = COALESCE(?2, thread_key),
+                     body = COALESCE(?3, body),
+                     wake_state = 'pending',
+                     wake_mode = ?4,
+                     wake_error = NULL
+                 WHERE id = ?5",
+                params![to_chat_id, thread_key, body, wake_mode, mail_id],
+            )
+            .map_err(|e| format!("arm mail for wake failed: {e}"))?;
+        }
+        self.get_mail(mail_id)
+    }
+
     pub fn count_pending_wakes_for_bot(&self, to_addr: &str) -> Result<usize, String> {
         let conn = self.conn();
         let count: i64 = conn

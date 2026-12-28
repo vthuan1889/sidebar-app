@@ -46,7 +46,6 @@ mod tests {
                 }],
                 bots: vec![],
                 items: vec![],
-                needs_you_total: 0,
                 active_workers_total: 0,
                 daemon_connected: true,
                 generated_at: 1234567890,
@@ -180,16 +179,6 @@ mod tests {
         let back: BridgeToHub = serde_json::from_str(&raw).unwrap();
         assert_eq!(msg, back);
 
-        let reply = BridgeToHub::BotReplyPane {
-            host: "local".into(),
-            pane_id: 99,
-            text: "Approve plan".into(),
-            use_agent_ask: true,
-        };
-        let raw_reply = serde_json::to_string(&reply).unwrap();
-        let back_reply: BridgeToHub = serde_json::from_str(&raw_reply).unwrap();
-        assert_eq!(reply, back_reply);
-
         let legacy_pane: FleetPane = serde_json::from_str(r#"{"id":7,"title":"omp"}"#).unwrap();
         assert!(!legacy_pane.plan_pending);
         assert_eq!(legacy_pane.status, None);
@@ -214,29 +203,10 @@ mod tests {
         let back_pane: FleetPane = serde_json::from_str(&raw_pane).unwrap();
         assert_eq!(rich_pane, back_pane);
 
-        let live_ny = LiveHarnessNeedsYou {
-            id: "pane:8".into(),
-            host_name: "local".into(),
-            bot_ref: "local/orch".into(),
-            bot_name: "Orch".into(),
-            source_kind: "chat".into(),
-            title: "Home Chat".into(),
-            source_id: "chat_1".into(),
-            session_name: Some("bot:orch".into()),
-            pane_id: 8,
-            agent: "agy".into(),
-            waiting_kind: "question".into(),
-            prompt: Some("Pick a strategy?".into()),
-            options: vec!["Option A".into(), "Option B".into()],
-        };
-        let snap = BotsSnapshot {
-            live_needs_you: vec![live_ny],
-            needs_you_total: 1,
-            ..Default::default()
-        };
-        let raw_snap = serde_json::to_string(&snap).unwrap();
-        let back_snap: BotsSnapshot = serde_json::from_str(&raw_snap).unwrap();
-        assert_eq!(snap, back_snap);
+        let legacy_item_status: WorkItemStatus = serde_json::from_str(r#""needs_you""#).unwrap();
+        assert_eq!(legacy_item_status, WorkItemStatus::Waiting);
+        let legacy_bot_status: BotRunStatus = serde_json::from_str(r#""needs_you""#).unwrap();
+        assert_eq!(legacy_bot_status, BotRunStatus::Idle);
     }
 
     // [omp-persistent:start]

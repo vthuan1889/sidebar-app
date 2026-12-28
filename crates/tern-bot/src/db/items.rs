@@ -1,7 +1,5 @@
 use rusqlite::{OptionalExtension, params};
-use tern_bot_proto::{
-    NeedsYouAsk, WorkItemComment, WorkItemLink, WorkItemStatus, WorkItemSummary,
-};
+use tern_bot_proto::{WorkItemComment, WorkItemLink, WorkItemStatus, WorkItemSummary};
 
 use crate::paths::now_unix_ms;
 
@@ -44,7 +42,6 @@ pub struct UpdateItemInput {
     pub status: Option<WorkItemStatus>,
     pub wait_note: Option<String>,
     pub comment_body: Option<String>,
-    pub ask: Option<NeedsYouAsk>,
     pub force: bool,
     pub reason: Option<String>,
 }
@@ -56,15 +53,8 @@ pub struct WorkItemDetail {
 }
 
 impl Db {
-    pub fn count_bot_items(&self, bot_id: &str) -> Result<(u32, u32), String> {
+    pub fn count_bot_items(&self, bot_id: &str) -> Result<u32, String> {
         let conn = self.conn();
-        let needs_you: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM work_items WHERE owner_bot_id=?1 AND status='needs_you'",
-                [bot_id],
-                |r| r.get(0),
-            )
-            .map_err(|e| format!("count needs_you failed: {e}"))?;
         let open_items: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM work_items WHERE owner_bot_id=?1 AND status NOT IN ('done','canceled')",
@@ -72,7 +62,7 @@ impl Db {
                 |r| r.get(0),
             )
             .map_err(|e| format!("count open items failed: {e}"))?;
-        Ok((needs_you as u32, open_items as u32))
+        Ok(open_items as u32)
     }
 
     pub fn add_item(&self, input: NewItemInput) -> Result<WorkItemSummary, String> {
@@ -122,27 +112,27 @@ impl Db {
                         w.title, w.description, w.done_means, w.status, w.wait_note, w.version, w.updated_at, w.origin_chat_id
                  FROM work_items w JOIN bots b ON b.id = w.owner_bot_id
                  WHERE b.slug = ?1
-                 ORDER BY CASE WHEN w.status='needs_you' THEN 0 ELSE 1 END, w.updated_at DESC"
+                 ORDER BY w.updated_at DESC"
             }
             (true, false) => {
                 "SELECT w.id, w.uid, b.host_name || '/' || b.slug, b.name, b.host_name,
                         w.title, w.description, w.done_means, w.status, w.wait_note, w.version, w.updated_at, w.origin_chat_id
                  FROM work_items w JOIN bots b ON b.id = w.owner_bot_id
                  WHERE b.slug = ?1 AND w.status NOT IN ('done','canceled')
-                 ORDER BY CASE WHEN w.status='needs_you' THEN 0 ELSE 1 END, w.updated_at DESC"
+                 ORDER BY w.updated_at DESC"
             }
             (false, true) => {
                 "SELECT w.id, w.uid, b.host_name || '/' || b.slug, b.name, b.host_name,
                         w.title, w.description, w.done_means, w.status, w.wait_note, w.version, w.updated_at, w.origin_chat_id
                  FROM work_items w JOIN bots b ON b.id = w.owner_bot_id
-                 ORDER BY CASE WHEN w.status='needs_you' THEN 0 ELSE 1 END, w.updated_at DESC"
+                 ORDER BY w.updated_at DESC"
             }
             (false, false) => {
                 "SELECT w.id, w.uid, b.host_name || '/' || b.slug, b.name, b.host_name,
                         w.title, w.description, w.done_means, w.status, w.wait_note, w.version, w.updated_at, w.origin_chat_id
                  FROM work_items w JOIN bots b ON b.id = w.owner_bot_id
                  WHERE w.status NOT IN ('done','canceled')
-                 ORDER BY CASE WHEN w.status='needs_you' THEN 0 ELSE 1 END, w.updated_at DESC"
+                 ORDER BY w.updated_at DESC"
             }
         };
         let mut stmt = conn.prepare(sql).map_err(|e| format!("prepare items failed: {e}"))?;
@@ -162,8 +152,8 @@ impl Db {
                 wait_note: r.get(9)?,
                 version: r.get(10)?,
                 updated_at: r.get(11)?,
-                pending_ask: None,
                 links: Vec::new(),
+                pending_wakes_count: 0,
             })
         };
         let mut out = Vec::new();
@@ -186,10 +176,8 @@ impl Db {
         if out.is_empty() {
             return Ok(out);
         }
-        // Bulk load links and latest unanswered ask for all matching items.
+        // Bulk load links for all matching items.
         let mut links_by_item: std::collections::HashMap<i64, Vec<WorkItemLink>> =
-            std::collections::HashMap::new();
-        let mut asks_by_item: std::collections::HashMap<i64, NeedsYouAsk> =
             std::collections::HashMap::new();
         {
             let mut lstmt = conn
@@ -211,33 +199,35 @@ impl Db {
                 let (iid, lnk) = r.map_err(|e| format!("read bulk item link: {e}"))?;
                 links_by_item.entry(iid).or_default().push(lnk);
             }
-            drop(lstmt);
-
-            let mut astmt = conn
-                .prepare(
-                    "SELECT item_id, ask_json
-                     FROM (
-                         SELECT item_id, ask_json,
-                                ROW_NUMBER() OVER (PARTITION BY item_id ORDER BY created_at DESC, rowid DESC) AS rn
-                         FROM item_comments
-                         WHERE ask_json IS NOT NULL AND answered_at IS NULL
-                     )
-                     WHERE rn = 1",
-                )
-                .map_err(|e| format!("prepare bulk pending asks failed: {e}"))?;
-            let arows = astmt
-                .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
-                .map_err(|e| format!("query bulk pending asks failed: {e}"))?;
-            for r in arows {
-                let (iid, raw) = r.map_err(|e| format!("read bulk pending ask: {e}"))?;
-                if let Ok(ask) = serde_json::from_str::<NeedsYouAsk>(&raw) {
-                    asks_by_item.insert(iid, ask);
-                }
-            }
         }
         for item in &mut out {
             item.links = links_by_item.remove(&item.id).unwrap_or_default();
-            item.pending_ask = asks_by_item.remove(&item.id);
+        }
+        let mut pending_by_item: std::collections::HashMap<i64, u32> =
+            std::collections::HashMap::new();
+        {
+            let mut pstmt = conn
+                .prepare(
+                    "SELECT item_id, COUNT(*)
+                     FROM mail_messages
+                     WHERE item_id IS NOT NULL AND wake_state = 'pending' AND acked_at IS NULL
+                     GROUP BY item_id",
+                )
+                .map_err(|e| format!("prepare bulk pending wakes failed: {e}"))?;
+            let prows = pstmt
+                .query_map([], |r| {
+                    let iid: i64 = r.get(0)?;
+                    let cnt: i64 = r.get(1)?;
+                    Ok((iid, cnt.max(0) as u32))
+                })
+                .map_err(|e| format!("query bulk pending wakes failed: {e}"))?;
+            for r in prows {
+                let (iid, cnt) = r.map_err(|e| format!("read bulk pending wake: {e}"))?;
+                pending_by_item.insert(iid, cnt);
+            }
+        }
+        for item in &mut out {
+            item.pending_wakes_count = pending_by_item.remove(&item.id).unwrap_or(0);
         }
         Ok(out)
     }
@@ -267,8 +257,8 @@ impl Db {
                         wait_note: r.get(9)?,
                         version: r.get(10)?,
                         updated_at: r.get(11)?,
-                        pending_ask: None,
                         links: Vec::new(),
+                        pending_wakes_count: 0,
                     })
                 },
             )
@@ -279,12 +269,17 @@ impl Db {
             return Ok(None);
         };
         let comments = self.list_item_comments(item.id)?;
-        item.pending_ask = comments
-            .iter()
-            .rev()
-            .find(|c| c.ask.is_some() && c.answered_at.is_none())
-            .and_then(|c| c.ask.clone());
         item.links = self.list_item_links(item.id)?;
+        let pending_cnt: i64 = self
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM mail_messages
+                 WHERE item_id = ?1 AND wake_state = 'pending' AND acked_at IS NULL",
+                [item.id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        item.pending_wakes_count = pending_cnt.max(0) as u32;
         Ok(Some(WorkItemDetail { item, comments }))
     }
 
@@ -333,24 +328,19 @@ impl Db {
         let conn = self.conn();
         let mut stmt = conn
             .prepare(
-                "SELECT id, actor_kind, actor_id, body, ask_json, answered_at, created_at
+                "SELECT id, actor_kind, actor_id, body, answered_at, created_at
                  FROM item_comments WHERE item_id = ?1 ORDER BY created_at ASC",
             )
             .map_err(|e| format!("prepare comments failed: {e}"))?;
         let rows = stmt
             .query_map([item_id], |r| {
-                let ask_raw: Option<String> = r.get(4)?;
-                let ask = ask_raw
-                    .as_deref()
-                    .and_then(|s| serde_json::from_str::<NeedsYouAsk>(s).ok());
                 Ok(WorkItemComment {
                     id: r.get(0)?,
                     actor_kind: r.get(1)?,
                     actor_id: r.get(2)?,
                     body: r.get(3)?,
-                    ask,
-                    answered_at: r.get(5)?,
-                    created_at: r.get(6)?,
+                    answered_at: r.get(4)?,
+                    created_at: r.get(5)?,
                 })
             })
             .map_err(|e| format!("query comments failed: {e}"))?;
@@ -361,7 +351,7 @@ impl Db {
         Ok(out)
     }
 
-    pub fn update_item(&self, mut inp: UpdateItemInput) -> Result<WorkItemSummary, String> {
+    pub fn update_item(&self, inp: UpdateItemInput) -> Result<WorkItemSummary, String> {
         let detail = self
             .get_item_detail(inp.item_id)?
             .ok_or_else(|| format!("item_not_found: {}", inp.item_id))?;
@@ -428,32 +418,7 @@ impl Db {
             ],
         )
         .map_err(|e| format!("update work_item failed: {e}"))?;
-        if let Some(mut ask) = inp.ask.take() {
-            let cid = format!("cmt_{}", uuid::Uuid::new_v4().simple());
-            ask.comment_id = cid.clone();
-            let context_body = inp
-                .comment_body
-                .clone()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| ask.context.clone());
-            if ask.context.is_empty() {
-                ask.context = context_body.clone();
-            }
-            let ask_json = serde_json::to_string(&ask)
-                .map_err(|e| format!("serialize ask failed: {e}"))?;
-            // Supersede earlier unanswered asks per Orca's Needs-you rule.
-            conn.execute(
-                "UPDATE item_comments SET answered_at = ?1 WHERE item_id = ?2 AND ask_json IS NOT NULL AND answered_at IS NULL",
-                params![now, inp.item_id],
-            )
-            .map_err(|e| format!("supersede old asks failed: {e}"))?;
-            conn.execute(
-                "INSERT INTO item_comments (id, item_id, actor_kind, actor_id, body, ask_json, created_at)
-                 VALUES (?1,?2,'bot',?3,?4,?5,?6)",
-                params![cid, inp.item_id, cur.bot_ref, context_body, ask_json, now],
-            )
-            .map_err(|e| format!("insert ask comment failed: {e}"))?;
-        } else if let Some(body) = inp.comment_body.filter(|s| !s.trim().is_empty()) {
+        if let Some(body) = inp.comment_body.filter(|s| !s.trim().is_empty()) {
             let cid = format!("cmt_{}", uuid::Uuid::new_v4().simple());
             conn.execute(
                 "INSERT INTO item_comments (id, item_id, actor_kind, actor_id, body, created_at)
@@ -673,59 +638,5 @@ impl Db {
             checked.push((slug, body));
         }
         Ok(checked)
-    }
-
-    pub fn answer_item(
-        &self,
-        item_id: i64,
-        comment_id: Option<&str>,
-        answer_text: &str,
-        actor_id: &str,
-    ) -> Result<WorkItemSummary, String> {
-        let trimmed = answer_text.trim();
-        if trimmed.is_empty() {
-            return Err("empty_answer: answer text cannot be empty".into());
-        }
-        let detail = self
-            .get_item_detail(item_id)?
-            .ok_or_else(|| format!("item_not_found: {item_id}"))?;
-        let now = now_unix_ms();
-        {
-            let conn = self.conn();
-            if let Some(cid) = comment_id {
-                conn.execute(
-                    "UPDATE item_comments SET answered_at = ?1 WHERE id = ?2 AND item_id = ?3",
-                    params![now, cid, item_id],
-                )
-                .map_err(|e| format!("mark ask answered failed: {e}"))?;
-            } else {
-                conn.execute(
-                    "UPDATE item_comments SET answered_at = ?1 WHERE item_id = ?2 AND ask_json IS NOT NULL AND answered_at IS NULL",
-                    params![now, item_id],
-                )
-                .map_err(|e| format!("mark asks answered failed: {e}"))?;
-            }
-            let ans_cid = format!("cmt_{}", uuid::Uuid::new_v4().simple());
-            conn.execute(
-                "INSERT INTO item_comments (id, item_id, actor_kind, actor_id, body, created_at)
-                 VALUES (?1,?2,'owner',?3,?4,?5)",
-                params![ans_cid, item_id, actor_id, trimmed, now],
-            )
-            .map_err(|e| format!("insert answer comment failed: {e}"))?;
-
-            let next_status = if detail.item.status == WorkItemStatus::NeedsYou {
-                WorkItemStatus::InProgress.as_str()
-            } else {
-                detail.item.status.as_str()
-            };
-            conn.execute(
-                "UPDATE work_items SET status=?1, version=version+1, updated_at=?2 WHERE id=?3",
-                params![next_status, now, item_id],
-            )
-            .map_err(|e| format!("update item after answer failed: {e}"))?;
-        }
-        self.get_item_detail(item_id)?
-            .map(|d| d.item)
-            .ok_or_else(|| "item_missing_after_answer".into())
     }
 }

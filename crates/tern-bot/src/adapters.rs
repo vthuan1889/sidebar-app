@@ -502,6 +502,7 @@ mod tests {
             purpose: "Orchestrate".into(),
             paused: false,
             default_cwd: None,
+            working_dirs: Vec::new(),
             avatar_color: "#58a6ff".into(),
             home_chat_id: None,
             created_at: 0,

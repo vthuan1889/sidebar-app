@@ -1489,4 +1489,46 @@
 	border-top: 1px solid var(--l1);
 }
 
+.ov-dir-box {
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+	padding: 10px 12px;
+	border-radius: 9px;
+	background: var(--fill-1);
+	box-shadow: inset 0 0 0 1px var(--l1);
+}
+
+.ov-dir-h {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+}
+
+.ov-dir-row {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	min-width: 0;
+}
+
+.ov-dir-path {
+	flex: 1 1 auto;
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	font-family: var(--mono, monospace);
+	font-size: 11px;
+	color: var(--t2);
+}
+
+.ov-dir-add {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	margin-top: 2px;
+}
+
 }

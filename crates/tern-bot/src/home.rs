@@ -473,3 +473,301 @@ pub fn home_change_note(home_dir: &Path, chat_id: &str) -> Option<String> {
         changed.join(", ")
     ))
 }
+
+const MAX_DISCOVERED_WORKING_DIRS: usize = 12;
+
+fn is_path_prefix_delim(ch: char) -> bool {
+    ch.is_whitespace() || matches!(ch, '`' | '"' | '\'' | '(' | '[' | '{' | '=' | ':' | ',' | ';')
+}
+
+fn is_path_stop_char(ch: char) -> bool {
+    ch.is_whitespace() || matches!(ch, '`' | '"' | '\'' | ')' | ']' | '}' | '>' | ',' | ';' | '*' | '?' | '<' | '|')
+}
+
+fn is_allowed_unix_root(s: &str) -> bool {
+    const ROOTS: &[&str] = &[
+        "/home/",
+        "/Users/",
+        "/srv/",
+        "/opt/",
+        "/var/",
+        "/mnt/",
+        "/workspace/",
+        "/workspaces/",
+        "/projects/",
+        "/data/",
+        "/root/",
+        "/etc/",
+        "/Volumes/",
+    ];
+    ROOTS.iter().any(|r| s.starts_with(r))
+}
+
+fn extract_path_candidates_from_line(line: &str, out: &mut Vec<String>) {
+    let chars: Vec<(usize, char)> = line.char_indices().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let (byte_idx, ch) = chars[i];
+        let prev = if i > 0 { Some(chars[i - 1].1) } else { None };
+        let at_delim = prev.is_none_or(is_path_prefix_delim);
+        let rest = &line[byte_idx..];
+
+        let matched_start = if at_delim
+            && ch.is_ascii_alphabetic()
+            && rest.len() >= 3
+            && rest.as_bytes()[1] == b':'
+            && matches!(rest.as_bytes()[2], b'\\' | b'/')
+        {
+            true
+        } else if ch == '/' && prev.is_none_or(|p| p != ':' && is_path_prefix_delim(p)) && is_allowed_unix_root(rest) {
+            true
+        } else {
+            at_delim
+                && ch == '~'
+                && rest.len() >= 2
+                && matches!(rest.as_bytes()[1], b'/' | b'\\')
+        };
+
+        if matched_start {
+            let mut end_idx = line.len();
+            let mut next_i = chars.len();
+            for (j, (b, c)) in chars.iter().enumerate().skip(i + 1) {
+                if is_path_stop_char(*c) {
+                    end_idx = *b;
+                    next_i = j;
+                    break;
+                }
+            }
+            let raw = line[byte_idx..end_idx]
+                .trim_end_matches(|c| matches!(c, '.' | ',' | ':' | ';' | ')' | ']' | '}' | '>' | '"' | '\'' | '`'));
+            if !raw.is_empty() {
+                out.push(raw.to_string());
+            }
+            i = next_i.max(i + 1);
+            continue;
+        }
+        i += 1;
+    }
+}
+
+fn is_never_section_heading(line: &str) -> bool {
+    let trimmed = line.trim();
+    if !trimmed.starts_with("##") {
+        return false;
+    }
+    let heading = trimmed.trim_start_matches('#').trim().to_ascii_lowercase();
+    heading == "never"
+        || heading.starts_with("never ")
+        || heading == "do not"
+        || heading.starts_with("do not ")
+        || heading.starts_with("cấm")
+        || heading.starts_with("cam ")
+}
+
+fn is_prohibited_or_readonly_line(line: &str) -> bool {
+    let low = line.trim().to_lowercase();
+    low.starts_with("- không ")
+        || low.starts_with("* không ")
+        || low.starts_with("- do not ")
+        || low.starts_with("- never ")
+        || low.starts_with("không sửa")
+        || low.starts_with("không clone")
+        || low.starts_with("không dùng")
+        || low.starts_with("do not edit")
+        || low.starts_with("never ")
+        || low.contains("chỉ đọc, không sửa")
+        || low.contains("chỉ đọc (không sửa")
+        || low.contains("tham khảo kiến trúc kỹ thuật (chỉ đọc")
+}
+
+pub fn discover_working_dirs_from_soul(home_dir: &Path) -> Vec<String> {
+    let Ok(soul) = fs::read_to_string(home_dir.join("SOUL.md")) else {
+        return Vec::new();
+    };
+    let mut raw_candidates = Vec::new();
+    let mut in_never = false;
+    for line in soul.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("##") && !trimmed.starts_with("###") {
+            in_never = is_never_section_heading(trimmed);
+            continue;
+        }
+        if in_never || is_prohibited_or_readonly_line(trimmed) {
+            continue;
+        }
+        extract_path_candidates_from_line(line, &mut raw_candidates);
+    }
+
+    let home_key = crate::paths::dir_compare_key(&home_dir.to_string_lossy());
+    let home_canon_key = fs::canonicalize(home_dir)
+        .ok()
+        .map(|p| crate::paths::dir_compare_key(&p.to_string_lossy()));
+    let is_inside_home = |key: &str| -> bool {
+        if key == home_key || key.starts_with(&format!("{home_key}/")) {
+            return true;
+        }
+        if let Some(ref ck) = home_canon_key
+            && (key == ck || key.starts_with(&format!("{ck}/")))
+        {
+            return true;
+        }
+        false
+    };
+
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for cand in raw_candidates {
+        if cand.contains("://")
+            || cand
+                .chars()
+                .any(|c| matches!(c, '{' | '}' | '*' | '?' | '<' | '>'))
+        {
+            continue;
+        }
+        let Some(expanded) = crate::paths::expand_tilde_and_clean_dir(&cand) else {
+            continue;
+        };
+        let p = Path::new(&expanded);
+        if !p.is_dir() {
+            continue;
+        }
+        let key = crate::paths::dir_compare_key(&expanded);
+        if is_inside_home(&key) {
+            continue;
+        }
+        if let Ok(canon) = fs::canonicalize(p) {
+            let ck = crate::paths::dir_compare_key(&canon.to_string_lossy());
+            if is_inside_home(&ck) {
+                continue;
+            }
+        }
+        if !seen.insert(key) {
+            continue;
+        }
+        out.push(expanded);
+        if out.len() >= MAX_DISCOVERED_WORKING_DIRS {
+            break;
+        }
+    }
+    out
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct SoulWorkingDirsState {
+    mtime_ms: i64,
+    len: u64,
+    sha256: String,
+    seen_dirs: Vec<String>,
+}
+
+fn soul_working_dirs_state_path(home_dir: &Path) -> PathBuf {
+    home_dir.join("runtime").join("soul_working_dirs.json")
+}
+
+fn file_mtime_ms(meta: &fs::Metadata) -> i64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn write_soul_working_dirs_state(home_dir: &Path, st: &SoulWorkingDirsState) {
+    if let Ok(json) = serde_json::to_string(st) {
+        let _ = atomic_write_text(&soul_working_dirs_state_path(home_dir), &json, false);
+    }
+}
+
+/// Seeds `runtime/soul_working_dirs.json` from the existing `SOUL.md` if no snapshot exists yet.
+pub fn seed_soul_working_dirs_state(home_dir: &Path) {
+    let soul_path = home_dir.join("SOUL.md");
+    let Ok(meta) = fs::metadata(&soul_path) else {
+        return;
+    };
+    if !meta.is_file() {
+        return;
+    }
+    if soul_working_dirs_state_path(home_dir).is_file() {
+        return;
+    }
+    let Ok(bytes) = fs::read(&soul_path) else {
+        return;
+    };
+    use sha2::{Digest, Sha256};
+    let st = SoulWorkingDirsState {
+        mtime_ms: file_mtime_ms(&meta),
+        len: meta.len(),
+        sha256: hex::encode(Sha256::digest(&bytes)),
+        seen_dirs: discover_working_dirs_from_soul(home_dir),
+    };
+    write_soul_working_dirs_state(home_dir, &st);
+}
+
+/// Differentially detects newly added directories in `SOUL.md` without resurrecting removed ones.
+/// Returns `None` in steady state with zero `SOUL.md` reads and zero writes when `(mtime_ms, len)` match.
+pub fn diff_new_working_dirs_from_soul(home_dir: &Path) -> Option<Vec<String>> {
+    let soul_path = home_dir.join("SOUL.md");
+    let Ok(meta) = fs::metadata(&soul_path) else {
+        return None;
+    };
+    if !meta.is_file() {
+        return None;
+    }
+    let mtime_ms = file_mtime_ms(&meta);
+    let len = meta.len();
+    let state_path = soul_working_dirs_state_path(home_dir);
+    let prev: Option<SoulWorkingDirsState> = fs::read_to_string(&state_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<SoulWorkingDirsState>(&s).ok());
+    if let Some(ref st) = prev
+        && st.mtime_ms == mtime_ms
+        && st.len == len
+    {
+        return None;
+    }
+    let Ok(bytes) = fs::read(&soul_path) else {
+        return None;
+    };
+    use sha2::{Digest, Sha256};
+    let sha256 = hex::encode(Sha256::digest(&bytes));
+    if let Some(mut st) = prev {
+        if st.sha256 == sha256 {
+            st.mtime_ms = mtime_ms;
+            st.len = len;
+            write_soul_working_dirs_state(home_dir, &st);
+            return None;
+        }
+        let cur_found = discover_working_dirs_from_soul(home_dir);
+        let prev_keys: std::collections::HashSet<String> = st
+            .seen_dirs
+            .iter()
+            .map(|d| crate::paths::dir_compare_key(d))
+            .collect();
+        let added: Vec<String> = cur_found
+            .iter()
+            .filter(|d| !prev_keys.contains(&crate::paths::dir_compare_key(d)))
+            .cloned()
+            .collect();
+        let updated = SoulWorkingDirsState {
+            mtime_ms,
+            len,
+            sha256,
+            seen_dirs: cur_found,
+        };
+        write_soul_working_dirs_state(home_dir, &updated);
+        if added.is_empty() {
+            None
+        } else {
+            Some(added)
+        }
+    } else {
+        let initial = SoulWorkingDirsState {
+            mtime_ms,
+            len,
+            sha256,
+            seen_dirs: discover_working_dirs_from_soul(home_dir),
+        };
+        write_soul_working_dirs_state(home_dir, &initial);
+        None
+    }
+}

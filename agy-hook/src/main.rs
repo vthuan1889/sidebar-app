@@ -1,20 +1,19 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
-use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde_json::{Map, Value, json};
 use tern_agy_hook::{
-    AgyConvState, AgyPaneHookState, PendingTerminalWait, default_app_data_dir,
-    default_sessions_dir, default_shim_base_dir, default_state_dir, is_valid_conversation_id,
-    now_ms, read_annotation_title, save_pane_session, strip_verbatim_prefix, user_home_dir,
+    AgyConvState, AgyPaneHookState, default_app_data_dir, default_sessions_dir,
+    default_shim_base_dir, default_state_dir, is_valid_conversation_id, now_ms,
+    read_annotation_title, save_pane_session, strip_verbatim_prefix, user_home_dir,
     write_file_atomic,
 };
 
 const HOOK_KEY: &str = "tern-sidebar-agy";
-const TOOL_MATCHER: &str = "ask_question|notify_user|request_feedback";
 
 enum Mode {
     Event {
@@ -83,14 +82,11 @@ fn default_hooks_file() -> Option<PathBuf> {
 fn emit_hook_stdout(event: &str) {
     let out = match event {
         "Stop" => "{\"decision\":\"\"}\n",
-        "PreToolUse" => "",
         _ => "{}\n",
     };
-    if !out.is_empty() {
-        let mut handle = io::stdout().lock();
-        let _ = handle.write_all(out.as_bytes());
-        let _ = handle.flush();
-    }
+    let mut handle = io::stdout().lock();
+    let _ = handle.write_all(out.as_bytes());
+    let _ = handle.flush();
 }
 
 fn read_stdin_json_value() -> Value {
@@ -131,42 +127,8 @@ fn clean_user_input(raw: Option<String>) -> Option<String> {
     None
 }
 
-fn is_waiting_tool(tool_name: &str) -> bool {
-    let lower = tool_name.to_ascii_lowercase();
-    let stripped = lower.strip_prefix("cortex_step_type_").unwrap_or(&lower);
-    matches!(
-        stripped,
-        "ask_question" | "notify_user" | "request_feedback"
-    )
-}
-
-fn normalized_tool_name(tool_name: &str) -> String {
-    let lower = tool_name.to_ascii_lowercase();
-    lower
-        .strip_prefix("cortex_step_type_")
-        .unwrap_or(&lower)
-        .to_string()
-}
-
 fn is_safe_conv_segment(s: &str) -> bool {
     !s.is_empty() && !s.contains('/') && !s.contains('\\') && !s.contains("..")
-}
-
-fn is_notify_user_blocking(args: &Value) -> bool {
-    args.get("BlockedOnUser")
-        .or_else(|| args.get("blockedOnUser"))
-        .and_then(Value::as_bool)
-        .unwrap_or(true)
-}
-
-fn is_plan_feedback_prompt(prompt: Option<&str>) -> bool {
-    let Some(p) = prompt else {
-        return false;
-    };
-    let lower = p.to_ascii_lowercase();
-    lower.contains("plan")
-        || lower.contains("kế hoạch")
-        || lower.contains("implementation_plan")
 }
 
 fn parse_pbtxt_quoted_field(content: &str, field_name: &str) -> Vec<String> {
@@ -241,442 +203,6 @@ fn is_side_question_of(
         .any(|id| id == candidate_cid)
 }
 
-fn extract_user_request_text(raw: &str) -> String {
-    if let Some(start) = raw.find("<USER_REQUEST>") {
-        let after = &raw[start + "<USER_REQUEST>".len()..];
-        let body = if let Some(end) = after.find("</USER_REQUEST>") {
-            &after[..end]
-        } else {
-            after
-        };
-        return body.trim().to_string();
-    }
-    raw.trim().to_string()
-}
-
-fn is_slash_plan_request(req: &str) -> bool {
-    let lower = req.trim().to_ascii_lowercase();
-    lower == "/plan"
-        || lower.starts_with("/plan ")
-        || lower.starts_with("/plan\t")
-        || lower.starts_with("/plan\n")
-        || lower.starts_with("/plan\r")
-}
-
-fn is_rule_line(s: &str) -> bool {
-    let trimmed = s.trim();
-    !trimmed.is_empty()
-        && trimmed
-            .chars()
-            .all(|c| matches!(c, '─' | '━' | '-' | '=' | '*' | '_' | ' '))
-        && trimmed.chars().count() >= 3
-}
-
-fn line_ends_with_question(line: &str) -> bool {
-    let trimmed = line
-        .trim()
-        .trim_end_matches(|c: char| matches!(c, '*' | '_' | '"' | '\'' | '`'));
-    if !(trimmed.ends_with('?') || trimmed.ends_with('？')) {
-        return false;
-    }
-    let last_tok = trimmed.split_whitespace().last().unwrap_or("");
-    !last_tok.contains("://")
-}
-
-const PLAN_APPROVAL_CUES: &[&str] = &[
-    "xác nhận",
-    "duyệt kế hoạch",
-    "duyệt plan",
-    "chỉnh sửa kế hoạch",
-    "chốt giúp",
-    "bắt đầu triển khai",
-    "bắt đầu thực thi",
-    "cần bạn chọn",
-    "cần bạn xác nhận",
-    "phản hồi xác nhận",
-    "góp ý chỉnh sửa",
-    "duyệt trước khi",
-    "đồng ý triển khai",
-    "approve the plan",
-    "approve this plan",
-    "approval to proceed",
-    "confirm to proceed",
-    "ready to proceed",
-    "would you like me to proceed",
-    "shall i proceed",
-    "before proceeding",
-    "reply to approve",
-    "confirm before",
-];
-
-fn collect_non_code_lines(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut in_fence = false;
-    for raw in text.lines() {
-        let trimmed = raw.trim();
-        if trimmed.starts_with("```") {
-            in_fence = !in_fence;
-            continue;
-        }
-        if in_fence || trimmed.is_empty() || is_rule_line(trimmed) {
-            continue;
-        }
-        out.push(trimmed.to_string());
-    }
-    out
-}
-
-fn has_plan_approval_or_question_cue(text: &str) -> bool {
-    let lines = collect_non_code_lines(text);
-    if lines.is_empty() {
-        return false;
-    }
-    let tail_start = lines.len().saturating_sub(12);
-    let tail = &lines[tail_start..];
-    if tail.iter().any(|ln| line_ends_with_question(ln)) {
-        return true;
-    }
-    let joined_lower = tail.join("\n").to_lowercase();
-    PLAN_APPROVAL_CUES
-        .iter()
-        .any(|cue| joined_lower.contains(cue))
-}
-
-fn strip_simple_markdown(s: &str) -> String {
-    let mut out = s.trim().to_string();
-    for prefix in ["> ", "- ", "* ", "• "] {
-        if let Some(rest) = out.strip_prefix(prefix) {
-            out = rest.trim_start().to_string();
-            break;
-        }
-    }
-    out.replace("**", "").replace("__", "").replace('`', "")
-}
-
-fn extract_plan_prompt_cue(text: &str) -> Option<String> {
-    let lines = collect_non_code_lines(text);
-    if lines.is_empty() {
-        return None;
-    }
-    let tail_start = lines.len().saturating_sub(12);
-    let tail = &lines[tail_start..];
-    let picked = tail
-        .iter()
-        .rev()
-        .find(|ln| {
-            let lower = ln.to_lowercase();
-            line_ends_with_question(ln) || PLAN_APPROVAL_CUES.iter().any(|c| lower.contains(c))
-        })
-        .or_else(|| tail.last())?;
-    let cleaned = truncate_chars(&strip_simple_markdown(picked), 300);
-    if cleaned.is_empty() {
-        None
-    } else {
-        Some(cleaned)
-    }
-}
-
-fn read_transcript_tail_entries(path: &Path) -> Option<Vec<Value>> {
-    const MAX_TAIL_BYTES: u64 = 262_144;
-    let mut file = fs::File::open(path).ok()?;
-    let len = file.metadata().ok()?.len();
-    let offset = len.saturating_sub(MAX_TAIL_BYTES);
-    if offset > 0 {
-        file.seek(SeekFrom::Start(offset)).ok()?;
-    }
-    let mut buf = Vec::new();
-    file.read_to_end(&mut buf).ok()?;
-    let text = String::from_utf8_lossy(&buf);
-    let slice = if offset > 0 {
-        match text.find('\n') {
-            Some(pos) => &text[pos + 1..],
-            None => "",
-        }
-    } else {
-        text.as_ref()
-    };
-    let entries: Vec<Value> = slice
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-        .collect();
-    Some(entries)
-}
-
-fn tool_call_failed(entries: &[Value], planner_idx: usize, tc_idx: usize, total_calls: usize) -> bool {
-    let mut results = Vec::new();
-    for entry in &entries[planner_idx + 1..] {
-        let etype = entry.get("type").and_then(Value::as_str).unwrap_or("");
-        let esrc = entry.get("source").and_then(Value::as_str).unwrap_or("");
-        if etype == "PLANNER_RESPONSE" || etype == "USER_INPUT" || esrc == "USER" {
-            break;
-        }
-        results.push(entry);
-    }
-    if let Some(res) = results.get(tc_idx) {
-        return res.get("status").and_then(Value::as_str) == Some("ERROR");
-    }
-    if results.len() < total_calls {
-        return results
-            .iter()
-            .any(|res| res.get("status").and_then(Value::as_str) == Some("ERROR"));
-    }
-    false
-}
-
-fn extract_request_feedback_artifact_summary(tc: &Value) -> Option<String> {
-    let args = parse_tool_args(tc)?;
-    let meta = args
-        .get("ArtifactMetadata")
-        .or_else(|| args.get("artifactMetadata"))?;
-    let req_fb = meta
-        .get("RequestFeedback")
-        .or_else(|| meta.get("requestFeedback"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    if !req_fb {
-        return None;
-    }
-    let summary = non_empty_string(meta.get("Summary"))
-        .or_else(|| non_empty_string(meta.get("summary")))
-        .or_else(|| non_empty_string(args.get("TargetFile")))
-        .or_else(|| non_empty_string(args.get("Path")))
-        .unwrap_or_default();
-    Some(summary)
-}
-
-fn detect_stop_waiting_from_transcript(
-    payload: &Value,
-    conv_id: Option<&str>,
-    app_data_dir: Option<&Path>,
-) -> Option<(String, Option<String>)> {
-    let transcript_path = non_empty_string(payload.get("transcriptPath"))
-        .map(PathBuf::from)
-        .or_else(|| {
-            let dir = app_data_dir?;
-            let cid = conv_id.filter(|c| is_safe_conv_segment(c))?;
-            Some(
-                dir.join("brain")
-                    .join(cid)
-                    .join(".system_generated")
-                    .join("logs")
-                    .join("transcript.jsonl"),
-            )
-        })?;
-
-    let entries = read_transcript_tail_entries(&transcript_path)?;
-    if entries.is_empty() {
-        return None;
-    }
-
-    let last_user_idx = entries.iter().rposition(|e| {
-        e.get("source").and_then(Value::as_str) == Some("USER")
-            || e.get("type").and_then(Value::as_str) == Some("USER_INPUT")
-    });
-    let turn_start = last_user_idx.unwrap_or(0);
-    let user_req_text = last_user_idx
-        .and_then(|idx| entries[idx].get("content").and_then(Value::as_str))
-        .map(extract_user_request_text)
-        .or_else(|| non_empty_string(payload.get("lastUserInput")))
-        .unwrap_or_default();
-    let is_slash_plan_turn = is_slash_plan_request(&user_req_text);
-
-    let mut saw_exit_plan_mode = false;
-    let mut last_request_feedback_summary: Option<Option<String>> = None;
-    let mut last_blocking_notify_prompt: Option<Option<String>> = None;
-    let mut last_planner_text: Option<String> = None;
-
-    for idx in turn_start..entries.len() {
-        let entry = &entries[idx];
-        let etype = entry.get("type").and_then(Value::as_str).unwrap_or("");
-        if etype == "PLANNER_RESPONSE"
-            && let Some(content) = non_empty_string(entry.get("content"))
-        {
-            last_planner_text = Some(content);
-        }
-        if let Some(tcalls) = entry.get("tool_calls").and_then(Value::as_array) {
-            for (tc_idx, tc) in tcalls.iter().enumerate() {
-                let Some(tname) = non_empty_string(tc.get("name")) else {
-                    continue;
-                };
-                let norm = normalized_tool_name(&tname);
-                if norm == "exit_plan_mode" {
-                    if !tool_call_failed(&entries, idx, tc_idx, tcalls.len()) {
-                        saw_exit_plan_mode = true;
-                    }
-                } else if (norm == "write_file" || norm == "edit_file")
-                    && let Some(summary) = extract_request_feedback_artifact_summary(tc)
-                    && !tool_call_failed(&entries, idx, tc_idx, tcalls.len())
-                {
-                    let prompt = if summary.is_empty() {
-                        None
-                    } else {
-                        Some(truncate_chars(&summary, 300))
-                    };
-                    last_request_feedback_summary = Some(prompt);
-                } else if norm == "notify_user" {
-                    let blocking = parse_tool_args(tc)
-                        .as_ref()
-                        .is_none_or(is_notify_user_blocking);
-                    if blocking && !tool_call_failed(&entries, idx, tc_idx, tcalls.len()) {
-                        let synth = json!({ "toolCall": tc });
-                        let (prompt, _) = extract_waiting_details("notify_user", &synth);
-                        last_blocking_notify_prompt = Some(prompt);
-                    }
-                } else if norm == "request_feedback"
-                    && !tool_call_failed(&entries, idx, tc_idx, tcalls.len())
-                {
-                    let synth = json!({ "toolCall": tc });
-                    let (prompt, _) = extract_waiting_details("request_feedback", &synth);
-                    last_request_feedback_summary = Some(prompt);
-                }
-            }
-        }
-    }
-
-    if let Some(prompt) = last_request_feedback_summary
-        && !saw_exit_plan_mode
-    {
-        return Some(("plan".to_string(), prompt));
-    }
-    if let Some(prompt) = last_blocking_notify_prompt {
-        let kind = if is_plan_feedback_prompt(prompt.as_deref()) {
-            "plan"
-        } else {
-            "feedback"
-        };
-        return Some((kind.to_string(), prompt));
-    }
-    if is_slash_plan_turn
-        && !saw_exit_plan_mode
-        && let Some(ref text) = last_planner_text
-        && has_plan_approval_or_question_cue(text)
-    {
-        return Some(("plan".to_string(), extract_plan_prompt_cue(text)));
-    }
-    None
-}
-
-fn truncate_chars(raw: &str, max_chars: usize) -> String {
-    let normalized = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-    if max_chars == 0 {
-        return String::new();
-    }
-    let count = normalized.chars().count();
-    if count <= max_chars {
-        return normalized;
-    }
-    let keep = max_chars.saturating_sub(1);
-    let mut out: String = normalized.chars().take(keep).collect();
-    out.push('…');
-    out
-}
-
-fn parse_tool_args(tool_call: &Value) -> Option<Value> {
-    let raw = tool_call
-        .get("args")
-        .or_else(|| tool_call.get("arguments"))
-        .or_else(|| tool_call.get("input"))?;
-    match raw {
-        Value::Object(_) => Some(raw.clone()),
-        Value::String(s) => serde_json::from_str::<Value>(s)
-            .ok()
-            .filter(|v| v.is_object()),
-        _ => None,
-    }
-}
-
-fn extract_option_label(v: &Value) -> Option<String> {
-    match v {
-        Value::String(s) => {
-            let clean = truncate_chars(s, 120);
-            if clean.is_empty() { None } else { Some(clean) }
-        }
-        Value::Object(_) => non_empty_string(v.get("label"))
-            .or_else(|| non_empty_string(v.get("text")))
-            .or_else(|| non_empty_string(v.get("title")))
-            .or_else(|| non_empty_string(v.get("name")))
-            .map(|s| truncate_chars(&s, 120))
-            .filter(|s| !s.is_empty()),
-        _ => None,
-    }
-}
-
-fn extract_options_array(v: Option<&Value>) -> Option<Vec<String>> {
-    let arr = v?.as_array()?;
-    let out: Vec<String> = arr
-        .iter()
-        .filter_map(extract_option_label)
-        .take(8)
-        .collect();
-    if out.is_empty() { None } else { Some(out) }
-}
-
-fn extract_waiting_details(tool_name: &str, payload: &Value) -> (Option<String>, Option<Vec<String>>) {
-    let Some(args) = payload.get("toolCall").and_then(parse_tool_args) else {
-        return (None, None);
-    };
-    let lower = tool_name.to_ascii_lowercase();
-    let stripped = lower.strip_prefix("cortex_step_type_").unwrap_or(&lower);
-    match stripped {
-        "ask_question" => {
-            let mut prompt: Option<String> = None;
-            let mut options: Option<Vec<String>> = None;
-            if let Some(qs) = args.get("questions").and_then(Value::as_array)
-                && let Some(q0) = qs.first()
-            {
-                let raw_q = non_empty_string(q0.get("question"))
-                    .or_else(|| non_empty_string(q0.get("prompt")))
-                    .or_else(|| non_empty_string(q0.get("title")));
-                prompt = raw_q.map(|q| {
-                    if qs.len() > 1 {
-                        truncate_chars(&format!("(1/{}) {q}", qs.len()), 300)
-                    } else {
-                        truncate_chars(&q, 300)
-                    }
-                });
-                options = extract_options_array(q0.get("options"));
-            }
-            if prompt.is_none() {
-                prompt = non_empty_string(args.get("question"))
-                    .or_else(|| non_empty_string(args.get("prompt")))
-                    .or_else(|| non_empty_string(args.get("message")))
-                    .map(|s| truncate_chars(&s, 300));
-            }
-            if options.is_none() {
-                options = extract_options_array(args.get("options"));
-            }
-            (prompt, options)
-        }
-        "notify_user" => {
-            let prompt = non_empty_string(args.get("Message"))
-                .or_else(|| non_empty_string(args.get("message")))
-                .or_else(|| non_empty_string(args.get("Summary")))
-                .or_else(|| non_empty_string(args.get("summary")))
-                .map(|s| truncate_chars(&s, 300));
-            (prompt, None)
-        }
-        "request_feedback" => {
-            let prompt = non_empty_string(args.get("Summary"))
-                .or_else(|| non_empty_string(args.get("summary")))
-                .or_else(|| non_empty_string(args.get("message")))
-                .or_else(|| non_empty_string(args.get("question")))
-                .map(|s| truncate_chars(&s, 300));
-            (prompt, None)
-        }
-        _ => (None, None),
-    }
-}
-
-fn waiting_kind_priority(kind: Option<&str>) -> u8 {
-    match kind {
-        Some("question") | Some("permission") => 2,
-        Some(_) => 1,
-        None => 0,
-    }
-}
-
 fn compute_next_state(
     pane: u64,
     event: &str,
@@ -705,12 +231,15 @@ fn compute_next_state(
             conversations.insert(
                 old_cid.clone(),
                 AgyConvState {
-                    state: p.state.clone(),
+                    state: if p.state == "working" {
+                        "working".to_string()
+                    } else {
+                        "idle".to_string()
+                    },
                     event: p.event.clone(),
-                    waiting_kind: p.waiting_kind.clone(),
-                    waiting_prompt: p.waiting_prompt.clone(),
-                    waiting_options: p.waiting_options.clone(),
-                    pending_terminal_wait: None,
+                    waiting_kind: None,
+                    waiting_prompt: None,
+                    waiting_options: None,
                     is_side_or_child: false,
                     updated_ms: p.updated_ms,
                 },
@@ -730,10 +259,9 @@ fn compute_next_state(
             let prev_marked_side = event != "SessionStart"
                 && conversations.get(cur).is_some_and(|c| c.is_side_or_child);
             let is_side_ann = is_side_question_of(app_data_dir, old, cur);
-            let primary_active = conversations.get(old).is_some_and(|c| {
-                c.state == "working"
-                    || (c.state == "waiting" && c.waiting_kind.as_deref() != Some("plan"))
-            });
+            let primary_active = conversations
+                .get(old)
+                .is_some_and(|c| c.state == "working");
             prev_marked_side
                 || is_side_ann
                 || has_child_marker
@@ -755,14 +283,10 @@ fn compute_next_state(
         _ => false,
     };
 
-    // If switching root conversations, prune old idle or plan-waiting root entries
-    // while keeping any still-active working/interactive subagent entries.
+    // If switching root conversations, prune old idle root entries
+    // while keeping any still-working subagent entries.
     if !is_side_or_child && !same_primary && let Some(ref old_cid) = prev_primary_cid {
-        conversations.retain(|cid, c| {
-            cid != old_cid
-                && (c.state == "working"
-                    || (c.state == "waiting" && c.waiting_kind.as_deref() != Some("plan")))
-        });
+        conversations.retain(|cid, c| cid != old_cid && c.state == "working");
     }
 
     let mut title = primary_cid
@@ -805,148 +329,26 @@ fn compute_next_state(
         .unwrap_or_else(|| "_default".to_string());
     let prev_conv = conversations.get(&conv_key).cloned();
     let prev_state = prev_conv.as_ref().map(|c| c.state.as_str()).unwrap_or("");
-    let prev_waiting = prev_conv.as_ref().and_then(|c| c.waiting_kind.clone());
-    let prev_prompt = prev_conv.as_ref().and_then(|c| c.waiting_prompt.clone());
-    let prev_options = prev_conv.as_ref().and_then(|c| c.waiting_options.clone());
-    let mut pending_terminal_wait = prev_conv
-        .as_ref()
-        .and_then(|c| c.pending_terminal_wait.clone());
-
-    let tool_call = payload.get("toolCall");
-    let tool_name = tool_call.and_then(|tc| non_empty_string(tc.get("name")));
-    let norm_tool = tool_name.as_deref().map(normalized_tool_name);
-
-    let (conv_state, conv_wkind, conv_wprompt, conv_woptions) = match event {
-        "SessionStart" => {
-            pending_terminal_wait = None;
-            ("idle".to_string(), None, None, None)
-        }
-        "PreInvocation" => {
-            let inv_num = payload
-                .get("invocationNum")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            if inv_num == 0 {
-                pending_terminal_wait = None;
-            }
-            ("working".to_string(), None, None, None)
-        }
-        "PreToolUse" => {
-            if let Some(tname) = tool_name.as_deref().filter(|t| is_waiting_tool(t)) {
-                let norm = norm_tool.as_deref().unwrap_or("");
-                let tool_args = tool_call.and_then(parse_tool_args);
-                if norm == "notify_user" && tool_args.as_ref().is_some_and(|a| !is_notify_user_blocking(a)) {
-                    let keep_state = if prev_state.is_empty() {
-                        "working"
-                    } else {
-                        prev_state
-                    };
-                    if keep_state == "waiting" {
-                        (
-                            keep_state.to_string(),
-                            prev_waiting,
-                            prev_prompt,
-                            prev_options,
-                        )
-                    } else {
-                        (keep_state.to_string(), prev_waiting, None, None)
-                    }
-                } else {
-                    let (w_prompt, w_options) = extract_waiting_details(tname, payload);
-                    let wkind = if norm == "ask_question" {
-                        "question".to_string()
-                    } else if is_plan_feedback_prompt(w_prompt.as_deref()) {
-                        "plan".to_string()
-                    } else {
-                        "feedback".to_string()
-                    };
-                    if norm == "notify_user" || norm == "request_feedback" {
-                        pending_terminal_wait = Some(PendingTerminalWait {
-                            waiting_kind: wkind.clone(),
-                            waiting_prompt: w_prompt.clone(),
-                            waiting_options: w_options.clone(),
-                        });
-                    }
-                    ("waiting".to_string(), Some(wkind), w_prompt, w_options)
-                }
-            } else if prev_state.is_empty() {
-                ("working".to_string(), None, None, None)
-            } else if prev_state == "waiting" {
-                (
-                    prev_state.to_string(),
-                    prev_waiting,
-                    prev_prompt,
-                    prev_options,
-                )
-            } else {
-                (prev_state.to_string(), prev_waiting, None, None)
-            }
-        }
-        "PostToolUse" => {
-            let has_error = non_empty_string(payload.get("error")).is_some();
-            if has_error || norm_tool.as_deref() == Some("ask_question") {
-                pending_terminal_wait = None;
-            }
-            ("working".to_string(), None, None, None)
-        }
-        "PostInvocation" => {
-            if prev_state == "waiting" {
-                (
-                    "waiting".to_string(),
-                    prev_waiting,
-                    prev_prompt,
-                    prev_options,
-                )
-            } else {
-                ("working".to_string(), None, None, None)
-            }
-        }
+    let conv_state = match event {
+        "SessionStart" => "idle".to_string(),
+        "PreInvocation" | "PostInvocation" => "working".to_string(),
         "Stop" => {
-            let term_reason = non_empty_string(payload.get("terminationReason")).unwrap_or_default();
             let fully_idle = payload
                 .get("fullyIdle")
                 .or_else(|| payload.get("fully_idle"))
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
-            if term_reason == "USER_CANCELED" || term_reason == "ERROR" {
-                pending_terminal_wait = None;
-                if fully_idle {
-                    ("idle".to_string(), None, None, None)
-                } else {
-                    ("working".to_string(), None, None, None)
-                }
-            } else if let Some(ptw) = pending_terminal_wait.take() {
-                (
-                    "waiting".to_string(),
-                    Some(ptw.waiting_kind),
-                    ptw.waiting_prompt,
-                    ptw.waiting_options,
-                )
+            if !fully_idle {
+                "working".to_string()
             } else {
-                let transcript_cid = incoming_conv_id.as_deref().or(primary_cid.as_deref());
-                if let Some((wkind, wprompt)) =
-                    detect_stop_waiting_from_transcript(payload, transcript_cid, app_data_dir)
-                {
-                    ("waiting".to_string(), Some(wkind), wprompt, None)
-                } else if !fully_idle {
-                    ("working".to_string(), None, None, None)
-                } else {
-                    ("idle".to_string(), None, None, None)
-                }
+                "idle".to_string()
             }
         }
         _ => {
-            if prev_state.is_empty() {
-                ("idle".to_string(), None, None, None)
-            } else if prev_state == "waiting" {
-                (
-                    prev_state.to_string(),
-                    prev_waiting,
-                    prev_prompt,
-                    prev_options,
-                )
+            if prev_state == "working" {
+                "working".to_string()
             } else {
-                (prev_state.to_string(), prev_waiting, None, None)
+                "idle".to_string()
             }
         }
     };
@@ -956,19 +358,16 @@ fn compute_next_state(
         AgyConvState {
             state: conv_state,
             event: event.to_string(),
-            waiting_kind: conv_wkind,
-            waiting_prompt: conv_wprompt,
-            waiting_options: conv_woptions,
-            pending_terminal_wait,
+            waiting_kind: None,
+            waiting_prompt: None,
+            waiting_options: None,
             is_side_or_child,
             updated_ms: timestamp_ms,
         },
     );
 
     let primary_key = primary_cid.as_deref().unwrap_or("_default");
-    conversations.retain(|cid, c| {
-        cid == primary_key || c.state != "idle" || c.pending_terminal_wait.is_some()
-    });
+    conversations.retain(|cid, c| cid == primary_key || c.state == "working");
     while conversations.len() > 16 {
         let evict_key = conversations
             .iter()
@@ -983,29 +382,10 @@ fn compute_next_state(
         }
     }
 
-    let best_waiting = conversations
-        .iter()
-        .filter(|(_, c)| c.state == "waiting")
-        .max_by_key(|(cid, c)| {
-            (
-                waiting_kind_priority(c.waiting_kind.as_deref()),
-                c.updated_ms,
-                if cid.as_str() == primary_key { 1u8 } else { 0u8 },
-            )
-        })
-        .map(|(_, c)| c.clone());
-
-    let (state, waiting_kind, waiting_prompt, waiting_options) = if let Some(w) = best_waiting {
-        (
-            "waiting".to_string(),
-            w.waiting_kind.or_else(|| Some("question".to_string())),
-            w.waiting_prompt,
-            w.waiting_options,
-        )
-    } else if conversations.values().any(|c| c.state == "working") {
-        ("working".to_string(), None, None, None)
+    let state = if conversations.values().any(|c| c.state == "working") {
+        "working".to_string()
     } else {
-        ("idle".to_string(), None, None, None)
+        "idle".to_string()
     };
 
     AgyPaneHookState {
@@ -1016,9 +396,9 @@ fn compute_next_state(
         cwd,
         event: event.to_string(),
         state,
-        waiting_kind,
-        waiting_prompt,
-        waiting_options,
+        waiting_kind: None,
+        waiting_prompt: None,
+        waiting_options: None,
         app_data_dir: app_data_dir.map(|p| p.to_string_lossy().into_owned()),
         updated_ms: timestamp_ms,
         conversations,
@@ -1174,18 +554,11 @@ fn build_hook_command(exe_path: &str, event: &str, state_dir: Option<&Path>) -> 
         };
         let fallback_stmt = match event {
             "Stop" => r#"echo {"decision":""}"#,
-            "PreToolUse" => "exit /b 0",
             _ => "echo {}",
         };
-        if event == "PreToolUse" {
-            format!(
-                "C:\\WINDOWS\\System32\\cmd.exe /d /v:off /c \"if exist {exe_ref} ({exe_ref} --event {event}{state_flag} 2>nul || exit /b 0)\""
-            )
-        } else {
-            format!(
-                "C:\\WINDOWS\\System32\\cmd.exe /d /v:off /c \"if exist {exe_ref} ({exe_ref} --event {event}{state_flag} 2>nul || {fallback_stmt}) else ({fallback_stmt})\""
-            )
-        }
+        format!(
+            "C:\\WINDOWS\\System32\\cmd.exe /d /v:off /c \"if exist {exe_ref} ({exe_ref} --event {event}{state_flag} 2>nul || {fallback_stmt}) else ({fallback_stmt})\""
+        )
     } else {
         let exe_ref = quote_shell_arg_posix(exe_path);
         let state_flag = if state_arg.is_empty() {
@@ -1195,16 +568,11 @@ fn build_hook_command(exe_path: &str, event: &str, state_dir: Option<&Path>) -> 
         };
         let fallback_stmt = match event {
             "Stop" => r#"printf '{"decision":""}\n'"#,
-            "PreToolUse" => ":",
             _ => r#"printf '{}\n'"#,
         };
-        if event == "PreToolUse" {
-            format!("if [ -x {exe_ref} ]; then {exe_ref} --event {event}{state_flag} 2>/dev/null || true; fi")
-        } else {
-            format!(
-                "if [ -x {exe_ref} ]; then {exe_ref} --event {event}{state_flag} 2>/dev/null || {fallback_stmt}; else {fallback_stmt}; fi"
-            )
-        }
+        format!(
+            "if [ -x {exe_ref} ]; then {exe_ref} --event {event}{state_flag} 2>/dev/null || {fallback_stmt}; else {fallback_stmt}; fi"
+        )
     }
 }
 
@@ -1218,26 +586,10 @@ fn build_hook_spec(exe_path: &str, state_dir: Option<&Path>) -> Value {
             }
         ])
     };
-    let matched = |event: &str| {
-        json!([
-            {
-                "matcher": TOOL_MATCHER,
-                "hooks": [
-                    {
-                        "type": "command",
-                        "command": build_hook_command(exe_path, event, state_dir),
-                        "timeout": 10
-                    }
-                ]
-            }
-        ])
-    };
     json!({
         "SessionStart": flat("SessionStart"),
         "PreInvocation": flat("PreInvocation"),
         "PostInvocation": flat("PostInvocation"),
-        "PreToolUse": matched("PreToolUse"),
-        "PostToolUse": matched("PostToolUse"),
         "Stop": flat("Stop")
     })
 }
@@ -1452,8 +804,8 @@ mod tests {
             Some(&s1_with_title),
             300,
         );
-        assert_eq!(s2.state, "waiting");
-        assert_eq!(s2.waiting_kind.as_deref(), Some("question"));
+        assert_eq!(s2.state, "working");
+        assert_eq!(s2.waiting_kind, None);
         assert_eq!(s2.title.as_deref(), Some("Fix Tab Title"));
 
         let s3 = compute_next_state(
@@ -1576,259 +928,16 @@ mod tests {
         assert!(once[HOOK_KEY]["SessionStart"].is_array());
         assert!(once[HOOK_KEY]["PreInvocation"].is_array());
         assert!(once[HOOK_KEY]["PostInvocation"].is_array());
-        assert!(once[HOOK_KEY]["PreToolUse"].is_array());
-        assert!(once[HOOK_KEY]["PostToolUse"].is_array());
+        assert!(once[HOOK_KEY].get("PreToolUse").is_none());
+        assert!(once[HOOK_KEY].get("PostToolUse").is_none());
         assert!(once[HOOK_KEY]["Stop"].is_array());
-
-        let pre_tool_cmd = once[HOOK_KEY]["PreToolUse"][0]["hooks"][0]["command"]
-            .as_str()
-            .unwrap();
-        assert!(!pre_tool_cmd.contains("decision"));
-        assert!(!pre_tool_cmd.contains("echo {}"));
 
         let twice = merge_hooks_config(once.clone(), "C:\\bin\\tern-agy-hook.exe", None);
         assert_eq!(once, twice);
     }
 
     #[test]
-    fn extracts_waiting_prompt_and_options_for_waiting_tools_and_clears_after() {
-        let base = compute_next_state(
-            77,
-            "PreInvocation",
-            &json!({ "conversationId": "conv-q" }),
-            None,
-            None,
-            None,
-            100,
-        );
-
-        let ask_payload = json!({
-            "conversationId": "conv-q",
-            "toolCall": {
-                "name": "CORTEX_STEP_TYPE_ASK_QUESTION",
-                "args": {
-                    "questions": [
-                        {
-                            "question": "Which target should we deploy to?",
-                            "options": [
-                                { "label": "Staging", "detail": "Safe" },
-                                "Production"
-                            ]
-                        },
-                        {
-                            "question": "Run migrations?"
-                        }
-                    ]
-                }
-            }
-        });
-        let s_ask = compute_next_state(77, "PreToolUse", &ask_payload, None, None, Some(&base), 200);
-        assert_eq!(s_ask.state, "waiting");
-        assert_eq!(s_ask.waiting_kind.as_deref(), Some("question"));
-        assert_eq!(
-            s_ask.waiting_prompt.as_deref(),
-            Some("(1/2) Which target should we deploy to?")
-        );
-        assert_eq!(
-            s_ask.waiting_options,
-            Some(vec!["Staging".to_string(), "Production".to_string()])
-        );
-
-        let s_post_inv = compute_next_state(
-            77,
-            "PostInvocation",
-            &json!({ "conversationId": "conv-q" }),
-            None,
-            None,
-            Some(&s_ask),
-            250,
-        );
-        assert_eq!(s_post_inv.state, "waiting");
-        assert_eq!(s_post_inv.waiting_prompt, s_ask.waiting_prompt);
-        assert_eq!(s_post_inv.waiting_options, s_ask.waiting_options);
-
-        let s_done = compute_next_state(
-            77,
-            "PostToolUse",
-            &json!({ "conversationId": "conv-q", "toolCall": { "name": "ask_question" } }),
-            None,
-            None,
-            Some(&s_post_inv),
-            300,
-        );
-        assert_eq!(s_done.state, "working");
-        assert_eq!(s_done.waiting_prompt, None);
-        assert_eq!(s_done.waiting_options, None);
-
-        let notify_payload = json!({
-            "conversationId": "conv-q",
-            "toolCall": {
-                "name": "notify_user",
-                "args": "{\"Message\":\"Please approve the plan before coding.\",\"BlockedOnUser\":true}"
-            }
-        });
-        let s_notify =
-            compute_next_state(77, "PreToolUse", &notify_payload, None, None, Some(&s_done), 400);
-        assert_eq!(s_notify.state, "waiting");
-        assert_eq!(
-            s_notify.waiting_prompt.as_deref(),
-            Some("Please approve the plan before coding.")
-        );
-        assert_eq!(s_notify.waiting_options, None);
-
-        // PostToolUse of blocking notify_user retains pending terminal wait until Stop.
-        let s_notify_post = compute_next_state(
-            77,
-            "PostToolUse",
-            &json!({ "conversationId": "conv-q", "toolCall": { "name": "notify_user" } }),
-            None,
-            None,
-            Some(&s_notify),
-            450,
-        );
-        assert_eq!(s_notify_post.state, "working");
-
-        let s_stop = compute_next_state(
-            77,
-            "Stop",
-            &json!({ "conversationId": "conv-q" }),
-            None,
-            None,
-            Some(&s_notify_post),
-            500,
-        );
-        assert_eq!(s_stop.state, "waiting");
-        assert_eq!(s_stop.waiting_kind.as_deref(), Some("plan"));
-        assert_eq!(
-            s_stop.waiting_prompt.as_deref(),
-            Some("Please approve the plan before coding.")
-        );
-
-        // Next user turn (PreInvocation invocationNum=0) clears terminal wait and becomes working.
-        let s_next_turn = compute_next_state(
-            77,
-            "PreInvocation",
-            &json!({ "conversationId": "conv-q", "invocationNum": 0 }),
-            None,
-            None,
-            Some(&s_stop),
-            550,
-        );
-        assert_eq!(s_next_turn.state, "working");
-        assert_eq!(s_next_turn.waiting_prompt, None);
-
-        let fb_payload = json!({
-            "conversationId": "conv-q",
-            "toolCall": {
-                "name": "request_feedback",
-                "args": { "Summary": "Ready for review of implementation_plan.md" }
-            }
-        });
-        let s_fb = compute_next_state(77, "PreToolUse", &fb_payload, None, None, Some(&s_done), 600);
-        assert_eq!(s_fb.state, "waiting");
-        assert_eq!(s_fb.waiting_kind.as_deref(), Some("plan"));
-        assert_eq!(
-            s_fb.waiting_prompt.as_deref(),
-            Some("Ready for review of implementation_plan.md")
-        );
-        let s_fb_post = compute_next_state(
-            77,
-            "PostToolUse",
-            &json!({ "conversationId": "conv-q", "toolCall": { "name": "request_feedback" } }),
-            None,
-            None,
-            Some(&s_fb),
-            650,
-        );
-        let s_fb_stop = compute_next_state(
-            77,
-            "Stop",
-            &json!({ "conversationId": "conv-q" }),
-            None,
-            None,
-            Some(&s_fb_post),
-            700,
-        );
-        assert_eq!(s_fb_stop.state, "waiting");
-        assert_eq!(s_fb_stop.waiting_kind.as_deref(), Some("plan"));
-        assert_eq!(
-            s_fb_stop.waiting_prompt.as_deref(),
-            Some("Ready for review of implementation_plan.md")
-        );
-    }
-
-    #[test]
-    fn notify_user_non_blocking_and_errored_post_tool_do_not_wait() {
-        let base = compute_next_state(
-            88,
-            "PreInvocation",
-            &json!({ "conversationId": "conv-nb-001" }),
-            None,
-            None,
-            None,
-            100,
-        );
-
-        let non_blocking = json!({
-            "conversationId": "conv-nb-001",
-            "toolCall": {
-                "name": "notify_user",
-                "args": { "Message": "FYI progress update", "BlockedOnUser": false }
-            }
-        });
-        let s1 = compute_next_state(88, "PreToolUse", &non_blocking, None, None, Some(&base), 200);
-        assert_eq!(s1.state, "working");
-        assert_eq!(s1.waiting_kind, None);
-        let s2 = compute_next_state(
-            88,
-            "Stop",
-            &json!({ "conversationId": "conv-nb-001" }),
-            None,
-            None,
-            Some(&s1),
-            300,
-        );
-        assert_eq!(s2.state, "idle");
-
-        // Blocking notify_user whose PostToolUse failed with error must NOT linger as waiting on Stop.
-        let blocking = json!({
-            "conversationId": "conv-nb-001",
-            "toolCall": {
-                "name": "notify_user",
-                "args": { "Message": "Please confirm", "BlockedOnUser": true }
-            }
-        });
-        let s3 = compute_next_state(88, "PreToolUse", &blocking, None, None, Some(&base), 400);
-        assert_eq!(s3.state, "waiting");
-        assert_eq!(s3.waiting_kind.as_deref(), Some("feedback"));
-        let s4 = compute_next_state(
-            88,
-            "PostToolUse",
-            &json!({
-                "conversationId": "conv-nb-001",
-                "toolCall": { "name": "notify_user" },
-                "error": "tool aborted"
-            }),
-            None,
-            None,
-            Some(&s3),
-            450,
-        );
-        assert_eq!(s4.state, "working");
-        let s5 = compute_next_state(
-            88,
-            "Stop",
-            &json!({ "conversationId": "conv-nb-001" }),
-            None,
-            None,
-            Some(&s4),
-            500,
-        );
-        assert_eq!(s5.state, "idle");
-    }
-
-    #[test]
-    fn multi_conversation_subagent_and_btw_do_not_clobber_waiting_or_title() {
+    fn multi_conversation_subagent_and_btw_do_not_clobber_working_or_title() {
         let dir = unique_temp_dir("multi_conv");
         let main_cid = "11111111-aaaa-1111-1111-111111111111";
         let sub_cid = "22222222-bbbb-2222-2222-222222222222";
@@ -1862,7 +971,7 @@ mod tests {
         assert_eq!(s0.title.as_deref(), Some("Main Feature Work"));
         assert_eq!(s0.state, "working");
 
-        // Subagent starts in same pane and hits ask_question.
+        // Subagent starts in same pane and remains working.
         let s1 = compute_next_state(
             55,
             "PreInvocation",
@@ -1872,86 +981,59 @@ mod tests {
             Some(&s0),
             150,
         );
-        let s2 = compute_next_state(
-            55,
-            "PreToolUse",
-            &json!({
-                "conversationId": sub_cid,
-                "toolCall": {
-                    "name": "ask_question",
-                    "args": { "question": "Proceed with migration?" }
-                }
-            }),
-            None,
-            Some(&dir),
-            Some(&s1),
-            200,
-        );
-        assert_eq!(s2.conversation_id.as_deref(), Some(main_cid));
-        assert_eq!(s2.title.as_deref(), Some("Main Feature Work"));
-        assert_eq!(s2.state, "waiting");
-        assert_eq!(s2.waiting_kind.as_deref(), Some("question"));
-        assert_eq!(s2.waiting_prompt.as_deref(), Some("Proceed with migration?"));
+        assert_eq!(s1.conversation_id.as_deref(), Some(main_cid));
+        assert_eq!(s1.title.as_deref(), Some("Main Feature Work"));
+        assert_eq!(s1.state, "working");
+        assert_eq!(s1.waiting_kind, None);
 
-        // Main conversation fires Stop while subagent is still waiting -> pane MUST stay waiting!
-        let s3 = compute_next_state(
+        // Main conversation fires Stop while subagent is still working -> pane stays working!
+        let s2 = compute_next_state(
             55,
             "Stop",
             &json!({ "conversationId": main_cid }),
             None,
             Some(&dir),
-            Some(&s2),
+            Some(&s1),
             250,
         );
-        assert_eq!(s3.state, "waiting");
-        assert_eq!(s3.waiting_kind.as_deref(), Some("question"));
-        assert_eq!(s3.waiting_prompt.as_deref(), Some("Proceed with migration?"));
+        assert_eq!(s2.state, "working");
+        assert_eq!(s2.waiting_kind, None);
 
-        // /btw side question runs and finishes while subagent (or main) is waiting -> must NOT clobber title/state.
-        let s4 = compute_next_state(
+        // /btw side question runs and finishes while subagent is working -> must NOT clobber title/state.
+        let s3 = compute_next_state(
             55,
             "PreInvocation",
             &json!({ "conversationId": btw_cid }),
             None,
             Some(&dir),
-            Some(&s3),
+            Some(&s2),
             300,
         );
-        let s5 = compute_next_state(
+        let s4 = compute_next_state(
             55,
             "Stop",
             &json!({ "conversationId": btw_cid }),
             None,
             Some(&dir),
-            Some(&s4),
+            Some(&s3),
             350,
         );
-        assert_eq!(s5.conversation_id.as_deref(), Some(main_cid));
-        assert_eq!(s5.title.as_deref(), Some("Main Feature Work"));
-        assert_eq!(s5.state, "waiting");
+        assert_eq!(s4.conversation_id.as_deref(), Some(main_cid));
+        assert_eq!(s4.title.as_deref(), Some("Main Feature Work"));
+        assert_eq!(s4.state, "working");
 
-        // Subagent receives answer and completes -> pane returns to idle.
-        let s6 = compute_next_state(
-            55,
-            "PostToolUse",
-            &json!({ "conversationId": sub_cid, "toolCall": { "name": "ask_question" } }),
-            None,
-            Some(&dir),
-            Some(&s5),
-            400,
-        );
-        assert_eq!(s6.state, "working");
-        let s7 = compute_next_state(
+        // Subagent completes -> pane returns to idle.
+        let s5 = compute_next_state(
             55,
             "Stop",
             &json!({ "conversationId": sub_cid }),
             None,
             Some(&dir),
-            Some(&s6),
+            Some(&s4),
             450,
         );
-        assert_eq!(s7.state, "idle");
-        assert_eq!(s7.conversation_id.as_deref(), Some(main_cid));
+        assert_eq!(s5.state, "idle");
+        assert_eq!(s5.conversation_id.as_deref(), Some(main_cid));
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2020,267 +1102,6 @@ mod tests {
         );
         assert_eq!(sub_stop.conversation_id.as_deref(), Some(main_cid));
         assert_eq!(sub_stop.state, "idle");
-    }
-
-    #[test]
-    fn stop_detects_plan_waiting_from_transcript_and_ignores_executed_or_status_report() {
-        let dir = unique_temp_dir("plan_transcript");
-
-        let write_transcript = |cid: &str, lines: &[Value]| -> PathBuf {
-            let log_dir = dir
-                .join("brain")
-                .join(cid)
-                .join(".system_generated")
-                .join("logs");
-            fs::create_dir_all(&log_dir).unwrap();
-            let path = log_dir.join("transcript.jsonl");
-            let content: String = lines
-                .iter()
-                .map(|v| serde_json::to_string(v).unwrap())
-                .collect::<Vec<_>>()
-                .join("\n");
-            fs::write(&path, format!("{content}\n")).unwrap();
-            path
-        };
-
-        // 1. /plan turn without exit_plan_mode ending with confirmation & questions -> waiting (plan).
-        let cid_wait = "plan-wait-001";
-        let tr_wait = write_transcript(
-            cid_wait,
-            &[
-                json!({
-                    "source": "USER",
-                    "type": "USER_INPUT",
-                    "content": "<USER_REQUEST>\n/plan Làm issue KKAUTO-496, KKANTIDETE-157\n</USER_REQUEST>"
-                }),
-                json!({
-                    "source": "MODEL",
-                    "type": "PLANNER_RESPONSE",
-                    "tool_calls": [
-                        {
-                            "name": "write_file",
-                            "args": {
-                                "Path": "plan.md",
-                                "ArtifactMetadata": { "RequestFeedback": true, "Summary": "Plan" }
-                            }
-                        }
-                    ]
-                }),
-                json!({
-                    "source": "MODEL",
-                    "type": "GENERIC",
-                    "status": "ERROR",
-                    "error": "tool call denied by pre-tool hook: Plan mode is on"
-                }),
-                json!({
-                    "source": "MODEL",
-                    "type": "PLANNER_RESPONSE",
-                    "content": "Dưới đây là kế hoạch chi tiết:\n\n1. Có cần deploy luôn không?\n\nBạn phản hồi xác nhận (hoặc góp ý chỉnh sửa kế hoạch) để mình bắt đầu triển khai ngay nhé."
-                }),
-            ],
-        );
-        let p_wait_pre = compute_next_state(
-            61,
-            "PreInvocation",
-            &json!({ "conversationId": cid_wait }),
-            None,
-            Some(&dir),
-            None,
-            100,
-        );
-        let p_wait_stop = compute_next_state(
-            61,
-            "Stop",
-            &json!({
-                "conversationId": cid_wait,
-                "transcriptPath": tr_wait.to_string_lossy(),
-                "terminationReason": "NO_TOOL_CALL"
-            }),
-            None,
-            Some(&dir),
-            Some(&p_wait_pre),
-            200,
-        );
-        assert_eq!(p_wait_stop.state, "waiting");
-        assert_eq!(p_wait_stop.waiting_kind.as_deref(), Some("plan"));
-        assert!(p_wait_stop.waiting_prompt.is_some());
-
-        // USER_CANCELED overrides transcript plan detection -> idle.
-        let p_cancel = compute_next_state(
-            61,
-            "Stop",
-            &json!({
-                "conversationId": cid_wait,
-                "transcriptPath": tr_wait.to_string_lossy(),
-                "terminationReason": "USER_CANCELED"
-            }),
-            None,
-            Some(&dir),
-            Some(&p_wait_pre),
-            220,
-        );
-        assert_eq!(p_cancel.state, "idle");
-
-        // 2. /plan turn WITH exit_plan_mode -> idle.
-        let cid_done = "plan-done-002";
-        let tr_done = write_transcript(
-            cid_done,
-            &[
-                json!({
-                    "source": "USER",
-                    "type": "USER_INPUT",
-                    "content": "<USER_REQUEST>\n/plan ok làm đi\n</USER_REQUEST>"
-                }),
-                json!({
-                    "source": "MODEL",
-                    "type": "PLANNER_RESPONSE",
-                    "tool_calls": [{ "name": "exit_plan_mode", "args": { "plan": "..." } }]
-                }),
-                json!({
-                    "source": "MODEL",
-                    "type": "GENERIC",
-                    "status": "DONE"
-                }),
-                json!({
-                    "source": "MODEL",
-                    "type": "PLANNER_RESPONSE",
-                    "content": "Đã hoàn tất triển khai và kiểm thử xanh toàn bộ. Bạn xác nhận có làm thêm phần khác không?"
-                }),
-            ],
-        );
-        let p_done_pre = compute_next_state(
-            62,
-            "PreInvocation",
-            &json!({ "conversationId": cid_done }),
-            None,
-            Some(&dir),
-            None,
-            100,
-        );
-        let p_done_stop = compute_next_state(
-            62,
-            "Stop",
-            &json!({
-                "conversationId": cid_done,
-                "transcriptPath": tr_done.to_string_lossy(),
-                "terminationReason": "NO_TOOL_CALL"
-            }),
-            None,
-            Some(&dir),
-            Some(&p_done_pre),
-            200,
-        );
-        assert_eq!(p_done_stop.state, "idle");
-
-        // 3. /plan turn that is a status report without questions/approval cue -> idle.
-        let cid_rep = "plan-rep-003";
-        let tr_rep = write_transcript(
-            cid_rep,
-            &[
-                json!({
-                    "source": "USER",
-                    "type": "USER_INPUT",
-                    "content": "<USER_REQUEST>\n/plan kiểm tra trạng thái deploy\n</USER_REQUEST>"
-                }),
-                json!({
-                    "source": "MODEL",
-                    "type": "PLANNER_RESPONSE",
-                    "content": "Tất cả dịch vụ đang chạy bình thường ở commit mới nhất.\n\nNếu còn repo khác cần kiểm tra thì bạn báo lại để mình xử lý tiếp nhé."
-                }),
-            ],
-        );
-        let p_rep_pre = compute_next_state(
-            63,
-            "PreInvocation",
-            &json!({ "conversationId": cid_rep }),
-            None,
-            Some(&dir),
-            None,
-            100,
-        );
-        let p_rep_stop = compute_next_state(
-            63,
-            "Stop",
-            &json!({
-                "conversationId": cid_rep,
-                "transcriptPath": tr_rep.to_string_lossy(),
-                "terminationReason": "NO_TOOL_CALL"
-            }),
-            None,
-            Some(&dir),
-            Some(&p_rep_pre),
-            200,
-        );
-        assert_eq!(p_rep_stop.state, "idle");
-
-        // 4. Succeeded write_file with RequestFeedback: true (outside plan mode deny) -> waiting (plan).
-        let cid_art = "plan-art-004";
-        let tr_art = write_transcript(
-            cid_art,
-            &[
-                json!({
-                    "source": "USER",
-                    "type": "USER_INPUT",
-                    "content": "<USER_REQUEST>\nCreate a detailed implementation plan\n</USER_REQUEST>"
-                }),
-                json!({
-                    "source": "MODEL",
-                    "type": "PLANNER_RESPONSE",
-                    "tool_calls": [
-                        {
-                            "name": "write_file",
-                            "args": {
-                                "Path": "implementation_plan.md",
-                                "ArtifactMetadata": {
-                                    "RequestFeedback": true,
-                                    "Summary": "Please review implementation_plan.md before proceeding"
-                                }
-                            }
-                        }
-                    ]
-                }),
-                json!({
-                    "source": "MODEL",
-                    "type": "GENERIC",
-                    "status": "DONE"
-                }),
-                json!({
-                    "source": "MODEL",
-                    "type": "PLANNER_RESPONSE",
-                    "content": "Đã ghi kế hoạch ra artifact."
-                }),
-            ],
-        );
-        let p_art_pre = compute_next_state(
-            64,
-            "PreInvocation",
-            &json!({ "conversationId": cid_art }),
-            None,
-            Some(&dir),
-            None,
-            100,
-        );
-        let p_art_stop = compute_next_state(
-            64,
-            "Stop",
-            &json!({
-                "conversationId": cid_art,
-                "transcriptPath": tr_art.to_string_lossy(),
-                "terminationReason": "NO_TOOL_CALL"
-            }),
-            None,
-            Some(&dir),
-            Some(&p_art_pre),
-            200,
-        );
-        assert_eq!(p_art_stop.state, "waiting");
-        assert_eq!(p_art_stop.waiting_kind.as_deref(), Some("plan"));
-        assert_eq!(
-            p_art_stop.waiting_prompt.as_deref(),
-            Some("Please review implementation_plan.md before proceeding")
-        );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

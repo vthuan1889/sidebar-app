@@ -1,5 +1,5 @@
 --!strict
--- 2-tier Antigravity CLI (agy) enrichment + plan_pending / waiting_preview sweeper
+-- 2-tier Antigravity CLI (agy) enrichment (title / conversation_id / working-idle)
 -- + shared pane/agent classification helpers (no circular module deps).
 
 local M = {}
@@ -8,7 +8,6 @@ local SIDEBAR_TITLE = "Kanban"
 local OVERVIEW_TITLE = "Tổng quan"
 local WAITING_TITLE = "Agent chờ"
 local EMPTY_TITLE = "Không có pane"
-local PLAN_SWEEP_MAX = 2
 local AGY_SCAN_MAX = 4
 local AGY_DB_MIN_INTERVAL_MS = 1800
 local ACP_UNKNOWN_RESCAN_MS = 10000
@@ -313,6 +312,8 @@ function M.resolve_pane_icon(
 	local kind = pinfo.kind or "terminal"
 	if kind == "file" then
 		return "file-code", nil
+	elseif kind == "files" then
+		return "folder-open", nil
 	elseif kind == "git" then
 		return "branch", nil
 	elseif kind == "browser" then
@@ -503,21 +504,12 @@ end
 -- ---------------------------------------------------------------------------
 type AgyState = "working" | "waiting" | "idle"
 
-type WaitingPreview = {
-	kind: string?,
-	prompt: string?,
-	options: { string }?,
-}
-
 type AgyPaneMeta = {
 	is_agy: boolean,
 	is_acp: boolean?,
 	conversation_id: string?,
 	title: string?,
 	state: AgyState?,
-	waiting_kind: string?,
-	waiting_prompt: string?,
-	waiting_options: { string }?,
 	source: string?,
 	updated_at: number,
 }
@@ -543,9 +535,6 @@ type AgyDbRow = {
 type AgyScreenInfo = {
 	is_agy: boolean,
 	screen_state: AgyState?,
-	waiting_kind: string?,
-	waiting_prompt: string?,
-	waiting_options: { string }?,
 	is_empty_welcome: boolean,
 	prompt_snippet: string?,
 	scanned_at: number,
@@ -574,9 +563,6 @@ local agy_debounce_timer: TimerHandle? = nil
 local agy_sessions_dir_ready = false
 local last_synced_agy_session: { [number]: string } = {}
 
-local plan_pending: { [number]: boolean } = {}
-local waiting_preview: { [number]: WaitingPreview } = {}
-local plan_cursor = 0
 local unloading = false
 local on_dirty_cb: ((WindowCx) -> ())? = nil
 
@@ -605,18 +591,6 @@ end
 
 function M.set_acp_title(pid: number, title: string)
 	acp_last_good_title[pid] = title
-end
-
-function M.is_plan_pending(pid: number): boolean
-	return plan_pending[pid] == true
-end
-
-function M.get_waiting_preview(pid: number): WaitingPreview?
-	return waiting_preview[pid]
-end
-
-function M.clear_waiting_preview(pid: number)
-	waiting_preview[pid] = nil
 end
 
 local function agy_app_data_dir(): string?
@@ -950,12 +924,6 @@ local function has_agy_footer_markers(line: string): boolean
 	)
 end
 
-local function has_agy_needs_you_footer(line: string): boolean
-	local lower = string.lower(line)
-	return string.match(lower, "%d+%s+needs%s+you") ~= nil
-		or (string.find(line, "\226\154\145", 1, true) ~= nil and string.find(lower, "needs you", 1, true) ~= nil)
-end
-
 local function is_agy_bg_task_line(line: string): boolean
 	local lower = string.lower(line)
 	if string.find(lower, "waiting for subagents", 1, true) ~= nil then
@@ -969,9 +937,6 @@ local function inspect_agy_screen(cx: WindowCx, pid: number): AgyScreenInfo
 	local out: AgyScreenInfo = {
 		is_agy = false,
 		screen_state = nil,
-		waiting_kind = nil,
-		waiting_prompt = nil,
-		waiting_options = nil,
 		is_empty_welcome = false,
 		prompt_snippet = nil,
 		scanned_at = tern.now(),
@@ -997,20 +962,13 @@ local function inspect_agy_screen(cx: WindowCx, pid: number): AgyScreenInfo
 		end
 	end
 
-	local footer_non_empty_idx: number? = nil
 	local bottom_start = math.max(1, #non_empty - 7)
 	for k = #non_empty, bottom_start, -1 do
 		local txt = non_empty[k].text
 		local has_markers = has_agy_footer_markers(txt)
-		if has_agy_needs_you_footer(txt) and (has_markers or out.is_agy) then
-			out.is_agy = true
-			out.screen_state = "waiting"
-			footer_non_empty_idx = k
-			break
-		elseif string.find(txt, "esc to cancel", 1, true) and has_markers then
+		if string.find(txt, "esc to cancel", 1, true) and has_markers then
 			out.is_agy = true
 			out.screen_state = "working"
-			footer_non_empty_idx = k
 			break
 		elseif string.find(txt, "? for shortcuts", 1, true) and has_markers then
 			out.is_agy = true
@@ -1022,124 +980,11 @@ local function inspect_agy_screen(cx: WindowCx, pid: number): AgyScreenInfo
 				end
 			end
 			out.screen_state = if bg_running then "working" else "idle"
-			footer_non_empty_idx = k
 			break
 		end
 	end
 	if not out.is_agy then
 		return out
-	end
-
-	local modal_end = if footer_non_empty_idx then (footer_non_empty_idx - 1) else #non_empty
-	local modal_start = math.max(1, modal_end - 26)
-	local q_hint_pos: number? = nil
-	local q_header_pos: number? = nil
-	local q_prompt: string? = nil
-
-	for k = modal_end, modal_start, -1 do
-		local txt = non_empty[k].text
-		local lower = string.lower(txt)
-		if not q_hint_pos and string.find(lower, "navigate", 1, true) and string.find(lower, "enter select", 1, true) then
-			q_hint_pos = k
-		end
-		local q_num, q_rest = string.match(txt, "^Question%s+(%d+/%d+):%s*(.+)$")
-		if q_num and q_rest and q_rest ~= "" then
-			q_header_pos = k
-			q_prompt = M.short_utf8("(" .. q_num .. ") " .. M.trim_text(q_rest), 260)
-			break
-		end
-		local q_single = string.match(txt, "^Question:%s*(.+)$")
-		if q_single and q_single ~= "" then
-			q_header_pos = k
-			q_prompt = M.short_utf8(M.trim_text(q_single), 260)
-			break
-		end
-	end
-
-	if q_header_pos ~= nil or q_hint_pos ~= nil then
-		out.screen_state = "waiting"
-		out.waiting_kind = "question"
-		out.waiting_prompt = q_prompt
-		local opt_start = if q_header_pos then (q_header_pos + 1) else math.max(modal_start, (q_hint_pos :: number) - 10)
-		local opt_end = if q_hint_pos then (q_hint_pos - 1) else modal_end
-		local opts: { string } = {}
-		for k = opt_start, opt_end do
-			local opt_body = string.match(non_empty[k].text, "^>?%s*%d+%.%s+(.+)$")
-			if opt_body then
-				local clean_opt = M.trim_text(opt_body)
-				local lower_opt = string.lower(clean_opt)
-				if clean_opt ~= "" and lower_opt ~= "write-in..." and lower_opt ~= "write-in…" then
-					table.insert(opts, M.short_utf8(clean_opt, 120))
-					if #opts >= 8 then
-						break
-					end
-				end
-			end
-		end
-		if #opts > 0 then
-			out.waiting_options = opts
-		end
-	else
-		local perm_start = math.max(1, modal_end - 17)
-		local has_allow = false
-		local has_deny = false
-		local has_perm_cue = false
-		local perm_opts: { string } = {}
-		local perm_prompt: string? = nil
-
-		for k = perm_start, modal_end do
-			local txt = non_empty[k].text
-			local lower = string.lower(txt)
-			if
-				string.find(lower, "allow once", 1, true)
-				or string.find(lower, "always allow", 1, true)
-				or string.find(lower, "allow for this session", 1, true)
-				or string.match(lower, "^>?%s*%d+%.%s*allow") ~= nil
-			then
-				has_allow = true
-			end
-			if
-				string.find(lower, "deny", 1, true)
-				or string.find(lower, "reject", 1, true)
-				or string.match(lower, "^>?%s*%d+%.%s*deny") ~= nil
-			then
-				has_deny = true
-			end
-			if
-				string.find(lower, "esc to deny", 1, true)
-				or string.find(lower, "esc deny", 1, true)
-				or string.find(lower, "allow / deny", 1, true)
-				or string.find(lower, "permission", 1, true)
-			then
-				has_perm_cue = true
-			end
-			local opt_body = string.match(txt, "^>?%s*%d+%.%s+(.+)$")
-			if opt_body then
-				local clean_opt = M.trim_text(opt_body)
-				if clean_opt ~= "" and #perm_opts < 8 then
-					table.insert(perm_opts, M.short_utf8(clean_opt, 120))
-				end
-			elseif
-				not perm_prompt
-				and not is_agy_chrome_line(txt)
-				and not string.find(lower, "enter select", 1, true)
-				and not string.find(lower, "navigate", 1, true)
-				and string.find(txt, "\226\148\128\226\148\128\226\148\128\226\148\128", 1, true) == nil
-			then
-				perm_prompt = M.short_utf8(txt, 260)
-			end
-		end
-
-		if (has_allow and has_deny) or (out.screen_state == "waiting" and (has_allow or has_perm_cue)) then
-			out.screen_state = "waiting"
-			out.waiting_kind = "permission"
-			out.waiting_prompt = perm_prompt
-			if #perm_opts > 0 then
-				out.waiting_options = perm_opts
-			end
-		elseif out.screen_state == "waiting" then
-			out.waiting_kind = "question"
-		end
 	end
 
 	local rule_indices: { number } = {}
@@ -1175,7 +1020,7 @@ local function inspect_agy_screen(cx: WindowCx, pid: number): AgyScreenInfo
 	end
 
 	out.prompt_snippet = prompt_line or body_snippet
-	if has_banner and not prompt_line and not body_snippet and out.screen_state ~= "waiting" then
+	if has_banner and not prompt_line and not body_snippet then
 		out.is_empty_welcome = true
 	end
 	return out
@@ -1495,40 +1340,6 @@ local function score_fts_match(snippet: string?, fts: AgyFtsEntry?): number
 	return hits
 end
 
-local function extract_hook_options(raw: any): { string }?
-	if type(raw) ~= "table" then
-		return nil
-	end
-	local out: { string } = {}
-	for _, item in ipairs(raw :: { any }) do
-		if type(item) == "string" then
-			local trimmed = M.trim_text(item)
-			if trimmed ~= "" then
-				table.insert(out, M.short_utf8(trimmed, 120))
-				if #out >= 8 then
-					break
-				end
-			end
-		end
-	end
-	return if #out == 0 then nil else out
-end
-
-local function options_equal(a: { string }?, b: { string }?): boolean
-	if a == nil and b == nil then
-		return true
-	end
-	if a == nil or b == nil or #a ~= #b then
-		return false
-	end
-	for i = 1, #a do
-		if a[i] ~= b[i] then
-			return false
-		end
-	end
-	return true
-end
-
 local function resolve_agy_cache_from_inputs(
 	live_panes: { [number]: PaneInfo },
 	host_kind_by_pane: { [number]: string },
@@ -1589,9 +1400,7 @@ local function resolve_agy_cache_from_inputs(
 		if is_agy and is_acp_pane then
 			local acp_st: AgyState = "idle"
 			local hook_st = if hook and type(hook.state) == "string" then hook.state else nil
-			if hook_st == "waiting" then
-				acp_st = "waiting"
-			elseif hook_st == "working" then
+			if hook_st == "working" then
 				acp_st = "working"
 			elseif na_active and na and na.state == "working" then
 				acp_st = "working"
@@ -1599,26 +1408,9 @@ local function resolve_agy_cache_from_inputs(
 				-- Hook Stop is authoritative; Tern's native agent state can stay waiting_input after agy finishes.
 				acp_st = "idle"
 			elseif hook == nil and scr and scr.screen_state ~= nil then
-				-- Without a hook file (remote hosts), the TUI footer/prompt shows real state while native state can stay waiting_input.
 				acp_st = scr.screen_state
 			elseif na_active and na and na.state == "waiting_input" then
 				acp_st = "waiting"
-			end
-			local acp_wkind: string? = nil
-			local acp_wprompt: string? = nil
-			local acp_woptions: { string }? = nil
-			if acp_st == "waiting" then
-				if hook and hook.state == "waiting" then
-					acp_wkind = if type(hook.waiting_kind) == "string" and hook.waiting_kind ~= "" then hook.waiting_kind else "question"
-					acp_wprompt = if type(hook.waiting_prompt) == "string" and hook.waiting_prompt ~= "" then hook.waiting_prompt else nil
-					acp_woptions = extract_hook_options(hook.waiting_options)
-				elseif scr and scr.screen_state == "waiting" then
-					acp_wkind = if type(scr.waiting_kind) == "string" and scr.waiting_kind ~= "" then scr.waiting_kind else "question"
-					acp_wprompt = if type(scr.waiting_prompt) == "string" and scr.waiting_prompt ~= "" then scr.waiting_prompt else nil
-					acp_woptions = scr.waiting_options
-				else
-					acp_wkind = "waiting_input"
-				end
 			end
 			local base_dir = path_basename(pinfo.cwd)
 			local fallback_dir = if base_dir then ("agy · " .. base_dir) else "Antigravity"
@@ -1649,9 +1441,6 @@ local function resolve_agy_cache_from_inputs(
 					conversation_id = matched_cid,
 					title = live_title,
 					state = acp_st,
-					waiting_kind = acp_wkind,
-					waiting_prompt = acp_wprompt,
-					waiting_options = acp_woptions,
 					source = "acp_osc",
 					updated_at = tern.now(),
 				}
@@ -1663,9 +1452,6 @@ local function resolve_agy_cache_from_inputs(
 					conversation_id = nil,
 					title = title,
 					state = acp_st,
-					waiting_kind = acp_wkind,
-					waiting_prompt = acp_wprompt,
-					waiting_options = acp_woptions,
 					source = "acp_remote",
 					updated_at = tern.now(),
 				}
@@ -1684,9 +1470,6 @@ local function resolve_agy_cache_from_inputs(
 					conversation_id = explicit_cid,
 					title = title,
 					state = acp_st,
-					waiting_kind = acp_wkind,
-					waiting_prompt = acp_wprompt,
-					waiting_options = acp_woptions,
 					source = "acp_cid",
 					updated_at = tern.now(),
 				}
@@ -1702,9 +1485,6 @@ local function resolve_agy_cache_from_inputs(
 					conversation_id = prev_cid,
 					title = acp_last_good_title[pid],
 					state = acp_st,
-					waiting_kind = acp_wkind,
-					waiting_prompt = acp_wprompt,
-					waiting_options = acp_woptions,
 					source = "acp_sticky",
 					updated_at = tern.now(),
 				}
@@ -1721,7 +1501,6 @@ local function resolve_agy_cache_from_inputs(
 						conversation_id = nil,
 						title = fallback_dir,
 						state = acp_st,
-						waiting_kind = nil,
 						source = "acp_welcome",
 						updated_at = tern.now(),
 					}
@@ -1738,18 +1517,12 @@ local function resolve_agy_cache_from_inputs(
 						screen = {
 							is_agy = true,
 							screen_state = acp_st,
-							waiting_kind = acp_wkind,
-							waiting_prompt = acp_wprompt,
-							waiting_options = acp_woptions,
 							is_empty_welcome = false,
 							prompt_snippet = (if surf then surf.prompt_snippet else nil) or clean_prompt_fallback(last_msg),
 							scanned_at = tern.now(),
 						},
 						is_acp = true,
 						acp_state = acp_st,
-						waiting_kind = acp_wkind,
-						waiting_prompt = acp_wprompt,
-						waiting_options = acp_woptions,
 					})
 				end
 			end
@@ -1764,9 +1537,6 @@ local function resolve_agy_cache_from_inputs(
 					conversation_id = nil,
 					title = title,
 					state = st,
-					waiting_kind = if st == "waiting" and scr then scr.waiting_kind else nil,
-					waiting_prompt = if st == "waiting" and scr then scr.waiting_prompt else nil,
-					waiting_options = if st == "waiting" and scr then scr.waiting_options else nil,
 					source = "remote",
 					updated_at = tern.now(),
 				}
@@ -1791,39 +1561,7 @@ local function resolve_agy_cache_from_inputs(
 
 				local hook_st = if type(hook.state) == "string" then hook.state else nil
 				local st: AgyState = "idle"
-				local wkind: string? = nil
-				local wprompt: string? = nil
-				local woptions: { string }? = nil
-				if scr and scr.screen_state == "waiting" then
-					st = "waiting"
-					if hook_st == "waiting" then
-						wkind = if type(hook.waiting_kind) == "string" and hook.waiting_kind ~= "" then hook.waiting_kind else (scr.waiting_kind or "question")
-						wprompt = if type(hook.waiting_prompt) == "string" and hook.waiting_prompt ~= "" then hook.waiting_prompt else scr.waiting_prompt
-						woptions = extract_hook_options(hook.waiting_options) or scr.waiting_options
-					else
-						wkind = scr.waiting_kind or "question"
-						wprompt = scr.waiting_prompt
-						woptions = scr.waiting_options
-					end
-				elseif hook_st == "waiting" then
-					local hwk = if type(hook.waiting_kind) == "string" and hook.waiting_kind ~= "" then hook.waiting_kind else "question"
-					local hook_updated = tonumber(hook.updated_ms) or 0
-					local age_ms = (os.time() * 1000) - hook_updated
-					local stale_interactive = (hwk == "question" or hwk == "permission")
-						and scr ~= nil
-						and scr.is_agy
-						and scr.screen_state == "idle"
-						and hook_updated > 0
-						and age_ms > 2000
-					if not stale_interactive then
-						st = "waiting"
-						wkind = hwk
-						if type(hook.waiting_prompt) == "string" and hook.waiting_prompt ~= "" then
-							wprompt = hook.waiting_prompt
-						end
-						woptions = extract_hook_options(hook.waiting_options)
-					end
-				elseif scr and scr.screen_state == "working" then
+				if scr and scr.screen_state == "working" then
 					st = "working"
 				elseif hook_st == "working" then
 					-- Hook state aggregates the root conversation and its background subagents;
@@ -1840,9 +1578,6 @@ local function resolve_agy_cache_from_inputs(
 					conversation_id = cid,
 					title = title,
 					state = st,
-					waiting_kind = wkind,
-					waiting_prompt = wprompt,
-					waiting_options = woptions,
 					source = "hook",
 					updated_at = tern.now(),
 				}
@@ -1855,9 +1590,6 @@ local function resolve_agy_cache_from_inputs(
 						conversation_id = nil,
 						title = if base_dir then ("agy · " .. base_dir) else "Antigravity CLI",
 						state = scr.screen_state or "idle",
-						waiting_kind = if scr.screen_state == "waiting" then scr.waiting_kind else nil,
-						waiting_prompt = if scr.screen_state == "waiting" then scr.waiting_prompt else nil,
-						waiting_options = if scr.screen_state == "waiting" then scr.waiting_options else nil,
 						source = "welcome",
 						updated_at = tern.now(),
 					}
@@ -1878,7 +1610,6 @@ local function resolve_agy_cache_from_inputs(
 					conversation_id = nil,
 					title = if base_dir then ("agy · " .. base_dir) else "Antigravity CLI",
 					state = if pinfo.busy == true then "working" else "idle",
-					waiting_kind = nil,
 					source = "cmd",
 					updated_at = tern.now(),
 				}
@@ -1952,9 +1683,6 @@ local function resolve_agy_cache_from_inputs(
 				conversation_id = cid,
 				title = title,
 				state = st,
-				waiting_kind = if st == "waiting" then (item.waiting_kind or item.screen.waiting_kind) else nil,
-				waiting_prompt = if st == "waiting" then (item.waiting_prompt or item.screen.waiting_prompt) else nil,
-				waiting_options = if st == "waiting" then (item.waiting_options or item.screen.waiting_options) else nil,
 				source = if acp_flag then (if cid then "acp_db" else "acp_surface") else (if cid then "db" else "screen"),
 				updated_at = tern.now(),
 			}
@@ -1971,9 +1699,6 @@ local function resolve_agy_cache_from_inputs(
 			or old.conversation_id ~= meta.conversation_id
 			or old.title ~= meta.title
 			or old.state ~= meta.state
-			or old.waiting_kind ~= meta.waiting_kind
-			or old.waiting_prompt ~= meta.waiting_prompt
-			or not options_equal(old.waiting_options, meta.waiting_options)
 		then
 			changed = true
 			break
@@ -2424,213 +2149,10 @@ function M.schedule_refresh(_cx: WindowCx?)
 	end)
 end
 
-local function waiting_preview_equal(a: WaitingPreview?, b: WaitingPreview?): boolean
-	if a == nil and b == nil then
-		return true
-	end
-	if a == nil or b == nil then
-		return false
-	end
-	return a.kind == b.kind and a.prompt == b.prompt and options_equal(a.options, b.options)
-end
-
-local function extract_tool_prompt_and_options(tool: { [string]: any }): (string?, { string }?)
-	local prompt: string? = nil
-	local opts: { string }? = nil
-	if type(tool.text) == "string" and M.trim_text(tool.text) ~= "" then
-		prompt = M.trim_text(tool.text)
-	end
-	if type(tool.metadata) == "table" then
-		local meta = tool.metadata :: { [string]: any }
-		if not prompt then
-			for _, k in ipairs({ "question", "prompt", "message", "title", "summary" }) do
-				if type(meta[k]) == "string" and M.trim_text(meta[k]) ~= "" then
-					prompt = M.trim_text(meta[k])
-					break
-				end
-			end
-		end
-		if type(meta.options) == "table" then
-			local raw_opts: { string } = {}
-			for _, item in ipairs(meta.options :: { any }) do
-				local label: string? = nil
-				if type(item) == "string" then
-					label = M.trim_text(item)
-				elseif type(item) == "table" then
-					local itbl = item :: { [string]: any }
-					local raw_l = itbl.label or itbl.text or itbl.title or itbl.name
-					if type(raw_l) == "string" then
-						label = M.trim_text(raw_l)
-					end
-				end
-				if label and label ~= "" then
-					table.insert(raw_opts, M.short_utf8(label, 120))
-					if #raw_opts >= 8 then
-						break
-					end
-				end
-			end
-			if #raw_opts > 0 then
-				opts = raw_opts
-			end
-		end
-	end
-	if not prompt and type(tool.target) == "string" and M.trim_text(tool.target) ~= "" then
-		prompt = M.trim_text(tool.target)
-	end
-	if prompt then
-		prompt = M.short_utf8(M.trim_text(string.gsub(prompt, "%s+", " ")), 260)
-	end
-	return prompt, opts
-end
-
-function M.refresh_plan_pending(cx: WindowCx)
-	local ok_a, alist = pcall(function()
-		return cx.agents:list()
-	end)
-	if not ok_a or type(alist) ~= "table" then
-		return
-	end
-	local cands: { number } = {}
-	local is_cand: { [number]: boolean } = {}
-	local agent_by_pane: { [number]: AgentBlock } = {}
-	for _, a in ipairs(alist) do
-		if (a.state == "idle" or a.state == "waiting_input") and type(a.pane) == "number" then
-			table.insert(cands, a.pane)
-			is_cand[a.pane] = true
-			agent_by_pane[a.pane] = a
-		end
-	end
-	local next_pending: { [number]: boolean } = {}
-	for pane, v in pairs(plan_pending) do
-		if is_cand[pane] then
-			next_pending[pane] = v
-		end
-	end
-	local next_preview: { [number]: WaitingPreview } = {}
-	for pane, v in pairs(waiting_preview) do
-		if is_cand[pane] then
-			next_preview[pane] = v
-		end
-	end
-	local n = #cands
-	local changed = false
-	for _ = 1, math.min(n, PLAN_SWEEP_MAX) do
-		plan_cursor = (plan_cursor % n) + 1
-		local pane = cands[plan_cursor]
-		local ok_t, msgs = pcall(function()
-			return cx.agents:transcript(pane, { last = 12 })
-		end)
-		if ok_t and type(msgs) == "table" then
-			next_pending[pane] = nil
-			next_preview[pane] = nil
-			local pending = false
-			local last_assistant_text: string? = nil
-			local tool_prompt: string? = nil
-			local tool_options: { string }? = nil
-			local checked_tools = false
-			for i = #msgs, 1, -1 do
-				local m = msgs[i]
-				if m.role == "user" then
-					break
-				end
-				if not last_assistant_text and type(m.text) == "string" and M.trim_text(m.text) ~= "" then
-					last_assistant_text = M.trim_text(m.text)
-				end
-				local proposals, others = 0, 0
-				for _, t in ipairs(m.tools or {}) do
-					local ttitle = if type(t.title) == "string" then string.lower(t.title) else ""
-					local tname = if type(t.name) == "string" then string.lower(t.name) else ""
-					local is_ask_tool = ttitle == "propose"
-						or string.find(ttitle, "ask", 1, true) ~= nil
-						or string.find(ttitle, "question", 1, true) ~= nil
-						or string.find(ttitle, "confirm", 1, true) ~= nil
-						or string.find(ttitle, "approve", 1, true) ~= nil
-						or string.find(tname, "ask", 1, true) ~= nil
-						or string.find(tname, "question", 1, true) ~= nil
-						or t.status == "pending"
-						or t.status == "waiting"
-					if is_ask_tool and not tool_prompt then
-						local tp, to = extract_tool_prompt_and_options(t)
-						if tp and tp ~= "" then
-							tool_prompt = tp
-						end
-						if to and #to > 0 then
-							tool_options = to
-						end
-					end
-					if t.title == "propose" and t.status == "done" then
-						proposals += 1
-					elseif t.title ~= nil then
-						others += 1
-					end
-				end
-				if not checked_tools and (proposals > 0 or others > 0) then
-					pending = (proposals > 0 and others == 0)
-					checked_tools = true
-				end
-			end
-			if pending then
-				next_pending[pane] = true
-			end
-			local ablk = agent_by_pane[pane]
-			if pending or (ablk ~= nil and ablk.state == "waiting_input") then
-				local ptext = tool_prompt
-				if not ptext and last_assistant_text then
-					ptext = M.short_utf8(M.trim_text(string.gsub(last_assistant_text, "%s+", " ")), 260)
-				elseif not ptext and ablk and type(ablk.last_message) == "string" and M.trim_text(ablk.last_message) ~= "" then
-					ptext = M.short_utf8(M.trim_text(string.gsub(ablk.last_message, "%s+", " ")), 260)
-				end
-				next_preview[pane] = {
-					kind = if pending then "plan" else "waiting_input",
-					prompt = ptext,
-					options = tool_options,
-				}
-			end
-		end
-	end
-	for k, v in pairs(next_pending) do
-		if plan_pending[k] ~= v then
-			changed = true
-			break
-		end
-	end
-	if not changed then
-		for k, v in pairs(plan_pending) do
-			if next_pending[k] ~= v then
-				changed = true
-				break
-			end
-		end
-	end
-	if not changed then
-		for k, v in pairs(next_preview) do
-			if not waiting_preview_equal(waiting_preview[k], v) then
-				changed = true
-				break
-			end
-		end
-	end
-	if not changed then
-		for k, v in pairs(waiting_preview) do
-			if not waiting_preview_equal(next_preview[k], v) then
-				changed = true
-				break
-			end
-		end
-	end
-	plan_pending = next_pending
-	waiting_preview = next_preview
-	if changed then
-		notify_dirty(cx)
-	end
-end
-
 function M.on_agent_exited(pid: number)
 	agy_pane_cache[pid] = nil
 	acp_surface_cache[pid] = nil
 	acp_last_good_title[pid] = nil
-	waiting_preview[pid] = nil
 end
 
 function M.on_pane_closed(pid: number)
@@ -2638,7 +2160,6 @@ function M.on_pane_closed(pid: number)
 	agy_screen_cache[pid] = nil
 	acp_surface_cache[pid] = nil
 	acp_last_good_title[pid] = nil
-	waiting_preview[pid] = nil
 	last_synced_agy_session[pid] = nil
 	pcall(tern.fs.remove, agy_hook_state_path(pid))
 end
@@ -2653,7 +2174,6 @@ function M.on_command_finished(pid: number): boolean
 		agy_screen_cache[pid] = nil
 		acp_surface_cache[pid] = nil
 		acp_last_good_title[pid] = nil
-		waiting_preview[pid] = nil
 		return true
 	end
 	return false
@@ -2661,7 +2181,6 @@ end
 
 function M.cleanup()
 	unloading = true
-	waiting_preview = {}
 	last_synced_agy_session = {}
 	if agy_debounce_timer then
 		agy_debounce_timer:cancel()

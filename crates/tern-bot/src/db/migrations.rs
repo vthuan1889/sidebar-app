@@ -501,5 +501,75 @@ pub fn apply_all(conn: &Connection) -> rusqlite::Result<()> {
             [now_unix_ms()],
         )?;
     }
+    if current < 9 {
+        let has_work_items: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='work_items'",
+            [],
+            |r| r.get(0),
+        )?;
+        if has_work_items > 0 {
+            conn.execute_batch(
+                "UPDATE work_items
+                 SET status = 'waiting',
+                     waiting_since = COALESCE(waiting_since, updated_at)
+                 WHERE status = 'needs_you';",
+            )?;
+        }
+        conn.execute(
+            "INSERT INTO schema_migrations(version, applied_at) VALUES (9, ?1)",
+            [now_unix_ms()],
+        )?;
+    }
+    if current < 10 {
+        let has_bots: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='bots'",
+            [],
+            |r| r.get(0),
+        )?;
+        if has_bots > 0 {
+            let mut has_col = false;
+            {
+                let mut stmt = conn.prepare("PRAGMA table_info(bots)")?;
+                let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
+                for c in cols.flatten() {
+                    if c == "working_dirs_json" {
+                        has_col = true;
+                        break;
+                    }
+                }
+            }
+            if !has_col {
+                conn.execute_batch("ALTER TABLE bots ADD COLUMN working_dirs_json TEXT;")?;
+            }
+            let rows: Vec<(String, String)> = {
+                let mut stmt = conn.prepare(
+                    "SELECT id, default_cwd FROM bots
+                     WHERE default_cwd IS NOT NULL AND TRIM(default_cwd) != ''
+                       AND working_dirs_json IS NULL",
+                )?;
+                let mapped = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+                let mut out = Vec::new();
+                for row in mapped {
+                    out.push(row?);
+                }
+                out
+            };
+            for (id, cwd) in rows {
+                let trimmed = cwd.trim();
+                if !trimmed.is_empty() {
+                    let encoded = serde_json::to_string(&vec![trimmed])
+                        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+                    conn.execute(
+                        "UPDATE bots SET working_dirs_json = ?1 WHERE id = ?2",
+                        rusqlite::params![encoded, id],
+                    )?;
+                }
+            }
+        }
+        conn.execute(
+            "INSERT INTO schema_migrations(version, applied_at) VALUES (10, ?1)",
+            [now_unix_ms()],
+        )?;
+    }
     Ok(())
 }

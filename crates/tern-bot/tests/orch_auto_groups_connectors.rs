@@ -19,7 +19,7 @@ use tern_bot::scheduler::execute_automation_now;
 use tern_bot::transport::HostTransport;
 use tern_bot::transport::ssh::SshStdioTransport;
 use tern_bot_proto::{
-    BotRole, CreateBotInput, FleetHost, FleetSnapshot, RpcRequest, WorkItemStatus,
+    BotRole, CreateBotInput, FleetHost, FleetSnapshot, RpcRequest,
 };
 
 fn temp_paths(tag: &str) -> Paths {
@@ -76,6 +76,7 @@ fn orch_dag_worktree_and_mailbox() {
         effort: None,
         role: Some(BotRole::Orchestrator),
         default_cwd: None,
+        working_dirs: Vec::new(),
     })
     .unwrap();
 
@@ -329,6 +330,7 @@ fn failed_worker_start_settles_dispatch_and_task() {
         effort: None,
         role: Some(BotRole::Orchestrator),
         default_cwd: None,
+        working_dirs: Vec::new(),
     })
     .unwrap();
     let run_id = eng
@@ -438,6 +440,7 @@ fn cron_scheduler_and_memory_upkeep() {
         effort: None,
         role: None,
         default_cwd: None,
+        working_dirs: Vec::new(),
     })
     .unwrap();
 
@@ -534,7 +537,7 @@ fn cron_scheduler_and_memory_upkeep() {
     let look_1 = execute_automation_now(&hub, &hub.scheduler_state, &look_auto).unwrap();
     assert!(look_1.starts_with("Look-Around:"));
     let look_2 = execute_automation_now(&hub, &hub.scheduler_state, &look_auto).unwrap();
-    assert_eq!(look_2, "NO_REPLY");
+    assert_eq!(look_2, "quiet");
 
     drop(hub);
     let _ = std::fs::remove_dir_all(&paths.root);
@@ -596,6 +599,7 @@ fn cross_host_bot_group_and_handoff_cap() {
             effort: None,
             role: Some(BotRole::Orchestrator),
             default_cwd: None,
+            working_dirs: Vec::new(),
         })
         .unwrap();
     hub.route_rpc(
@@ -675,6 +679,7 @@ fn webhook_hmac_replay_and_allowlist_redaction() {
             effort: None,
             role: None,
             default_cwd: None,
+            working_dirs: Vec::new(),
         })
         .unwrap();
 
@@ -748,24 +753,23 @@ fn webhook_hmac_replay_and_allowlist_redaction() {
     let (c_stale, _) = send_req(stale_ts, stale_sig, &body);
     assert_eq!(c_stale, 401);
 
-    // 3. Valid HMAC from unknown sender -> 202 pending_approval + NeedsYou item
+    // 3. Valid HMAC from unknown sender -> 202 pending_approval (no NeedsYou item created)
     let good_sig = sign_webhook_payload(secret, now_secs, &body).unwrap();
     let (c_pend, j_pend) = send_req(now_secs, good_sig, &body);
     assert_eq!(c_pend, 202);
     assert_eq!(j_pend["pending_approval"], json!(true));
-    let item_id = j_pend["needs_you_item_id"].as_i64().unwrap();
+    let member_id = j_pend["member_id"].as_str().unwrap().to_string();
 
     let items = eng.db.list_items(None, false).unwrap();
-    assert_eq!(items.len(), 1);
-    assert_eq!(items[0].status, WorkItemStatus::NeedsYou);
+    assert!(items.is_empty(), "pending member must not create NeedsYou work item");
 
-    // Approve member by answering the NeedsYou Work Item!
-    let ans = eng.handle_rpc(RpcRequest {
-        id: "ans1".into(),
-        method: "items.answer".into(),
-        params: json!({ "id": item_id, "text": "Cho phép", "actor": "owner" }),
+    // Approve member directly via members.set_allowed.
+    let approve = eng.handle_rpc(RpcRequest {
+        id: "allow1".into(),
+        method: "members.set_allowed".into(),
+        params: json!({ "id": member_id, "allowed": true }),
     });
-    assert!(ans.ok);
+    assert!(approve.ok, "{:?}", approve.error);
 
     // 4. Subsequent valid webhook from approved Alice -> 200 delivered!
     let now_secs2 = now_unix_ms().div_euclid(1000);
@@ -817,6 +821,7 @@ fn automation_update_and_remote_sync() {
             effort: None,
             role: Some(BotRole::Orchestrator),
             default_cwd: None,
+            working_dirs: Vec::new(),
         })
         .unwrap();
 
@@ -1044,6 +1049,7 @@ fn automation_exec_profiles_defaults_bot_override_and_report() {
             purpose: "test".into(),
             template: None,
             default_cwd: None,
+            working_dirs: Vec::new(),
         });
         assert!(bot.is_ok());
 
@@ -1165,6 +1171,7 @@ fn automation_new_chat_swarm_worker_inheritance_and_omp_overlay() {
             purpose: "Orchestrate checks".into(),
             template: None,
             default_cwd: Some(paths.root.to_string_lossy().to_string()),
+            working_dirs: Vec::new(),
         })
         .unwrap();
 

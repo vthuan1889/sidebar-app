@@ -24,7 +24,6 @@ local st: { [string]: any } = {
 	tab = "kanban",
 	kanban_att_open = false,
 	query = "",
-	reply_drafts = {} :: { [number]: string },
 	grp_drafts = {} :: { [string]: string },
 	col_resize = nil :: any,
 	split_bp = 7600,
@@ -68,13 +67,6 @@ local cb = {
 	start_col_resize = function(u: any, stage: string, start_x: number, start_w: number)
 		st.col_resize = { stage = stage, start_x = start_x, start_w = start_w, live_w = start_w }
 		draw(u)
-	end,
-	clear_reply = function(u: any, pid: number)
-		st.reply_drafts[pid] = ""
-		draw(u)
-	end,
-	set_reply_draft = function(_u: any, pid: number, txt: string)
-		st.reply_drafts[pid] = txt
 	end,
 	open_bot_detail = function(u: any, bref: string, detail_tab: string?)
 		st.tab = "bots"

@@ -128,6 +128,102 @@ pub fn local_host_name() -> String {
     "local".to_string()
 }
 
+pub fn user_home_dir() -> Option<PathBuf> {
+    std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+}
+
+fn is_win_drive_root(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 3
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && (b[2] == b'\\' || b[2] == b'/')
+}
+
+pub fn expand_tilde_and_clean_dir(raw: &str) -> Option<String> {
+    let mut s = raw.trim().trim_matches(|c| matches!(c, '"' | '\'' | '`')).trim();
+    if s.is_empty() {
+        return None;
+    }
+    let expanded: String = if s == "~" {
+        user_home_dir()?.to_string_lossy().to_string()
+    } else if let Some(rest) = s.strip_prefix("~/").or_else(|| s.strip_prefix("~\\")) {
+        let mut base = user_home_dir()?;
+        if !rest.is_empty() {
+            base = base.join(rest);
+        }
+        base.to_string_lossy().to_string()
+    } else {
+        s.to_string()
+    };
+    s = expanded.trim();
+    let mut cleaned = s.to_string();
+    while cleaned.len() > 1
+        && (cleaned.ends_with('/') || cleaned.ends_with('\\'))
+        && !is_win_drive_root(&cleaned)
+    {
+        cleaned.pop();
+    }
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
+pub fn dir_compare_key(path: &str) -> String {
+    let mut s = path.trim().to_string();
+    if let Some(rest) = s.strip_prefix("\\\\?\\") {
+        s = rest.to_string();
+    }
+    s = s.replace('\\', "/");
+    while s.len() > 1 && s.ends_with('/') {
+        let b = s.as_bytes();
+        if b.len() == 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'/' {
+            break;
+        }
+        s.pop();
+    }
+    let is_win_style = cfg!(windows) || {
+        let b = s.as_bytes();
+        b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+    };
+    if is_win_style {
+        s = s.to_ascii_lowercase();
+    }
+    s
+}
+
+pub const MAX_WORKING_DIRS: usize = 16;
+
+pub fn normalize_working_dirs(dirs: &[String], bot_home: &Path) -> Vec<String> {
+    let home_key = dir_compare_key(&bot_home.to_string_lossy());
+    let home_canon_key = fs::canonicalize(bot_home)
+        .ok()
+        .map(|p| dir_compare_key(&p.to_string_lossy()));
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for raw in dirs {
+        let Some(clean) = expand_tilde_and_clean_dir(raw) else {
+            continue;
+        };
+        let key = dir_compare_key(&clean);
+        if key == home_key || home_canon_key.as_deref() == Some(key.as_str()) {
+            continue;
+        }
+        if !seen.insert(key) {
+            continue;
+        }
+        out.push(clean);
+        if out.len() >= MAX_WORKING_DIRS {
+            break;
+        }
+    }
+    out
+}
+
 pub fn atomic_write_text(path: &Path, content: &str, private_mode: bool) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;

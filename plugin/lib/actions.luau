@@ -11,6 +11,7 @@ local M = {}
 local resurrect_inflight: { [string]: number } = {}
 local suppress_snapshot_depth = 0
 local unloading = false
+local open_files_inflight = false
 
 function M.set_unloading(v: boolean)
 	unloading = v
@@ -98,6 +99,14 @@ function M.run_in_session(cx: WindowCx, sess_id: number?, fn: (WindowCx) -> ())
 		pcall(function()
 			cx.sessions:switch(sess_id)
 		end)
+		if ok_ch and cur_host and cur_host.kind == "remote" then
+			tern.timer(30, function(scx: WindowCx?)
+				if scx and not unloading then
+					fn(scx)
+				end
+			end)
+			return
+		end
 	end
 	fn(cx)
 end
@@ -275,7 +284,16 @@ function M.run_on_host(
 	tern.timer(30, hop)
 end
 
-local function new_tab_cwd(cx: WindowCx, sess_id: number?): string?
+local function cwd_looks_like_bot_home(p: string?): boolean
+	if type(p) ~= "string" or p == "" then
+		return false
+	end
+	local norm = string.lower(string.gsub(p, "\\", "/"))
+	return string.find(norm, "/.tern-bots/", 1, true) ~= nil
+		or string.find(norm, "/.tern/bots/", 1, true) ~= nil
+end
+
+local function new_tab_cwd(cx: WindowCx, sess_id: number?, prefer_bot_home: boolean?): string?
 	local ok_p, plist = pcall(function()
 		return cx.session:panes()
 	end)
@@ -295,17 +313,26 @@ local function new_tab_cwd(cx: WindowCx, sess_id: number?): string?
 	end
 	local best: string? = nil
 	local best_rank = -2
+	local best_bot: string? = nil
+	local best_bot_rank = -2
 	for _, p in ipairs(plist) do
 		local k = p.kind
 		if (k == nil or k == "terminal" or k == "agent") and type(p.cwd) == "string" and p.cwd ~= "" then
 			if p.tab ~= nil and in_sess[p.tab] then
 				local r = if p.focused then math.huge else snapshot.get_focus_rank(p.pane)
+				if prefer_bot_home == true and cwd_looks_like_bot_home(p.cwd) and r > best_bot_rank then
+					best_bot = p.cwd
+					best_bot_rank = r
+				end
 				if r > best_rank then
 					best = p.cwd
 					best_rank = r
 				end
 			end
 		end
+	end
+	if prefer_bot_home == true and best_bot ~= nil then
+		return best_bot
 	end
 	return best
 end
@@ -749,12 +776,16 @@ function M.new_tab(cx: WindowCx, msg: { [string]: any }, on_done: (WindowCx) -> 
 	end
 
 	if live_exists then
-		local pre_cwd = agy.normalize_cwd_for_host(
+		local sname_low = if type(msg.session_name) == "string" then string.lower(msg.session_name) else ""
+		local is_bot_target = (msg.is_bot == true)
+			or string.sub(sname_low, 1, 4) == "bot:"
+			or string.sub(sname_low, 1, 6) == "ttbot:"
+		local explicit_cwd = agy.normalize_cwd_for_host(
 			if type(msg.cwd) == "string" and msg.cwd ~= "" then msg.cwd else nil,
 			live_host_kind
-		) or new_tab_cwd(cx, sid)
+		)
 		M.run_in_session(cx, sid, function(tcx: WindowCx)
-			local cwd = pre_cwd or new_tab_cwd(tcx, sid)
+			local cwd = explicit_cwd or new_tab_cwd(tcx, sid, is_bot_target)
 			pcall(function()
 				tcx.layout:new_tab({
 					command = launch_cmd,
@@ -977,57 +1008,286 @@ function M.close_pane(cx: WindowCx, pid: number, on_done: (WindowCx) -> ())
 	on_done(cx)
 end
 
-function M.quick_reply_pane(
-	cx: WindowCx,
-	pane_id: number,
-	session_id: number?,
-	text: string,
-	use_agent_ask: boolean?,
-	on_done: (WindowCx) -> ()
-)
-	local clean = agy.trim_text(text)
-	if pane_id <= 0 or clean == "" then
+local function dir_norm_key(p: string?): string
+	if type(p) ~= "string" then
+		return ""
+	end
+	local s = string.gsub(p, "\\", "/")
+	s = string.gsub(s, "/+$", "")
+	if s == "" then
+		s = "/"
+	end
+	return string.lower(s)
+end
+
+function M.open_files_dir(cx: WindowCx, msg: { [string]: any }, on_done: (WindowCx) -> ())
+	local raw_path = if type(msg.path) == "string" then string.gsub(msg.path, "^%s*(.-)%s*$", "%1") else ""
+	if raw_path == "" then
 		return
 	end
-	M.run_in_session(cx, session_id, function(tcx: WindowCx)
-		local sent = false
-		local should_ask = use_agent_ask == true
-		if not should_ask then
-			local ok_a, alist = pcall(function()
-				return tcx.agents:list()
+	local sess_id = tonumber(msg.session_id) or 0
+	local host_kind_hint = if type(msg.host_kind) == "string" then msg.host_kind else nil
+
+	local function open_files_block(
+		tcx: WindowCx,
+		raw_p: string,
+		host_kind: string,
+		target_sess_id: number?,
+		release_host_suppress: (() -> ())?
+	)
+		local p = agy.normalize_cwd_for_host(raw_p, host_kind) or raw_p
+		local want_key = dir_norm_key(p)
+
+		local ok_ps, plist = pcall(function()
+			return tcx.session:panes()
+		end)
+		local in_sess_tabs: { [number]: boolean }? = nil
+		if target_sess_id and target_sess_id > 0 then
+			local ok_t, tlist = pcall(function()
+				return tcx.session:tabs()
 			end)
-			if ok_a and type(alist) == "table" then
-				for _, a in ipairs(alist) do
-					if a.pane == pane_id and a.state ~= "exited" then
-						should_ask = true
-						break
+			if ok_t and type(tlist) == "table" then
+				in_sess_tabs = {}
+				for _, t in ipairs(tlist) do
+					if t.session == target_sess_id and type(t.id) == "number" then
+						in_sess_tabs[t.id] = true
 					end
 				end
 			end
 		end
-		if should_ask then
-			sent = pcall(function()
-				tcx.agents:ask(pane_id, clean)
-			end)
+
+		-- 1. Dedupe / focus existing native Files block for the same folder in this session.
+		if ok_ps and type(plist) == "table" then
+			for _, item in ipairs(plist) do
+				if item.kind == "files" and item.pane ~= nil and type(item.cwd) == "string" and item.cwd ~= "" then
+					local tab_ok = (in_sess_tabs == nil) or (type(item.tab) == "number" and in_sess_tabs[item.tab] == true)
+					if tab_ok and dir_norm_key(item.cwd) == want_key then
+						pcall(function()
+							tcx.layout:focus(item.pane)
+						end)
+						if release_host_suppress then
+							release_host_suppress()
+						end
+						on_done(tcx)
+						return
+					end
+				end
+			end
 		end
-		if not sent then
-			local flat = agy.trim_text(string.gsub(clean, "[\r\n]+", " "))
-			sent = pcall(function()
-				tcx:run(pane_id, flat .. "\r")
-			end)
+
+		-- 2. Locate current pane to split from (or anchor fast-path).
+		local orig: Pane? = nil
+		local orig_cwd = ""
+		if ok_ps and type(plist) == "table" then
+			local first_term: Pane? = nil
+			local first_term_cwd = ""
+			local first_any: Pane? = nil
+			local first_any_cwd = ""
+			for _, item in ipairs(plist) do
+				local icwd = if type(item.cwd) == "string" then item.cwd else ""
+				if item.focused == true and item.pane ~= nil then
+					orig = item.pane
+					orig_cwd = icwd
+					break
+				end
+				if (item.kind == nil or item.kind == "terminal" or item.kind == "agent") and not first_term and item.pane ~= nil then
+					first_term = item.pane
+					first_term_cwd = icwd
+				end
+				if not first_any and item.pane ~= nil then
+					first_any = item.pane
+					first_any_cwd = icwd
+				end
+			end
+			if not orig then
+				orig = first_term or first_any
+				orig_cwd = if first_term then first_term_cwd else first_any_cwd
+			end
 		end
-		if sent then
-			snapshot.ack_pane(pane_id)
+
+		-- 3. Fast-path: target matches orig's cwd -> open native Files block (Ctrl+Alt+Shift+X) directly.
+		if orig ~= nil and orig_cwd ~= "" and dir_norm_key(orig_cwd) == want_key then
 			pcall(function()
-				tcx:toast("success", "Đã gửi phản hồi", agy.short_utf8(clean, 80))
+				tcx.layout:focus(orig)
 			end)
-		else
-			pcall(function()
-				tcx:toast("error", "Không gửi được phản hồi", "Pane #" .. tostring(pane_id))
+			local ok_cmd, err_cmd = pcall(function()
+				tcx:command("new_files_block")
 			end)
+			if not ok_cmd then
+				pcall(function()
+					tcx:toast("error", "Không mở được Files block", tostring(err_cmd or p))
+				end)
+			end
+			if release_host_suppress then
+				release_host_suppress()
+			end
+			on_done(tcx)
+			return
 		end
-		on_done(tcx)
-	end)
+
+		-- 4. Ephemeral pane flow (different dir or host currently has 0 panes).
+		if open_files_inflight then
+			if release_host_suppress then
+				release_host_suppress()
+			end
+			return
+		end
+		open_files_inflight = true
+		local released = false
+		M.bump_suppress(1)
+		local function release_all()
+			if not released then
+				released = true
+				open_files_inflight = false
+				M.bump_suppress(-1)
+				if release_host_suppress then
+					release_host_suppress()
+				end
+			end
+		end
+		tern.timer(3500, function(_scx: WindowCx?)
+			release_all()
+		end)
+
+		local ok_sp, tmp = pcall(function()
+			if orig ~= nil then
+				return tcx.layout:split(orig, "right", { cwd = p }, { focus = true })
+			end
+			return tcx.layout:new_tab({ cwd = p }, { focus = true })
+		end)
+		if not ok_sp or tmp == nil then
+			release_all()
+			pcall(function()
+				tcx:toast("error", "Không mở được Files block", tostring(tmp or p))
+			end)
+			on_done(tcx)
+			return
+		end
+
+		local cwd_tries = 0
+		local function spawn_and_cleanup(fcx: WindowCx)
+			local before_set: { [any]: boolean } = {}
+			local ok_bp, bp_list = pcall(function()
+				return fcx.session:panes()
+			end)
+			if ok_bp and type(bp_list) == "table" then
+				for _, item in ipairs(bp_list) do
+					if item.pane ~= nil then
+						before_set[item.pane] = true
+					end
+				end
+			end
+			pcall(function()
+				fcx.layout:focus(tmp)
+			end)
+			local ok_cmd, err_cmd = pcall(function()
+				fcx:command("new_files_block")
+			end)
+			if not ok_cmd then
+				pcall(function()
+					fcx.layout:close(tmp)
+				end)
+				if orig ~= nil then
+					pcall(function()
+						fcx.layout:focus(orig)
+					end)
+				end
+				release_all()
+				pcall(function()
+					fcx:toast("error", "Không mở được Files block", tostring(err_cmd or p))
+				end)
+				on_done(fcx)
+				return
+			end
+
+			local find_tries = 0
+			local function wait_files_pane(wcx: WindowCx?)
+				if not wcx or unloading then
+					release_all()
+					return
+				end
+				find_tries += 1
+				local created_files_pane: Pane? = nil
+				local ok_wp, wp_list = pcall(function()
+					return wcx.session:panes()
+				end)
+				if ok_wp and type(wp_list) == "table" then
+					for _, item in ipairs(wp_list) do
+						if item.pane ~= nil and not before_set[item.pane] and item.kind == "files" then
+							created_files_pane = item.pane
+							break
+						end
+					end
+				end
+				if created_files_pane ~= nil or find_tries >= 20 then
+					pcall(function()
+						wcx.layout:close(tmp)
+					end)
+					if created_files_pane ~= nil then
+						pcall(function()
+							wcx.layout:focus(created_files_pane)
+						end)
+					elseif orig ~= nil then
+						pcall(function()
+							wcx.layout:focus(orig)
+						end)
+					end
+					release_all()
+					on_done(wcx)
+				else
+					tern.timer(40, wait_files_pane)
+				end
+			end
+			tern.timer(40, wait_files_pane)
+		end
+
+		local function poll_cwd(pcx: WindowCx?)
+			if not pcx or unloading then
+				release_all()
+				return
+			end
+			cwd_tries += 1
+			local matched = false
+			local non_empty = false
+			local ok_p2, plist2 = pcall(function()
+				return pcx.session:panes()
+			end)
+			if ok_p2 and type(plist2) == "table" then
+				for _, item in ipairs(plist2) do
+					if item.pane == tmp and type(item.cwd) == "string" and item.cwd ~= "" then
+						non_empty = true
+						if dir_norm_key(item.cwd) == want_key then
+							matched = true
+						end
+						break
+					end
+				end
+			end
+			if matched or (cwd_tries >= 12 and non_empty) or cwd_tries >= 20 then
+				spawn_and_cleanup(pcx)
+			else
+				tern.timer(40, poll_cwd)
+			end
+		end
+		tern.timer(40, poll_cwd)
+	end
+
+	if sess_id > 0 then
+		M.run_in_session(cx, sess_id, function(tcx: WindowCx)
+			local ok_ch, cur_h = pcall(function()
+				return tcx.hosts:current()
+			end)
+			local hkind = if ok_ch and cur_h and type(cur_h.kind) == "string"
+				then cur_h.kind
+				else (host_kind_hint or "remote")
+			open_files_block(tcx, raw_path, hkind, sess_id, nil)
+		end)
+	else
+		local want_host = if type(msg.host_name) == "string" and msg.host_name ~= "" then msg.host_name else "local"
+		M.run_on_host(cx, want_host, function(tcx: WindowCx, info: HostSwitchInfo)
+			open_files_block(tcx, raw_path, info.target_kind, nil, info.release_suppress)
+		end)
+	end
 end
 
 return M

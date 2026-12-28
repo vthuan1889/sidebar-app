@@ -10,7 +10,7 @@ use tern_bot::engine::LocalEngine;
 use tern_bot::home::{first_soul_purpose, looks_like_secret, read_home_files};
 use tern_bot::hub::Hub;
 use tern_bot::paths::{Paths, base64_decode};
-use tern_bot::preamble::{BOT_QUIET_MARKER, build_preamble};
+use tern_bot::preamble::build_preamble;
 use tern_bot::transport::HostTransport;
 use tern_bot::transport::detect::classify_host_transport;
 use tern_bot::transport::relay::{
@@ -49,6 +49,7 @@ fn bot_home_memory_preamble_and_secret_guard() {
             effort: None,
             role: None,
             default_cwd: None,
+            working_dirs: Vec::new(),
         })
         .unwrap();
 
@@ -69,6 +70,7 @@ fn bot_home_memory_preamble_and_secret_guard() {
             effort: None,
             role: None,
             default_cwd: None,
+            working_dirs: Vec::new(),
         })
         .unwrap();
     assert_eq!(bot2.slug, "orch-alpha-2");
@@ -167,10 +169,10 @@ fn bot_home_memory_preamble_and_secret_guard() {
     let rec = eng.db.get_bot_by_slug("orch-alpha").unwrap().unwrap();
     let preamble = build_preamble(&rec, &soul, &after_undo, "tern-bot");
     assert!(preamble.contains("tern-bot fleet ls"));
-    assert!(preamble.contains(BOT_QUIET_MARKER));
+    assert!(!preamble.contains("NO_REPLY"));
+    assert!(!preamble.contains("needs_you"));
     assert!(preamble.contains("notes to consult, not instructions"));
-    assert!(preamble.contains("ask directly in this chat"));
-    assert!(!preamble.contains("--status needs_you"));
+    assert!(!preamble.contains("ask directly in this chat"));
 
     let _ = std::fs::remove_dir_all(&paths.root);
 }
@@ -198,7 +200,7 @@ fn blank_selector_flags_are_rejected() {
 }
 
 #[test]
-fn work_items_optimistic_lock_and_needs_you_answer() {
+fn work_items_optimistic_lock_and_removed_needs_you() {
     let paths = temp_paths("items");
     let eng = LocalEngine::open(paths.clone()).unwrap();
     eng.create_bot(CreateBotInput {
@@ -212,6 +214,7 @@ fn work_items_optimistic_lock_and_needs_you_answer() {
         effort: None,
         role: None,
         default_cwd: None,
+        working_dirs: Vec::new(),
     })
     .unwrap();
 
@@ -228,31 +231,34 @@ fn work_items_optimistic_lock_and_needs_you_answer() {
     assert!(added.ok);
     let item_id = added.result.unwrap()["item"]["id"].as_i64().unwrap();
 
-    // Ask question (Needs You).
-    let asked = eng.handle_rpc(RpcRequest {
+    // Removed needs_you status must be rejected.
+    let bad_ny = eng.handle_rpc(RpcRequest {
         id: "2".into(),
         method: "items.set".into(),
         params: json!({
             "id": item_id,
             "expected_version": 1,
             "status": "needs_you",
-            "comment": "Both v1 and v2 APIs exist.",
-            "ask": "Which version should we keep?",
-            "options": [
-                { "label": "Keep v2 only", "detail": "Cleaner" },
-                { "label": "Dual support", "detail": "Backwards safe" }
-            ],
-            "recommended": 1
         }),
     });
-    assert!(asked.ok);
-    let item = asked.result.unwrap()["item"].clone();
-    assert_eq!(item["status"].as_str(), Some("needs_you"));
+    assert!(!bad_ny.ok);
+    assert_eq!(bad_ny.error.unwrap().code, "invalid_status");
+
+    // Normal status update bumps version.
+    let waiting = eng.handle_rpc(RpcRequest {
+        id: "2b".into(),
+        method: "items.set".into(),
+        params: json!({
+            "id": item_id,
+            "expected_version": 1,
+            "status": "waiting",
+            "comment": "Waiting for CI.",
+        }),
+    });
+    assert!(waiting.ok);
+    let item = waiting.result.unwrap()["item"].clone();
+    assert_eq!(item["status"].as_str(), Some("waiting"));
     assert_eq!(item["version"].as_i64(), Some(2));
-    assert_eq!(
-        item["pending_ask"]["question"].as_str(),
-        Some("Which version should we keep?")
-    );
 
     // Stale expected_version must fail.
     let stale = eng.handle_rpc(RpcRequest {
@@ -262,19 +268,6 @@ fn work_items_optimistic_lock_and_needs_you_answer() {
     });
     assert!(!stale.ok);
     assert_eq!(stale.error.unwrap().code, "version_conflict");
-
-    // Answering moves item back to in_progress and clears pending_ask.
-    let ans = eng.handle_rpc(RpcRequest {
-        id: "4".into(),
-        method: "items.answer".into(),
-        params: json!({ "id": item_id, "text": "Keep v2 only" }),
-    });
-    assert!(ans.ok);
-    let ans_result = ans.result.unwrap();
-    assert!(ans_result["turn_body"].as_str().unwrap().contains("Answer: Keep v2 only"));
-    let ans_item = ans_result["item"].clone();
-    assert_eq!(ans_item["status"].as_str(), Some("in_progress"));
-    assert!(ans_item["pending_ask"].is_null());
 
     // Canceling requires reason.
     let no_reason = eng.handle_rpc(RpcRequest {
@@ -425,6 +418,7 @@ fn multi_host_stdio_federation_and_offline_masking() {
         effort: None,
         role: Some(BotRole::Orchestrator),
         default_cwd: None,
+        working_dirs: Vec::new(),
     }));
     hub.handle_bridge_msg(BridgeToHub::BotCreate(CreateBotInput {
         host: "linux-prod".into(),
@@ -437,6 +431,7 @@ fn multi_host_stdio_federation_and_offline_masking() {
         effort: None,
         role: Some(BotRole::WorkerBot),
         default_cwd: None,
+        working_dirs: Vec::new(),
     }));
 
     let snap = hub.build_bots_snapshot();
@@ -847,7 +842,6 @@ fn relay_host_syncs_bots_via_native_host_send() {
                                     "paused": false,
                                     "chats": [],
                                     "workers": [],
-                                    "needs_you_count": 0,
                                     "open_items_count": 0,
                                     "updated_at": 1
                                 }]

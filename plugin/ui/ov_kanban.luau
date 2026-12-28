@@ -22,6 +22,35 @@ local function render_card(kit: any, scope: any, list_node: any, sess: any)
 	})
 
 	local head_key = card.key .. "/h"
+	local bot_ref = if sess.is_bot == true and type(sess.bot_ref) == "string" then sess.bot_ref else ""
+	local effective_cwd = if sess.is_bot == true
+			and type(sess.bot_home_dir) == "string"
+			and sess.bot_home_dir ~= ""
+		then sess.bot_home_dir
+		else sess.last_cwd
+	local function launch_ov_agent(u: any, agent_name: string)
+		if sess.is_bot == true and bot_ref ~= "" then
+			shared.send(u, "bot_open_chat", {
+				bot_ref = bot_ref,
+				new_chat = (sess.dormant ~= true),
+				agent = agent_name,
+				close_overview = true,
+			})
+		else
+			shared.send(u, "new_tab", {
+				host_id = sess.host_id,
+				session_id = sess.id,
+				host_name = sess.host_name,
+				session_name = sess.name,
+				cwd = effective_cwd,
+				is_bot = sess.is_bot == true,
+				bot_ref = bot_ref,
+				omp = (agent_name == "omp"),
+				agy = (agent_name == "agy"),
+				close_overview = true,
+			})
+		end
+	end
 	local head = kit.el(card, "h", "div", {
 		class = "ov-card-h",
 		on = {
@@ -32,7 +61,9 @@ local function render_card(kit: any, scope: any, list_node: any, sess: any)
 						session_id = 0,
 						host_name = sess.host_name,
 						session_name = sess.name,
-						cwd = sess.last_cwd,
+						cwd = effective_cwd,
+						is_bot = sess.is_bot == true,
+						bot_ref = bot_ref,
 						omp = false,
 						close_overview = true,
 					})
@@ -61,16 +92,16 @@ local function render_card(kit: any, scope: any, list_node: any, sess: any)
 				local id = ev.value
 				if id == "focus" then
 					if sess.dormant then
-						shared.send(u, "new_tab", { host_id = 0, session_id = 0, host_name = sess.host_name, session_name = sess.name, cwd = sess.last_cwd, omp = false, close_overview = true })
+						shared.send(u, "new_tab", { host_id = 0, session_id = 0, host_name = sess.host_name, session_name = sess.name, cwd = effective_cwd, is_bot = sess.is_bot == true, bot_ref = bot_ref, omp = false, close_overview = true })
 					else
 						shared.send(u, "focus_session", { session_id = sess.id, close_overview = true })
 					end
 				elseif id == "new_tab" then
-					shared.send(u, "new_tab", { host_id = sess.host_id, session_id = sess.id, host_name = sess.host_name, session_name = sess.name, cwd = sess.last_cwd, omp = false, close_overview = true })
+					shared.send(u, "new_tab", { host_id = sess.host_id, session_id = sess.id, host_name = sess.host_name, session_name = sess.name, cwd = effective_cwd, is_bot = sess.is_bot == true, bot_ref = bot_ref, omp = false, close_overview = true })
 				elseif id == "new_omp" then
-					shared.send(u, "new_tab", { host_id = sess.host_id, session_id = sess.id, host_name = sess.host_name, session_name = sess.name, cwd = sess.last_cwd, omp = true, close_overview = true })
+					launch_ov_agent(u, "omp")
 				elseif id == "new_agy" then
-					shared.send(u, "new_tab", { host_id = sess.host_id, session_id = sess.id, host_name = sess.host_name, session_name = sess.name, cwd = sess.last_cwd, agy = true, close_overview = true })
+					launch_ov_agent(u, "agy")
 				elseif string.sub(id, 1, 5) == "move:" then
 					shared.send(u, "move_session", { skey = skey, stage = string.sub(id, 6) })
 				elseif id == "rename" then

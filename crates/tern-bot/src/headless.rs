@@ -1879,6 +1879,7 @@ mod tests {
                 effort: None,
                 role: Some(BotRole::WorkerBot),
                 default_cwd: None,
+                working_dirs: Vec::new(),
             })
             .unwrap();
         let chat = eng
@@ -2001,6 +2002,7 @@ mod tests {
             purpose: "test".into(),
             paused: false,
             default_cwd: None,
+            working_dirs: Vec::new(),
             avatar_color: "#58a6ff".into(),
             home_chat_id: None,
             created_at: 1000,
@@ -2012,7 +2014,7 @@ mod tests {
             .unwrap();
         {
             let conn = db.conn();
-            conn.execute("DELETE FROM schema_migrations WHERE version = 8", []).unwrap();
+            conn.execute("DELETE FROM schema_migrations WHERE version >= 8", []).unwrap();
             conn.execute("UPDATE bot_chats SET last_headless_at = NULL, last_headless_status = NULL WHERE id = ?1", [&th.id]).unwrap();
             crate::db::migrations::apply_all(&conn).unwrap();
         }
@@ -2037,6 +2039,7 @@ mod tests {
                 effort: None,
                 role: Some(BotRole::WorkerBot),
                 default_cwd: None,
+                working_dirs: Vec::new(),
             })
             .unwrap();
         let bot_home = eng.paths.bot_home(&bot.slug);
@@ -2111,6 +2114,7 @@ mod tests {
                 effort: None,
                 role: Some(BotRole::WorkerBot),
                 default_cwd: None,
+                working_dirs: Vec::new(),
             })
             .unwrap();
         let bot_home = eng.paths.bot_home(&bot.slug);
@@ -2192,6 +2196,7 @@ mod tests {
                 effort: None,
                 role: Some(BotRole::WorkerBot),
                 default_cwd: None,
+                working_dirs: Vec::new(),
             })
             .unwrap();
         let bot_home = eng.paths.bot_home(&bot.slug);
@@ -2264,6 +2269,7 @@ mod tests {
                 effort: None,
                 role: Some(BotRole::WorkerBot),
                 default_cwd: None,
+                working_dirs: Vec::new(),
             })
             .unwrap();
         let bot_home = eng.paths.bot_home(&bot.slug);
@@ -2313,6 +2319,7 @@ mod tests {
                 effort: None,
                 role: Some(BotRole::WorkerBot),
                 default_cwd: None,
+                working_dirs: Vec::new(),
             })
             .unwrap();
         let bot_home = eng.paths.bot_home(&bot.slug);

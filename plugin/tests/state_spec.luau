@@ -133,7 +133,7 @@ state.reset_for_test()
 local snap_bot = {
 	sessions = {
 		{ id = 1, name = "dev", host_name = "local", host_kind = "local", status = "none", tabs = { { id = 1, pos = 1, title = "omp", has_agent = true, panes = { { id = 11, is_agent = true, status = "working" } } } } },
-		{ id = 2, name = "bot:coder", host_name = "local", host_kind = "local", status = "none", tabs = { { id = 2, pos = 1, title = "omp", has_agent = true, panes = { { id = 22, is_agent = true, status = "waiting", waiting_kind = "plan", plan_pending = true } } } } },
+		{ id = 2, name = "bot:coder", host_name = "local", host_kind = "local", status = "none", tabs = { { id = 2, pos = 1, title = "omp", has_agent = true, panes = { { id = 22, is_agent = true, status = "waiting" } } } } },
 	},
 }
 state.persisted.bot_session_mode = "grouped"
@@ -176,7 +176,7 @@ check(dc.total == 4 and dc.running == 1 and dc.waiting == 1 and dc.done == 2 and
 
 -- 5. Attention prioritization
 local att = state.collect_attention(snap_bot, nil)
-check(#att.waiting == 1 and att.waiting[1].is_plan == true, "collect_attention flags waiting plan pane")
+check(#att.waiting == 1 and att.waiting[1].detail == "đang chờ", "collect_attention flags passive waiting pane")
 
 -- 6. Bots state persistence, live session enrichment & 3-column partitioning + bots.attention
 state.reset_for_test()
@@ -207,7 +207,7 @@ local live_snap_bots = {
 					active = false,
 					status = "waiting",
 					panes = {
-						{ id = 1001, is_agent = true, status = "waiting", waiting_kind = "plan", plan_pending = true, focused = false },
+						{ id = 1001, is_agent = true, status = "waiting", focused = false },
 					},
 				},
 			},
@@ -284,7 +284,6 @@ local live_snap_bots = {
 
 local bots_fixture = {
 	daemon_connected = true,
-	needs_you_total = 1,
 	active_workers_total = 0,
 	hosts = {
 		{ host_name = "TT-PC-2", host_kind = "local", transport = "local", online = true, enabled = true, install_state = "ready" },
@@ -293,13 +292,13 @@ local bots_fixture = {
 	bots = {
 		{
 			id = "b1", slug = "reviewer", name = "Reviewer", host_name = "TT-PC-2", agent = "agy",
-			status = "idle", paused = false, needs_you_count = 0, updated_at = 100,
+			status = "idle", paused = false, updated_at = 100,
 			chats = { { id = "c1", title = "Review PR", tern_session_name = "bot:reviewer", tern_pane_id = 1001, updated_at = 100 } },
 			workers = {},
 		},
 		{
 			id = "b2", slug = "orch", name = "Orch", host_name = "TT-PC-2", agent = "omp", role = "orchestrator",
-			status = "working", paused = false, needs_you_count = 0, updated_at = 200,
+			status = "working", paused = false, updated_at = 200,
 			chats = { { id = "c2", title = "New Task Chat", tern_session_name = "bot:orch", tern_pane_id = 2001, updated_at = 200 } },
 			workers = {
 				{ dispatch_id = "d1", task_id = "t1", title = "Running Task", host_name = "TT-PC-2", agent = "omp", status = "running", started_at = 190 },
@@ -308,24 +307,24 @@ local bots_fixture = {
 		},
 		{
 			id = "b3", slug = "ops", name = "Ops", host_name = "TT-PC-2", agent = "omp",
-			status = "idle", paused = false, needs_you_count = 0, updated_at = 150,
+			status = "idle", paused = false, updated_at = 150,
 			chats = { { id = "c3", title = "Ops Chat", tern_session_name = "bot:ops", tern_pane_id = 3001, updated_at = 150 } },
 			workers = {},
 		},
 		{
 			id = "b4", slug = "empty-shell", name = "Empty Shell", host_name = "TT-PC-2", agent = "omp",
-			status = "idle", paused = false, needs_you_count = 0, updated_at = 120,
+			status = "idle", paused = false, updated_at = 120,
 			chats = { { id = "c4", title = "Old Chat", tern_session_name = "bot:empty-shell", updated_at = 120 } },
 			workers = {},
 		},
 		{
 			id = "b5", slug = "paused-bot", name = "Paused Bot", host_name = "TT-PC-2", agent = "omp",
-			status = "paused", paused = true, needs_you_count = 0, updated_at = 90,
+			status = "paused", paused = true, updated_at = 90,
 			chats = {}, workers = {},
 		},
 		{
 			id = "b6", slug = "gpu-trainer", name = "GPU Trainer", host_name = "gpu-box", agent = "omp",
-			status = "offline", paused = false, needs_you_count = 0, updated_at = 80,
+			status = "offline", paused = false, updated_at = 80,
 			chats = {}, workers = {},
 		},
 	},
@@ -343,7 +342,7 @@ check(#bm.status_groups[1].bots[1].active_workers == 1 and bm.status_groups[1].b
 check(#bm.status_groups[1].bots[1].workers == 2, "workers retains full list for Command Center")
 check(bm.status_groups[2].id == "active" and bm.status_groups[2].count == 2, "active column has Reviewer and Ops")
 local rev_bot = bm.status_groups[2].bots[1]
-check(rev_bot.slug == "reviewer" and rev_bot.status_col == "active" and rev_bot.live_state == "active" and rev_bot.has_needs_you == true and rev_bot.waiting_badge_count == 1 and rev_bot.waiting_kind == "plan" and rev_bot.has_active_work == true, "waiting plan stays in active column with has_needs_you=true")
+check(rev_bot.slug == "reviewer" and rev_bot.status_col == "active" and rev_bot.live_state == "active" and rev_bot.has_waiting == true and rev_bot.waiting_badge_count == 1 and rev_bot.has_active_work == true, "waiting pane stays in active column with has_waiting=true")
 local ops_bot = bm.status_groups[2].bots[2]
 check(ops_bot.live_tabs[1].title == "Ops Custom Name" and ops_bot.live_tabs[1].name == "Ops Custom Name", "user tab name always wins")
 check(ops_bot.live_state == "active" and ops_bot.has_active_work == false, "idle live bot has_active_work=false")
@@ -352,9 +351,9 @@ check(bm.status_groups[3].bots[1].slug == "empty-shell" and bm.status_groups[3].
 check(bm.status_groups[3].bots[2].slug == "gpu-trainer" and bm.status_groups[3].bots[2].live_state == "offline", "offline sorts last in standby")
 check(bm.status_groups[4].id == "paused" and bm.status_groups[4].count == 1, "paused column has Paused Bot")
 check(bm.status_groups[4].bots[1].slug == "paused-bot" and bm.status_groups[4].bots[1].status_col == "paused" and bm.status_groups[4].bots[1].live_state == "paused", "paused bot is split into its own column")
-check(#bm.attention.waiting == 1 and bm.attention.waiting[1].session_name == "Reviewer" and bm.attention.waiting[1].tab_title == "Review PR" and bm.attention.waiting[1].session_id == 10 and bm.attention.waiting[1].tab_id == 100 and bm.attention.waiting[1].pane_id == 1001 and bm.attention.waiting[1].is_plan == true, "bots.attention.waiting points directly to Reviewer waiting tab/pane")
+check(#bm.attention.waiting == 1 and bm.attention.waiting[1].session_name == "Reviewer" and bm.attention.waiting[1].tab_title == "Review PR" and bm.attention.waiting[1].session_id == 10 and bm.attention.waiting[1].tab_id == 100 and bm.attention.waiting[1].pane_id == 1001 and bm.attention.waiting[1].detail == "đang chờ", "bots.attention.waiting points directly to Reviewer waiting tab/pane")
 check(#bm.attention.unread == 1 and bm.attention.unread[1].session_name == "Orch" and bm.attention.unread[1].tab_title == "Second Tab" and bm.attention.unread[1].session_id == 20 and bm.attention.unread[1].tab_id == 202 and bm.attention.unread[1].pane_id == 2003, "bots.attention.unread points directly to Orch unread tab/pane")
-check(bm.needs_you_bots == 1 and sb_model.bots_summary.needs_you == 1, "needs_you_bots and bots_summary.needs_you match waiting alerts")
+check(bm.waiting_bots == 1 and sb_model.bots_summary.waiting == 1, "waiting_bots and bots_summary.waiting match waiting alerts")
 check(bm.live_sessions_total == 3, "live_sessions_total counts 3 live bots")
 check(sb_model.bots_summary.working_bots == 1 and sb_model.bots_summary.live_sessions == 3, "bots_summary matches live counts")
 
@@ -389,7 +388,7 @@ check(state.persisted.bot_order["TT-PC-2/ops-b"] == 1 and state.persisted.bot_or
 local om2 = state.build_sidebar_model(order_snap, order_bots)
 check(om2.bots.status_groups[2].bots[1].slug == "ops-b" and om2.bots.status_groups[2].bots[2].slug == "ops-a", "manual reorder_bot updates rendered order")
 
--- 8. Passive attention sync: live waiting panes deduplicate, DB needs_you items stay ignored
+-- 8. Passive Tern-native attention: only live waiting panes in Tern snapshot count
 state.reset_for_test()
 local sync_snap = {
 	focused_session = 100,
@@ -413,7 +412,7 @@ local sync_snap = {
 					active = true,
 					status = "waiting",
 					panes = {
-						{ id = 10001, is_agent = true, status = "waiting", waiting_kind = "waiting_input", waiting_prompt = "Focused question?", focused = true },
+						{ id = 10001, is_agent = true, status = "waiting", focused = true },
 					},
 				},
 				{
@@ -423,7 +422,7 @@ local sync_snap = {
 					active = false,
 					status = "waiting",
 					panes = {
-						{ id = 10002, is_agent = true, status = "waiting", waiting_kind = "permission", waiting_prompt = "Allow bash?", waiting_options = { "Yes", "No" }, focused = false },
+						{ id = 10002, is_agent = true, status = "waiting", focused = false },
 					},
 				},
 			},
@@ -443,7 +442,7 @@ local sync_snap = {
 					active = false,
 					status = "waiting",
 					panes = {
-						{ id = 20001, is_agent = true, status = "waiting", waiting_kind = "waiting_input", waiting_prompt = "Regular wait?", focused = false },
+						{ id = 20001, is_agent = true, status = "waiting", focused = false },
 					},
 				},
 			},
@@ -452,59 +451,35 @@ local sync_snap = {
 }
 local sync_bots = {
 	daemon_connected = true,
-	needs_you_total = 2,
 	hosts = {
 		{ host_name = "TT-PC-2", host_kind = "local", transport = "local", online = true, enabled = true, install_state = "ready" },
 	},
 	bots = {
 		{
 			id = "ba", slug = "alpha", name = "Alpha", host_name = "TT-PC-2", agent = "omp",
-			status = "needs_you", paused = false, needs_you_count = 1, updated_at = 100,
+			status = "idle", paused = false, updated_at = 100,
 			chats = { { id = "ca", title = "Main", tern_session_name = "bot:alpha", tern_pane_id = 10001, updated_at = 100 } },
 			workers = {},
 		},
 		{
 			id = "bb", slug = "closed-bot", name = "Closed Bot", host_name = "TT-PC-2", agent = "omp",
-			status = "needs_you", paused = false, needs_you_count = 1, updated_at = 90,
+			status = "idle", paused = false, updated_at = 90,
 			chats = {},
 			workers = {},
 		},
 	},
-	live_needs_you = {
-		-- Duplicate of live pane 10001 already in sync_snap; must not double-count
-		{ id = "dup1", bot_ref = "TT-PC-2/alpha", bot_name = "Alpha", host_name = "TT-PC-2", pane_id = 10001, waiting_kind = "waiting_input", prompt = "Focused question?" },
-	},
 	items = {
 		{
 			id = 41, uid = "it_alpha_41", bot_ref = "local/alpha", bot_name = "Alpha", host_name = "TT-PC-2",
-			status = "needs_you", title = "Deploy prod", origin_chat_id = "ca", version = 1,
-			pending_ask = { comment_id = "c41a", context = "Staging passed", question = "Approve deploy?", options = { { label = "Approve" }, { label = "Hold" } }, recommended = 1 },
-		},
-		{
-			id = 42, uid = "it_closed_42", bot_ref = "TT-PC-2/closed-bot", bot_name = "Closed Bot", host_name = "TT-PC-2",
-			status = "needs_you", title = "Closed ask", version = 1,
-			pending_ask = { comment_id = "c42a", question = "Reopen to run?", options = { "Yes", "Later" } },
+			status = "waiting", title = "Deploy prod", origin_chat_id = "ca", version = 1,
 		},
 	},
 }
 
 local sync_att = state.collect_attention(sync_snap, sync_bots)
-check(#sync_att.live_bot_waiting == 2, "live_bot_waiting deduplicates pane 10001 and includes 10002")
+check(#sync_att.live_bot_waiting == 2, "live_bot_waiting includes both bot waiting panes")
 check(#sync_att.session_waiting == 1 and sync_att.session_waiting[1].pane_id == 20001, "session_waiting excludes bot panes")
 check(#sync_att.waiting == 3, "total attention.waiting contains only live waiting panes")
-
-local wkeys = state.collect_active_waiting_keys(sync_att)
-check(wkeys["pane:10001:waiting_input:focused question?"] == "pane:10001", "waiting_key tracks focused pane prompt")
-check(wkeys["pane:10002:permission:allow bash?"] == "pane:10002", "waiting_key tracks bg permission prompt")
-
--- Unseen remote live_needs_you pane enters live_bot_waiting and bots.attention.waiting
-local remote_bots = table.clone(sync_bots)
-remote_bots.live_needs_you = {
-	{ id = "dup1", bot_ref = "TT-PC-2/alpha", bot_name = "Alpha", host_name = "TT-PC-2", pane_id = 10001, waiting_kind = "waiting_input", prompt = "Focused question?" },
-	{ id = "rem1", bot_ref = "devmain/beta", bot_name = "Beta", host_name = "devmain", pane_id = 30001, waiting_kind = "question", prompt = "Remote question?" },
-}
-local rem_att = state.collect_attention(sync_snap, remote_bots)
-check(#rem_att.live_bot_waiting == 3, "unseen remote live_needs_you pane is included in live_bot_waiting")
 
 local sync_sb = state.build_sidebar_model(sync_snap, sync_bots)
 local has_stub = false
@@ -524,7 +499,7 @@ for _, g in ipairs(sync_sb.groups) do
 end
 check(alpha_sess_wait == 2, "Kanban bot:alpha waiting_count reflects only live waiting panes")
 
--- 8b. Legacy DB needs_you Work Items do NOT alert, count, or suppress unread bot panes
+-- 8b. DB waiting Work Items do NOT alert, count, or suppress unread bot panes
 local unread_dup_snap = {
 	focused_session = 200,
 	focused_pane = 20001,
@@ -553,12 +528,12 @@ local unread_dup_snap = {
 	},
 }
 local dup_att = state.collect_attention(unread_dup_snap, sync_bots)
-check(#dup_att.waiting == 0, "legacy DB needs_you items do not enter attention.waiting")
-check(#dup_att.unread == 1, "legacy DB needs_you items do not suppress unread pane row")
+check(#dup_att.waiting == 0, "DB waiting items do not enter attention.waiting")
+check(#dup_att.unread == 1, "DB waiting items do not suppress unread pane row")
 local dup_sb = state.build_sidebar_model(unread_dup_snap, sync_bots)
-check(#dup_sb.bots.attention.unread == 1, "bots.attention.unread keeps unread bot pane even when DB item is needs_you")
+check(#dup_sb.bots.attention.unread == 1, "bots.attention.unread keeps unread bot pane even when DB item is waiting")
 
--- 8c. A bot with only a DB needs_you Work Item stays working/idle without waiting badge
+-- 8c. A bot with only a DB waiting Work Item stays working/idle without waiting badge
 state.reset_for_test()
 local function learn_bot_fixture(pane_status: string, bot_status: string)
 	return {
@@ -600,7 +575,6 @@ local function learn_bot_fixture(pane_status: string, bot_status: string)
 		},
 		bots = {
 			daemon_connected = true,
-			needs_you_total = 0,
 			active_workers_total = 0,
 			hosts = {
 				{ host_name = "TTKK1", host_kind = "remote", transport = "ssh", online = true, enabled = true, install_state = "ready" },
@@ -609,7 +583,7 @@ local function learn_bot_fixture(pane_status: string, bot_status: string)
 				{
 					id = "b-learn", slug = "learn-hoc-lam-phim", name = "Learn-Học làm Phim",
 					host_name = "TTKK1", agent = "agy", status = bot_status, paused = false,
-					needs_you_count = 0, updated_at = 300,
+					updated_at = 300,
 					chats = {
 						{
 							id = "chat-home", title = "Learn-Học làm Phim Chat",
@@ -625,14 +599,9 @@ local function learn_bot_fixture(pane_status: string, bot_status: string)
 				{
 					id = 4, uid = "it_95088517a5074fb4b84d8d683445293b",
 					bot_ref = "TTKK1/learn-hoc-lam-phim", bot_name = "Learn-Học làm Phim",
-					host_name = "TTKK1", status = "needs_you",
+					host_name = "TTKK1", status = "waiting",
 					title = "Phim trường ảo Đạo Lão: Ải Hàm Cốc",
 					origin_chat_id = "chat-home", version = 4,
-					pending_ask = {
-						comment_id = "cmt_d878cfadfe694f96ab5e07c679b796c7",
-						question = "Duyệt chất hình cảnh 10 giây?",
-						options = { { label = "Duyệt" }, { label = "Chưa duyệt" } },
-					},
 				},
 			},
 		},
@@ -641,21 +610,21 @@ end
 
 local working_case = learn_bot_fixture("working", "working")
 local wb_att = state.collect_attention(working_case.snap, working_case.bots)
-check(#wb_att.waiting == 0, "working pane with legacy DB needs_you item emits no waiting attention")
+check(#wb_att.waiting == 0, "working pane with DB waiting item emits no waiting attention")
 local wb_model = state.build_sidebar_model(working_case.snap, working_case.bots)
 local wb_bot: any = nil
 for _, b in ipairs(wb_model.bots.bots or {}) do
 	if b.slug == "learn-hoc-lam-phim" then wb_bot = b end
 end
 check(
-	wb_bot ~= nil and wb_bot.status_col == "working" and wb_bot.has_needs_you == false
-		and wb_bot.waiting_badge_count == 0 and wb_bot.needs_you_count == 0,
+	wb_bot ~= nil and wb_bot.status_col == "working" and wb_bot.has_waiting == false
+		and wb_bot.waiting_badge_count == 0,
 	"working bot with DB item keeps working state without waiting badge"
 )
 check(
-	wb_model.bots.needs_you_bots == 0 and wb_model.bots.needs_you_total == 0
-		and wb_model.bots_summary.needs_you == 0,
-	"DB item is never counted as a needs_you bot or total"
+	wb_model.bots.waiting_bots == 0 and wb_model.bots.waiting_total == 0
+		and wb_model.bots_summary.waiting == 0,
+	"DB item is never counted as a waiting bot or total"
 )
 local wb_sess_wait: any = nil
 for _, g in ipairs(wb_model.groups or {}) do
@@ -667,15 +636,15 @@ check(wb_sess_wait == 0, "DB item does not add a waiting count on the Kanban bot
 
 local settled_case = learn_bot_fixture("unread", "idle")
 local st_att = state.collect_attention(settled_case.snap, settled_case.bots)
-check(#st_att.waiting == 0 and #st_att.unread == 1, "settled unread pane stays unread even with DB needs_you item")
+check(#st_att.waiting == 0 and #st_att.unread == 1, "settled unread pane stays unread even with DB waiting item")
 local st_model = state.build_sidebar_model(settled_case.snap, settled_case.bots)
 local st_bot: any = nil
 for _, b in ipairs(st_model.bots.bots or {}) do
 	if b.slug == "learn-hoc-lam-phim" then st_bot = b end
 end
 check(
-	st_bot ~= nil and st_bot.has_needs_you == false and st_bot.waiting_badge_count == 0
-		and st_bot.needs_you_count == 0 and st_model.bots_summary.needs_you == 0,
+	st_bot ~= nil and st_bot.has_waiting == false and st_bot.waiting_badge_count == 0
+		and st_model.bots_summary.waiting == 0,
 	"settled unread bot with DB item stays unread without waiting badge"
 )
 
@@ -715,7 +684,6 @@ local shared_slug_snap = {
 }
 local shared_slug_bots = {
 	daemon_connected = true,
-	needs_you_total = 0,
 	active_workers_total = 0,
 	hosts = {
 		{ host_name = "TT-PC-2", host_kind = "local", transport = "local", online = true, enabled = true, install_state = "ready" },
@@ -724,13 +692,13 @@ local shared_slug_bots = {
 	bots = {
 		{
 			id = "b-local", slug = "kkworkspace", name = "KKworkspace", host_name = "TT-PC-2", agent = "omp",
-			status = "paused", paused = true, needs_you_count = 0, updated_at = 100,
+			status = "paused", paused = true, updated_at = 100,
 			chats = { { id = "c-local", title = "KKworkspace Chat", tern_session_name = "bot:kkworkspace", updated_at = 100 } },
 			workers = {},
 		},
 		{
 			id = "b-dev", slug = "kkworkspace", name = "KKworkspace", host_name = "devmain", agent = "omp",
-			status = "idle", paused = false, needs_you_count = 0, updated_at = 200,
+			status = "idle", paused = false, updated_at = 200,
 			chats = {
 				{ id = "c-dev-1", title = "KKworkspace Chat", tern_session_name = "bot:kkworkspace", tern_pane_id = 5001, updated_at = 200 },
 				{ id = "c-dev-2", title = "New Task Chat", tern_session_name = "bot:kkworkspace", tern_pane_id = 5003, updated_at = 210 },
@@ -770,7 +738,7 @@ local idx_bots = {
 	bots = {
 		{
 			id = "bi1", slug = "alpha", name = "Alpha", host_name = "devmain", agent = "omp",
-			status = "offline", paused = true, needs_you_count = 0, updated_at = 100,
+			status = "offline", paused = true, updated_at = 100,
 			chats = { { id = "ci1", tern_session_name = "custom:alpha-chat" } },
 			workers = { { dispatch_id = "wi1", host_name = "TTKK1", tern_session_name = "orch:run-9" } },
 		},
@@ -781,5 +749,308 @@ check(state.is_bot_session({ host_name = "TTKK1", host_kind = "remote", name = "
 local off_paused_model = state.build_sidebar_model({ hosts = {}, sessions = {} }, idx_bots)
 check(off_paused_model.bots.bots[1].live_state == "offline", "paused bot on offline host exposes live_state=offline")
 check(off_paused_model.bots.bots[1].status_col == "paused", "paused bot on offline host stays in paused column")
+
+-- 11. PAUSED sessions auto-sort ignores negative session_order: Bot -> local-first Host -> Dept -> Name; Regular after bots
+state.reset_for_test()
+state.set_office_depts_for_test({
+	version = 1,
+	departments = {
+		{ id = "eng", name = "Phòng Kỹ Thuật", color = "#3b82f6", order = 1 },
+		{ id = "studio", name = "Xưởng Phim 3D", color = "#f59e0b", order = 2 },
+		{ id = "ops", name = "Phòng Core & Hạ Tầng", color = "#10b981", order = 3 },
+		{ id = "rnd", name = "Phòng R-D", color = "#8b5cf6", order = 4 },
+	},
+	placements = {
+		["TT-PC-2/kkworkspace"] = "eng",
+		["TT-PC-2/video-hoi-an"] = "studio",
+		["local/core-config"] = "ops",
+		["TT-PC-2/tro-ly"] = "rnd",
+		["devmain/kkworkspace"] = "eng",
+		["devmain/learn3d"] = "studio",
+		["TTKK1/kkvideo"] = "eng",
+	},
+})
+state.persisted.bot_session_mode = "mixed"
+state.persisted.groups = {
+	["TTKK1::KKVideo"] = "paused",
+	["TT-PC-2::KKAgent"] = "paused",
+	["devmain::bot:learn3d"] = "paused",
+	["TT-PC-2::bot:tro-ly"] = "paused",
+	["TT-PC-2::bot:core-config"] = "paused",
+	["TTKK1::bot:kkvideo"] = "paused",
+	["devmain::bot:kkworkspace"] = "paused",
+	["TT-PC-2::bot:video-hoi-an"] = "paused",
+	["TT-PC-2::bot:kkworkspace"] = "paused",
+}
+state.persisted.session_order = {
+	["TTKK1::KKVideo"] = -99,
+	["devmain::bot:learn3d"] = -90,
+	["TT-PC-2::bot:tro-ly"] = -80,
+	["TT-PC-2::bot:kkworkspace"] = 10,
+}
+local paused_snap = {
+	hosts = {
+		{ id = 1, name = "TT-PC-2", kind = "local", state = "connected" },
+		{ id = 2, name = "devmain", kind = "remote", state = "connected" },
+		{ id = 3, name = "TTKK1", kind = "remote", state = "connected" },
+	},
+	sessions = {
+		{ id = 1, host_id = 3, host_name = "TTKK1", host_kind = "remote", name = "KKVideo", tabs = {} },
+		{ id = 2, host_id = 1, host_name = "TT-PC-2", host_kind = "local", name = "KKAgent", tabs = {} },
+		{ id = 3, host_id = 2, host_name = "devmain", host_kind = "remote", name = "bot:learn3d", tabs = {} },
+		{ id = 4, host_id = 1, host_name = "TT-PC-2", host_kind = "local", name = "bot:tro-ly", tabs = {} },
+		{ id = 5, host_id = 1, host_name = "TT-PC-2", host_kind = "local", name = "bot:core-config", tabs = {} },
+		{ id = 6, host_id = 3, host_name = "TTKK1", host_kind = "remote", name = "bot:kkvideo", tabs = {} },
+		{ id = 7, host_id = 2, host_name = "devmain", host_kind = "remote", name = "bot:kkworkspace", tabs = {} },
+		{ id = 8, host_id = 1, host_name = "TT-PC-2", host_kind = "local", name = "bot:video-hoi-an", tabs = {} },
+		{ id = 9, host_id = 1, host_name = "TT-PC-2", host_kind = "local", name = "bot:kkworkspace", tabs = {} },
+	},
+}
+local p_model = state.build_sidebar_model(paused_snap, { hosts = {}, bots = {} })
+local p_reg = nil
+for _, grp in ipairs(p_model.groups) do
+	if grp.id == "paused" then
+		p_reg = grp.regular
+		break
+	end
+end
+check(p_reg ~= nil and #p_reg == 9, "paused group has all 9 test sessions")
+local got_order: { string } = {}
+for _, it in ipairs(p_reg) do
+	table.insert(got_order, it.skey)
+end
+local exp_order = {
+	"TT-PC-2::bot:kkworkspace",
+	"TT-PC-2::bot:video-hoi-an",
+	"TT-PC-2::bot:core-config",
+	"TT-PC-2::bot:tro-ly",
+	"devmain::bot:kkworkspace",
+	"devmain::bot:learn3d",
+	"TTKK1::bot:kkvideo",
+	"TT-PC-2::KKAgent",
+	"TTKK1::KKVideo",
+}
+for i, ek in ipairs(exp_order) do
+	check(got_order[i] == ek, "paused order[" .. tostring(i) .. "] = " .. tostring(got_order[i]) .. " expected " .. ek)
+end
+check(p_reg[3].dept_id == "ops", "local/core-config alias resolves TT-PC-2::bot:core-config to ops")
+
+-- 12. STANDBY and TẠM DỪNG bots ignore bot_order and sort local-first Host -> Dept -> Name; working still honors bot_order
+state.persisted.bot_order = {
+	["TTKK1/kkvideo"] = 1,
+	["devmain/learn3d"] = 2,
+	["TT-PC-2/kkworkspace"] = 99,
+	["devmain/w-b"] = 1,
+	["TT-PC-2/w-a"] = 2,
+}
+local sort_bots_fixture = {
+	hosts = {
+		{ host_name = "TT-PC-2", host_kind = "local", online = true, enabled = true },
+		{ host_name = "devmain", host_kind = "remote", online = true, enabled = true },
+		{ host_name = "TTKK1", host_kind = "remote", online = true, enabled = true },
+	},
+	bots = {
+		{ id = "sb1", slug = "kkvideo", name = "KKVideo", host_name = "TTKK1", status = "idle", paused = false, chats = {}, workers = {} },
+		{ id = "sb2", slug = "learn3d", name = "Learn3D", host_name = "devmain", status = "idle", paused = false, chats = {}, workers = {} },
+		{ id = "sb3", slug = "kkworkspace", name = "KKworkspace", host_name = "TT-PC-2", status = "idle", paused = false, chats = {}, workers = {} },
+		{ id = "sb4", slug = "kkworkspace", name = "KKworkspace", host_name = "devmain", status = "idle", paused = false, chats = {}, workers = {} },
+		{ id = "pb1", slug = "z-bot", name = "ZBot", host_name = "TTKK1", status = "paused", paused = true, chats = {}, workers = {} },
+		{ id = "pb2", slug = "a-bot", name = "ABot", host_name = "TT-PC-2", status = "paused", paused = true, chats = {}, workers = {} },
+		{ id = "wb1", slug = "w-a", name = "WA", host_name = "TT-PC-2", status = "working", paused = false, chats = {}, workers = {} },
+		{ id = "wb2", slug = "w-b", name = "WB", host_name = "devmain", status = "working", paused = false, chats = {}, workers = {} },
+	},
+}
+local b_model = state.build_sidebar_model({ hosts = {}, sessions = {} }, sort_bots_fixture)
+local sb_col, pb_col, wk_col = nil, nil, nil
+for _, col in ipairs(b_model.bots.status_groups) do
+	if col.id == "standby" then
+		sb_col = col.bots
+	elseif col.id == "paused" then
+		pb_col = col.bots
+	elseif col.id == "working" then
+		wk_col = col.bots
+	end
+end
+check(sb_col[1].bot_ref == "TT-PC-2/kkworkspace", "standby sorts local host first despite bot_order")
+check(sb_col[2].bot_ref == "devmain/kkworkspace", "standby sorts devmain eng before devmain studio")
+check(sb_col[3].bot_ref == "devmain/learn3d", "standby sorts devmain studio after eng")
+check(sb_col[4].bot_ref == "TTKK1/kkvideo", "standby sorts TTKK1 after devmain")
+check(pb_col[1].bot_ref == "TT-PC-2/a-bot" and pb_col[2].bot_ref == "TTKK1/z-bot", "paused bots sort local host first")
+check(wk_col[1].bot_ref == "devmain/w-b" and wk_col[2].bot_ref == "TT-PC-2/w-a", "working bots still honor bot_order")
+
+-- 13. Bot home_dir & working_dirs propagate to both Bots model and Sessions model (live + dormant + fallback)
+local wd_bots_fixture = {
+	hosts = {
+		{ host_name = "TT-PC-2", host_kind = "local", online = true, enabled = true },
+		{ host_name = "TTKK1", host_kind = "remote", online = true, enabled = true },
+	},
+	bots = {
+		{
+			id = "wd1",
+			slug = "alpha",
+			name = "Alpha",
+			host_name = "TT-PC-2",
+			status = "idle",
+			paused = false,
+			home_dir = "C:\\Users\\thuan\\.tern-bots\\bots\\alpha",
+			working_dirs = { "D:\\Work\\repo-a", "  ", "D:\\Work\\repo-b" },
+			chats = {},
+			workers = {},
+		},
+		{
+			id = "wd2",
+			slug = "legacy",
+			name = "Legacy",
+			host_name = "TTKK1",
+			status = "idle",
+			paused = false,
+			chats = {},
+			workers = {},
+		},
+	},
+}
+local wd_live_snap = {
+	hosts = {
+		{ id = 0, name = "TT-PC-2", kind = "local", state = "connected" },
+		{ id = 5, name = "TTKK1", kind = "remote", state = "connected" },
+	},
+	sessions = {
+		{
+			id = 10,
+			name = "bot:alpha",
+			host_id = 0,
+			host_name = "TT-PC-2",
+			host_kind = "local",
+			host_state = "connected",
+			last_cwd = "C:\\Users\\thuan\\.tern-bots\\bots\\alpha",
+			tabs = { { id = 101, pos = 1, panes = { { id = 1001, kind = "agent", cwd = "C:\\Users\\thuan\\.tern-bots\\bots\\alpha" } } } },
+		},
+		{
+			id = 20,
+			name = "bot:legacy",
+			host_id = 5,
+			host_name = "TTKK1",
+			host_kind = "remote",
+			host_state = "connected",
+			last_cwd = "C:\\Users\\thuanvo\\.tern-bots\\bots\\legacy",
+			tabs = { { id = 201, pos = 1, panes = { { id = 2001, kind = "agent", cwd = "C:\\Users\\thuanvo\\.tern-bots\\bots\\legacy" } } } },
+		},
+	},
+}
+state.persisted.saved_sessions["TT-PC-2::bot:alpha-dormant"] = nil
+local wd_model = state.build_sidebar_model(wd_live_snap, wd_bots_fixture)
+local wd_bot_alpha, wd_bot_legacy = nil, nil
+for _, col in ipairs(wd_model.bots.status_groups) do
+	for _, b in ipairs(col.bots) do
+		if b.bot_ref == "TT-PC-2/alpha" then
+			wd_bot_alpha = b
+		elseif b.bot_ref == "TTKK1/legacy" then
+			wd_bot_legacy = b
+		end
+	end
+end
+check(wd_bot_alpha ~= nil and wd_bot_alpha.home_dir == "C:\\Users\\thuan\\.tern-bots\\bots\\alpha", "bot alpha preserves home_dir")
+check(wd_bot_alpha ~= nil and #wd_bot_alpha.working_dirs == 2 and wd_bot_alpha.working_dirs[1] == "D:\\Work\\repo-a" and wd_bot_alpha.working_dirs[2] == "D:\\Work\\repo-b", "bot alpha sanitizes working_dirs")
+check(wd_bot_legacy ~= nil and wd_bot_legacy.home_dir == "C:\\Users\\thuanvo\\.tern-bots\\bots\\legacy", "legacy bot falls back home_dir from live session last_cwd")
+
+local wd_sess_alpha, wd_sess_legacy = nil, nil
+for _, g in ipairs(wd_model.groups) do
+	for _, s in ipairs(g.bots) do
+		if s.skey == "TT-PC-2::bot:alpha" then
+			wd_sess_alpha = s
+		elseif s.skey == "TTKK1::bot:legacy" then
+			wd_sess_legacy = s
+		end
+	end
+	for _, s in ipairs(g.regular) do
+		if s.skey == "TT-PC-2::bot:alpha" then
+			wd_sess_alpha = s
+		elseif s.skey == "TTKK1::bot:legacy" then
+			wd_sess_legacy = s
+		end
+	end
+end
+check(wd_sess_alpha ~= nil and wd_sess_alpha.bot_home_dir == "C:\\Users\\thuan\\.tern-bots\\bots\\alpha", "session alpha receives bot_home_dir")
+check(wd_sess_alpha ~= nil and #wd_sess_alpha.working_dirs == 2 and wd_sess_alpha.working_dirs[2] == "D:\\Work\\repo-b", "session alpha receives working_dirs")
+check(wd_sess_legacy ~= nil and wd_sess_legacy.bot_home_dir == "C:\\Users\\thuanvo\\.tern-bots\\bots\\legacy", "session legacy falls back bot_home_dir from last_cwd")
+
+-- Dormant bot session matching via bot_ref
+state.persisted.saved_sessions["TT-PC-2::bot:alpha"] = { name = "bot:alpha", host_name = "TT-PC-2", stage = "paused", is_bot = true, last_cwd = "" }
+local wd_dormant_model = state.build_sidebar_model({ hosts = {}, sessions = {} }, wd_bots_fixture)
+local wd_dorm_alpha = nil
+for _, g in ipairs(wd_dormant_model.groups) do
+	for _, s in ipairs(g.bots) do
+		if s.skey == "TT-PC-2::bot:alpha" then
+			wd_dorm_alpha = s
+		end
+	end
+	for _, s in ipairs(g.regular) do
+		if s.skey == "TT-PC-2::bot:alpha" then
+			wd_dorm_alpha = s
+		end
+	end
+end
+check(wd_dorm_alpha ~= nil and wd_dorm_alpha.bot_home_dir == "C:\\Users\\thuan\\.tern-bots\\bots\\alpha", "dormant bot session receives bot_home_dir")
+check(wd_dorm_alpha ~= nil and #wd_dorm_alpha.working_dirs == 2, "dormant bot session receives working_dirs")
+
+-- 14. best_session_cwd ignores focused files/file blocks and prefers bot home on bot sessions
+local s14_snap = {
+	hosts = {
+		{ id = 5, name = "TTKK1", kind = "remote", state = "connected" },
+	},
+	sessions = {
+		{
+			id = 42,
+			name = "bot:studio-series-bible",
+			host_id = 5,
+			host_name = "TTKK1",
+			host_kind = "remote",
+			host_state = "connected",
+			tabs = {
+				{
+					id = 420,
+					pos = 1,
+					panes = {
+						{ id = 4201, kind = "agent", focused = false, cwd = "C:\\Users\\thuanvo\\.tern-bots\\bots\\studio-series-bible" },
+						{ id = 4202, kind = "files", focused = true, cwd = "D:\\Developer\\Studio\\duong-xua-may-trang-productions\\sets" },
+					},
+				},
+			},
+		},
+	},
+}
+local s14_bots = {
+	hosts = {
+		{ host_name = "TTKK1", host_kind = "remote", online = true, enabled = true },
+	},
+	bots = {
+		{
+			id = "b14",
+			slug = "studio-series-bible",
+			name = "Studio-series bible",
+			host_name = "TTKK1",
+			status = "idle",
+			paused = false,
+			home_dir = "C:\\Users\\thuanvo\\.tern-bots\\bots\\studio-series-bible",
+			working_dirs = { "D:\\Developer\\Studio\\sattapanni-stage" },
+			chats = {},
+			workers = {},
+		},
+	},
+}
+state.apply_snapshot(s14_snap, 1000)
+local saved_s14 = state.persisted.saved_sessions["TTKK1::bot:studio-series-bible"]
+check(saved_s14 ~= nil and saved_s14.last_cwd == "C:\\Users\\thuanvo\\.tern-bots\\bots\\studio-series-bible", "best_session_cwd skips focused files block and saves bot home")
+local s14_model = state.build_sidebar_model(s14_snap, s14_bots)
+local s14_sess = nil
+for _, g in ipairs(s14_model.groups) do
+	for _, s in ipairs(g.bots) do
+		if s.skey == "TTKK1::bot:studio-series-bible" then s14_sess = s end
+	end
+	for _, s in ipairs(g.regular) do
+		if s.skey == "TTKK1::bot:studio-series-bible" then s14_sess = s end
+	end
+end
+check(s14_sess ~= nil and s14_sess.bot_home_dir == "C:\\Users\\thuanvo\\.tern-bots\\bots\\studio-series-bible", "s14 session exposes authoritative bot_home_dir")
 
 print("ALL " .. tostring(passed) .. " STATE SPEC CHECKS PASSED")

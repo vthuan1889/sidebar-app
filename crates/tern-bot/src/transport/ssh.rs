@@ -61,6 +61,8 @@ pub fn resolve_ssh_target(host_name: &str, address: Option<&str>) -> String {
         .to_string()
 }
 
+pub type RemoteEventFn = Arc<dyn Fn(&str) + Send + Sync>;
+
 pub struct SshStdioTransport {
     address: String,
     stdin: Mutex<Option<ChildStdin>>,
@@ -74,6 +76,15 @@ impl SshStdioTransport {
         address: &str,
         remote_bin: Option<&str>,
         remote_os: Option<&str>,
+    ) -> Result<Self, String> {
+        Self::connect_ssh_with_events(address, remote_bin, remote_os, None)
+    }
+
+    pub fn connect_ssh_with_events(
+        address: &str,
+        remote_bin: Option<&str>,
+        remote_os: Option<&str>,
+        on_event: Option<RemoteEventFn>,
     ) -> Result<Self, String> {
         let is_windows_remote = remote_os
             .map(|s| s.eq_ignore_ascii_case("windows"))
@@ -113,10 +124,18 @@ impl SshStdioTransport {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
-        Self::spawn_command(address.to_string(), cmd)
+        Self::spawn_command_with_events(address.to_string(), cmd, on_event)
     }
 
-    pub fn spawn_command(label: String, mut cmd: Command) -> Result<Self, String> {
+    pub fn spawn_command(label: String, cmd: Command) -> Result<Self, String> {
+        Self::spawn_command_with_events(label, cmd, None)
+    }
+
+    pub fn spawn_command_with_events(
+        label: String,
+        mut cmd: Command,
+        on_event: Option<RemoteEventFn>,
+    ) -> Result<Self, String> {
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -154,6 +173,15 @@ impl SshStdioTransport {
                         if let Some(tx) = tx_opt {
                             let _ = tx.send(resp);
                         }
+                    } else if let Some(ref cb) = on_event
+                        && let Ok(val) = serde_json::from_str::<Value>(trimmed)
+                        && let Some(ev) = val.get("event").and_then(Value::as_str)
+                    {
+                        let cb_bg = Arc::clone(cb);
+                        let ev_name = ev.to_string();
+                        std::thread::spawn(move || {
+                            cb_bg(&ev_name);
+                        });
                     }
                 }
                 online_reader.store(false, Ordering::SeqCst);

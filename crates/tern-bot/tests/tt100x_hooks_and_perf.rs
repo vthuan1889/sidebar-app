@@ -133,6 +133,7 @@ fn create_bot(eng: &LocalEngine, host: &str, slug: &str, name: &str, role: BotRo
             effort: None,
             role: Some(role),
             default_cwd: None,
+            working_dirs: Vec::new(),
         })
         .unwrap();
     rec.home_chat_id.unwrap()
@@ -329,7 +330,6 @@ fn busy_pane_queues_and_coalesces_wakes_until_idle() {
         policy: WakePolicy::AutoOpen,
         wake_mode: WakeMode::Auto,
         ack_on_push: true,
-        queue_if_waiting: true,
         hop_count: 1,
         timeout: Duration::from_secs(5),
     });
@@ -346,7 +346,6 @@ fn busy_pane_queues_and_coalesces_wakes_until_idle() {
         policy: WakePolicy::AutoOpen,
         wake_mode: WakeMode::Auto,
         ack_on_push: true,
-        queue_if_waiting: true,
         hop_count: 1,
         timeout: Duration::from_secs(5),
     });
@@ -369,7 +368,6 @@ fn busy_pane_queues_and_coalesces_wakes_until_idle() {
         policy: WakePolicy::AutoOpen,
         wake_mode: WakeMode::Auto,
         ack_on_push: true,
-        queue_if_waiting: true,
         hop_count: 1,
         timeout: Duration::from_secs(5),
     });
@@ -500,7 +498,6 @@ fn worker_done_wakes_idle_orchestrator_and_skips_already_acked() {
         policy: WakePolicy::NudgeIfOpen,
         wake_mode: WakeMode::NudgeIfOpen,
         ack_on_push: false,
-        queue_if_waiting: true,
         hop_count: 0,
         timeout: Duration::from_secs(5),
     });
@@ -1325,6 +1322,7 @@ fn gui_wake_does_not_double_deliver_when_flush_races_during_open() {
             effort: None,
             role: Some(BotRole::WorkerBot),
             default_cwd: None,
+            working_dirs: Vec::new(),
         })
         .unwrap();
     let _ = rec;
@@ -1406,7 +1404,6 @@ fn gui_wake_does_not_double_deliver_when_flush_races_during_open() {
         policy: WakePolicy::AutoOpen,
         wake_mode: WakeMode::Gui,
         ack_on_push: true,
-        queue_if_waiting: true,
         hop_count: 0,
         timeout: Duration::from_secs(6),
     });
@@ -1452,6 +1449,7 @@ fn gui_wake_requeues_claimed_mail_when_open_fails() {
             effort: None,
             role: Some(BotRole::WorkerBot),
             default_cwd: None,
+            working_dirs: Vec::new(),
         })
         .unwrap();
 
@@ -1509,7 +1507,6 @@ fn gui_wake_requeues_claimed_mail_when_open_fails() {
         policy: WakePolicy::AutoOpen,
         wake_mode: WakeMode::Gui,
         ack_on_push: true,
-        queue_if_waiting: true,
         hop_count: 0,
         timeout: Duration::from_secs(6),
     });
@@ -1527,4 +1524,501 @@ fn gui_wake_requeues_claimed_mail_when_open_fails() {
         "expected wake_error to contain mock_open_failed, got {:?}",
         row.wake_error
     );
+}
+
+#[test]
+fn remote_gui_wake_pushed_via_sync_bundle_and_stdio_event() {
+    let local_paths = temp_paths("rem_push_local");
+    let remote_paths = temp_paths("rem_push_remote");
+    remote_paths.ensure_base_dirs().unwrap();
+
+    let remote_eng = LocalEngine::open(remote_paths.clone()).unwrap();
+    remote_eng.set_local_host_name("TTKK1");
+    create_bot(&remote_eng, "TTKK1", "studio", "Studio", BotRole::WorkerBot);
+    drop(remote_eng);
+
+    let local_eng = Arc::new(LocalEngine::open(local_paths.clone()).unwrap());
+    local_eng.set_local_host_name("TT-PC-2");
+    local_eng
+        .db
+        .upsert_remote_host("TTKK1", Some("mock"), Some(5), tern_bot_proto::HostTransportKind::Ssh, "connected")
+        .unwrap();
+    local_eng.db.set_remote_host_enabled("TTKK1", true).unwrap();
+    let hub = Arc::new(Hub::new(local_eng));
+    hub.apply_fleet_snapshot(FleetSnapshot {
+        hosts: vec![
+            FleetHost {
+                id: 1,
+                name: "TT-PC-2".into(),
+                kind: "local".into(),
+                state: "connected".into(),
+                ..Default::default()
+            },
+            FleetHost {
+                id: 5,
+                name: "TTKK1".into(),
+                kind: "remote".into(),
+                state: "connected".into(),
+                ..Default::default()
+            },
+        ],
+        sessions: vec![],
+        ..Default::default()
+    });
+    let bridge = spawn_mock_bridge(&hub, 9101);
+
+    let bin = env!("CARGO_BIN_EXE_tern-bot");
+    let mut cmd = std::process::Command::new(bin);
+    cmd.arg("--data-dir").arg(&remote_paths.root).arg("serve-stdio");
+    let hub_weak = Arc::downgrade(&hub);
+    let on_event: tern_bot::transport::ssh::RemoteEventFn = Arc::new(move |ev: &str| {
+        if ev == "wake_pending"
+            && let Some(h) = hub_weak.upgrade()
+        {
+            let _ = h.sync_remote_host("TTKK1");
+        }
+    });
+    let transport = tern_bot::transport::ssh::SshStdioTransport::spawn_command_with_events(
+        "TTKK1".into(),
+        cmd,
+        Some(on_event),
+    )
+    .unwrap();
+    hub.register_transport("TTKK1", Arc::new(transport));
+    hub.sync_remote_host("TTKK1").unwrap();
+
+    // Simulate a bot on TTKK1 writing a GUI wake directly into TTKK1's SQLite DB (no bridge there).
+    let remote_writer = LocalEngine::open(remote_paths.clone()).unwrap();
+    remote_writer.set_local_host_name("TTKK1");
+    let item = remote_writer
+        .db
+        .add_item(tern_bot::db::items::NewItemInput {
+            bot_id: remote_writer.db.get_bot_by_slug("studio").unwrap().unwrap().id,
+            origin_chat_id: None,
+            title: "Stage Brief #01".into(),
+            description: Some("Build mini-set".into()),
+            done_means: Some("Clips rendered".into()),
+            status: tern_bot_proto::WorkItemStatus::Planned,
+            links: vec![],
+        })
+        .unwrap();
+    let mail = remote_writer
+        .db
+        .send_mail(tern_bot::db::mail::NewMailInput {
+            from_addr: "video".into(),
+            to_addr: "bot:TTKK1/studio".into(),
+            to_chat_id: None,
+            run_id: None,
+            dispatch_id: None,
+            item_id: Some(item.id),
+            msg_type: "note".into(),
+            subject: "Brief".into(),
+            body: "Open in GUI please".into(),
+            payload_json: None,
+            reply_to_id: None,
+            thread_key: Some(format!("item:{}", item.id)),
+            wake_state: Some("pending".into()),
+            wake_mode: Some("gui".into()),
+        })
+        .unwrap();
+    drop(remote_writer);
+
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let mut delivered = false;
+    while Instant::now() < deadline {
+        let cmds = bridge.take_cmds();
+        if cmds.iter().any(|c| {
+            matches!(
+                c,
+                UiCommandOp::OpenBotChat {
+                    host,
+                    bot_slug,
+                    focus: false,
+                    initial_prompt: Some(p),
+                    ..
+                } if host == "TTKK1" && bot_slug == "studio" && p.contains("Open in GUI please")
+            )
+        }) {
+            delivered = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(delivered, "expected serve-stdio wake_pending push to trigger unfocused OpenBotChat within 4s");
+
+    let verify_eng = LocalEngine::open(remote_paths.clone()).unwrap();
+    let updated_mail = verify_eng.db.get_mail(&mail.id).unwrap().unwrap();
+    assert_eq!(updated_mail.wake_state.as_deref(), Some("delivered"));
+    assert_eq!(updated_mail.wake_attempts, 1);
+
+    drop(verify_eng);
+    drop(hub);
+    let _ = std::fs::remove_dir_all(&local_paths.root);
+    let _ = std::fs::remove_dir_all(&remote_paths.root);
+}
+
+#[test]
+fn remote_zombie_pane_self_heals_and_zero_headless_spin() {
+    let paths = temp_paths("zombie_heal");
+    let eng = Arc::new(LocalEngine::open(paths.clone()).unwrap());
+    eng.set_local_host_name("TTKK1");
+    create_bot(&eng, "TTKK1", "vid", "Video", BotRole::WorkerBot);
+    let bot = eng.db.get_bot_by_slug("vid").unwrap().unwrap();
+    let stale_chat = eng
+        .db
+        .create_thread_chat(&bot.id, "thread", "Item #4", "agy", Some("bot:vid".into()), Some("item:4"), None)
+        .unwrap();
+    let fresh_chat = eng
+        .db
+        .create_thread_chat(&bot.id, "thread", "Item #5", "agy", Some("bot:vid".into()), Some("item:5"), None)
+        .unwrap();
+    eng.db.update_chat_pane(&stale_chat.id, Some("bot:vid"), Some(9999), Some("open")).unwrap();
+    eng.db.update_chat_pane(&fresh_chat.id, Some("bot:vid"), Some(8888), Some("open")).unwrap();
+    // Backdate stale_chat past the 10s grace window.
+    {
+        let con = rusqlite::Connection::open(paths.db_path()).unwrap();
+        let old_ms = tern_bot::paths::now_unix_ms() - 30_000;
+        con.execute("UPDATE bot_chats SET updated_at = ?1 WHERE id = ?2", rusqlite::params![old_ms, stale_chat.id]).unwrap();
+    }
+    eng.db
+        .send_mail(tern_bot::db::mail::NewMailInput {
+            from_addr: "owner".into(),
+            to_addr: "bot:TTKK1/vid".into(),
+            to_chat_id: Some(stale_chat.id.clone()),
+            run_id: None,
+            dispatch_id: None,
+            item_id: Some(4),
+            msg_type: "note".into(),
+            subject: "".into(),
+            body: "Pending auto wake".into(),
+            payload_json: None,
+            reply_to_id: None,
+            thread_key: Some("item:4".into()),
+            wake_state: Some("pending".into()),
+            wake_mode: Some("auto".into()),
+        })
+        .unwrap();
+
+    let spawn_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let sh_bg = Arc::clone(&spawn_hits);
+    eng.set_headless_spawner(Some(Arc::new(move |_s, _c, _t| {
+        sh_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(4242)
+    })));
+    let hub = Arc::new(Hub::new(Arc::clone(&eng)));
+    // Remote daemon has NO bridge and stale pane_id is still set -> MUST spawn 0 headless turns!
+    hub.flush_pending_wakes();
+    assert_eq!(spawn_hits.load(std::sync::atomic::Ordering::SeqCst), 0, "must not spin headless when tern_pane_id is set");
+
+    // Reconcile live panes with empty list -> clears stale_chat (>10s old) but preserves fresh_chat (<10s old).
+    let bundle = eng.handle_rpc(RpcRequest {
+        id: "sb1".into(),
+        method: "host.sync_bundle".into(),
+        params: json!({
+            "reconcile_live_panes": [],
+            "grace_ms": 10_000,
+        }),
+    });
+    assert!(bundle.ok);
+    let bval = bundle.result.unwrap();
+    assert_eq!(bval["cleared_stale_panes"].as_u64(), Some(1));
+    assert_eq!(eng.db.get_chat(&stale_chat.id).unwrap().unwrap().tern_pane_id, None);
+    assert_eq!(eng.db.get_chat(&fresh_chat.id).unwrap().unwrap().tern_pane_id, Some(8888));
+
+    // Now that stale_chat is cleared, flush_pending_wakes launches headless cleanly once.
+    hub.flush_pending_wakes();
+    assert_eq!(spawn_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    drop(hub);
+    let _ = std::fs::remove_dir_all(&paths.root);
+}
+
+#[test]
+fn remote_automation_without_bridge_runs_headless_not_phantom_ok() {
+    let paths = temp_paths("rem_auto_hl");
+    let eng = Arc::new(LocalEngine::open(paths.clone()).unwrap());
+    eng.set_local_host_name("TTKK1");
+    create_bot(&eng, "TTKK1", "chan", "Channel", BotRole::WorkerBot);
+    let spawn_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let sh_bg = Arc::clone(&spawn_hits);
+    eng.set_headless_spawner(Some(Arc::new(move |_s, _c, _t| {
+        sh_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(7777)
+    })));
+    let hub = Arc::new(Hub::new(Arc::clone(&eng)));
+
+    let mk_auto = |name: &str, mode: &str| {
+        let r = eng.handle_rpc(RpcRequest {
+            id: name.into(),
+            method: "auto.create".into(),
+            params: json!({
+                "slug": "chan",
+                "name": name,
+                "trigger_kind": "once",
+                "trigger_spec": { "in": "1h" },
+                "target_chat_mode": mode,
+                "prompt": "Recheck item 16",
+            }),
+        });
+        serde_json::from_value::<tern_bot_proto::AutomationSummary>(
+            r.result.unwrap()["automation"].clone(),
+        )
+        .unwrap()
+    };
+
+    let auto_new = mk_auto("auto_new", "new");
+    tern_bot::scheduler::execute_automation_now(&hub, &hub.scheduler_state, &auto_new).unwrap();
+    assert_eq!(spawn_hits.load(std::sync::atomic::Ordering::SeqCst), 1, "new-chat remote automation must start headless");
+
+    let auto_home = mk_auto("auto_home", "home");
+    tern_bot::scheduler::execute_automation_now(&hub, &hub.scheduler_state, &auto_home).unwrap();
+    assert_eq!(spawn_hits.load(std::sync::atomic::Ordering::SeqCst), 2, "home remote automation must start headless");
+
+    // A real headless failure must return Err instead of phantom succeeded.
+    eng.set_headless_spawner(Some(Arc::new(|_s, _c, _t| Err("boom_spawn".into()))));
+    let auto_fail = mk_auto("auto_fail", "new");
+    let res = tern_bot::scheduler::execute_automation_now(&hub, &hub.scheduler_state, &auto_fail);
+    assert!(res.is_err(), "expected real error from failing headless automation, got {res:?}");
+
+    drop(hub);
+    let _ = std::fs::remove_dir_all(&paths.root);
+}
+
+#[test]
+fn manual_ui_open_chat_drains_pending_wake_once() {
+    let paths = temp_paths("ui_open_drain");
+    let eng = Arc::new(LocalEngine::open(paths.clone()).unwrap());
+    eng.set_local_host_name("TT-PC-2");
+    create_bot(&eng, "TT-PC-2", "studio", "Studio", BotRole::WorkerBot);
+    let bot = eng.db.get_bot_by_slug("studio").unwrap().unwrap();
+    let item = eng
+        .db
+        .add_item(tern_bot::db::items::NewItemInput {
+            bot_id: bot.id.clone(),
+            origin_chat_id: None,
+            title: "Item 18".into(),
+            description: None,
+            done_means: None,
+            status: tern_bot_proto::WorkItemStatus::Planned,
+            links: vec![],
+        })
+        .unwrap();
+    let mail = eng
+        .db
+        .send_mail(tern_bot::db::mail::NewMailInput {
+            from_addr: "owner".into(),
+            to_addr: "bot:TT-PC-2/studio".into(),
+            to_chat_id: None,
+            run_id: None,
+            dispatch_id: None,
+            item_id: Some(item.id),
+            msg_type: "note".into(),
+            subject: "Brief".into(),
+            body: "Single shot brief".into(),
+            payload_json: None,
+            reply_to_id: None,
+            thread_key: Some(format!("item:{}", item.id)),
+            wake_state: Some("pending".into()),
+            wake_mode: Some("gui".into()),
+        })
+        .unwrap();
+    assert_eq!(eng.db.get_item_detail(item.id).unwrap().unwrap().item.pending_wakes_count, 1);
+
+    let hub = Arc::new(Hub::new(Arc::clone(&eng)));
+    let bridge = spawn_mock_bridge(&hub, 9501);
+    hub.handle_bridge_msg(BridgeToHub::BotOpenChat {
+        bot_ref: "TT-PC-2/studio".into(),
+        chat_id: None,
+        thread_key: Some(format!("item:{}", item.id)),
+        title: Some(format!("Item #{}", item.id)),
+        new_chat: false,
+        agent: None,
+    });
+    let cmds = bridge.take_cmds();
+    assert_eq!(cmds.len(), 1);
+    match &cmds[0] {
+        UiCommandOp::OpenBotChat {
+            initial_prompt,
+            tab_title,
+            ..
+        } => {
+            assert!(
+                initial_prompt
+                    .as_deref()
+                    .is_some_and(|p| p.contains("Single shot brief")),
+                "expected initial_prompt to carry pending mail, got {initial_prompt:?}"
+            );
+            assert_eq!(tab_title.as_deref(), Some("Item #1"));
+        }
+        other => panic!("expected OpenBotChat, got {other:?}"),
+    }
+    let after = eng.db.get_mail(&mail.id).unwrap().unwrap();
+    assert_eq!(after.wake_state.as_deref(), Some("delivered"));
+    assert_eq!(eng.db.get_item_detail(item.id).unwrap().unwrap().item.pending_wakes_count, 0);
+
+    // Subsequent flush must not duplicate delivery.
+    hub.flush_pending_wakes();
+    assert!(bridge.take_cmds().is_empty(), "must not double-deliver after UI open drained wake");
+
+    drop(hub);
+    let _ = std::fs::remove_dir_all(&paths.root);
+}
+
+#[test]
+fn sync_remote_host_skips_noop_db_writes() {
+    struct StaticBundleTransport(String);
+    impl HostTransport for StaticBundleTransport {
+        fn transport_kind(&self) -> tern_bot_proto::HostTransportKind {
+            tern_bot_proto::HostTransportKind::Ssh
+        }
+        fn is_online(&self) -> bool {
+            true
+        }
+        fn call(&self, method: &str, _params: serde_json::Value, _t: Duration) -> Result<serde_json::Value, String> {
+            assert_eq!(method, "host.sync_bundle");
+            Ok(json!({
+                "ping": {
+                    "ok": true,
+                    "host": self.0,
+                    "version": tern_bot::version::PKG_VERSION,
+                    "build_id": tern_bot::version::BUILD_ID,
+                    "os": "linux",
+                    "arch": "x86_64",
+                    "plugin_version": tern_bot::remote_install::local_plugin_stamp_cached(),
+                    "has_tern": true,
+                    "plugin_linked": true,
+                    "pending_wakes_count": 0,
+                },
+                "bots": [],
+                "items": [],
+                "automations": [],
+                "pending_wakes": [],
+                "cleared_stale_panes": 0,
+            }))
+        }
+    }
+
+    let paths = temp_paths("noop_db_write");
+    let eng = Arc::new(LocalEngine::open(paths.clone()).unwrap());
+    eng.set_local_host_name("TT-PC-2");
+    eng.db
+        .upsert_remote_host("box1", Some("mock"), Some(2), tern_bot_proto::HostTransportKind::Ssh, "connected")
+        .unwrap();
+    eng.db.set_remote_host_enabled("box1", true).unwrap();
+    let hub = Arc::new(Hub::new(Arc::clone(&eng)));
+    hub.register_transport("box1", Arc::new(StaticBundleTransport("box1".into())));
+
+    hub.sync_remote_host("box1").unwrap();
+    let upd_1 = eng.db.get_remote_host("box1").unwrap().unwrap().updated_at;
+    std::thread::sleep(Duration::from_millis(25));
+    hub.sync_remote_host("box1").unwrap();
+    let upd_2 = eng.db.get_remote_host("box1").unwrap().unwrap().updated_at;
+    assert_eq!(upd_1, upd_2, "identical second sync must skip no-op remote_hosts DB writes");
+
+    drop(hub);
+    let _ = std::fs::remove_dir_all(&paths.root);
+}
+
+#[test]
+fn item_add_dispatch_and_cli_fixes() {
+    let local_paths = temp_paths("item_disp_local");
+    let remote_paths = temp_paths("item_disp_remote");
+    let remote_eng = Arc::new(LocalEngine::open(remote_paths.clone()).unwrap());
+    remote_eng.set_local_host_name("TTKK1");
+    create_bot(&remote_eng, "TTKK1", "chan", "Chan", BotRole::WorkerBot);
+    create_bot(&remote_eng, "TTKK1", "studio", "Studio", BotRole::WorkerBot);
+
+    // normalize_from_addr adds bot:<host>/ for bare local bot slug.
+    let sent = remote_eng.handle_rpc(RpcRequest {
+        id: "m1".into(),
+        method: "mail.send".into(),
+        params: json!({
+            "from": "chan",
+            "to": "bot:TTKK1/studio",
+            "body": "Hello from bare slug",
+        }),
+    });
+    assert!(sent.ok);
+    assert_eq!(
+        sent.result.unwrap()["mail"]["from_addr"].as_str(),
+        Some("bot:TTKK1/chan")
+    );
+
+    let local_eng = Arc::new(LocalEngine::open(local_paths.clone()).unwrap());
+    local_eng.set_local_host_name("TT-PC-2");
+    create_bot(&local_eng, "TT-PC-2", "localbot", "LocalBot", BotRole::WorkerBot);
+    local_eng
+        .db
+        .upsert_remote_host("TTKK1", Some("mock"), Some(5), tern_bot_proto::HostTransportKind::Ssh, "connected")
+        .unwrap();
+    local_eng.db.set_remote_host_enabled("TTKK1", true).unwrap();
+    let hub = Arc::new(Hub::new(Arc::clone(&local_eng)));
+
+    struct LocalEngTransport(Arc<LocalEngine>);
+    impl HostTransport for LocalEngTransport {
+        fn transport_kind(&self) -> tern_bot_proto::HostTransportKind {
+            tern_bot_proto::HostTransportKind::Ssh
+        }
+        fn is_online(&self) -> bool {
+            true
+        }
+        fn call(&self, method: &str, params: serde_json::Value, _t: Duration) -> Result<serde_json::Value, String> {
+            let r = self.0.handle_rpc(RpcRequest {
+                id: "rt".into(),
+                method: method.into(),
+                params,
+            });
+            if r.ok {
+                Ok(r.result.unwrap_or(serde_json::Value::Null))
+            } else {
+                let e = r.error.unwrap();
+                Err(format!("{}: {}", e.code, e.message))
+            }
+        }
+    }
+    hub.register_transport("TTKK1", Arc::new(LocalEngTransport(Arc::clone(&remote_eng))));
+
+    // hub.open_chat without a bridge MUST fail with no_window_bridge.
+    let no_br = hub.handle_daemon_rpc(RpcRequest {
+        id: "oc1".into(),
+        method: "hub.open_chat".into(),
+        params: json!({ "host": "TT-PC-2", "slug": "localbot" }),
+    });
+    assert!(!no_br.ok);
+    assert_eq!(no_br.error.unwrap().code, "no_window_bridge");
+
+    // hub.mail_check routes to remote host TTKK1.
+    let chk = hub.handle_daemon_rpc(RpcRequest {
+        id: "mc1".into(),
+        method: "hub.mail_check".into(),
+        params: json!({ "to": "bot:TTKK1/studio" }),
+    });
+    assert!(chk.ok);
+    let msgs = chk.result.unwrap()["messages"].as_array().unwrap().clone();
+    assert_eq!(msgs.len(), 1);
+    assert_eq!(msgs[0]["body"].as_str(), Some("Hello from bare slug"));
+
+    // hub.item_add with dispatch=true creates item, sends mail, and wakes GUI bridge.
+    let bridge = spawn_mock_bridge(&hub, 9601);
+    let added = hub.handle_daemon_rpc(RpcRequest {
+        id: "ia1".into(),
+        method: "hub.item_add".into(),
+        params: json!({
+            "host": "TT-PC-2",
+            "slug": "localbot",
+            "title": "Build trailer",
+            "done_means": "MP4 passes QA",
+            "dispatch": true,
+            "wake_mode": "gui",
+            "from": "owner",
+        }),
+    });
+    assert!(added.ok, "hub.item_add failed: {:?}", added.error);
+    let av = added.result.unwrap();
+    assert_eq!(av["delivery"]["status"].as_str(), Some("opened"));
+    assert!(bridge.take_cmds().iter().any(|c| matches!(c, UiCommandOp::OpenBotChat { bot_slug, .. } if bot_slug == "localbot")));
+
+    drop(hub);
+    let _ = std::fs::remove_dir_all(&local_paths.root);
+    let _ = std::fs::remove_dir_all(&remote_paths.root);
 }

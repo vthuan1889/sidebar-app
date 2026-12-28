@@ -39,6 +39,7 @@ impl Fixture {
             effort: None,
             role: None,
             default_cwd: None,
+            working_dirs: Vec::new(),
         })
         .unwrap();
         Self { paths, hub: Arc::new(Hub::new(eng)) }
@@ -268,11 +269,11 @@ fn scheduled_look_right_after_a_look_is_skipped_but_run_now_is_not() {
     assert!(fx.get(&auto).next_run_at.unwrap() > planned);
 
     // Run now still looks (unchanged state, so quietly), even inside the window.
-    assert_eq!(fx.manual(&auto).unwrap(), "NO_REPLY");
+    assert_eq!(fx.manual(&auto).unwrap(), "quiet");
 
     // Once the previous looks are over an hour old, a scheduled tick looks again.
     fx.sql("UPDATE automation_runs SET started_at = started_at - 7200000");
-    assert_eq!(fx.scheduled(&auto).unwrap(), "NO_REPLY");
+    assert_eq!(fx.scheduled(&auto).unwrap(), "quiet");
     assert_eq!(fx.run_statuses(&auto)[0], "quiet");
 }
 

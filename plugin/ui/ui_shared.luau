@@ -138,6 +138,10 @@ local VALID_ICONS: { [string]: boolean } = table.freeze({
 	["layers"] = true,
 	["list-checks"] = true,
 	["folder"] = true,
+	["folder-open"] = true,
+	["folder-plus"] = true,
+	["folder-go"] = true,
+	["files"] = true,
 	["pen"] = true,
 })
 
@@ -176,15 +180,10 @@ function M.status_class(status: string?): string
 	return "st-none"
 end
 
-function M.status_label(status: string?, waiting_kind: string?, is_plan: boolean?): string
+function M.status_label(status: string?): string
 	if status == "working" then
 		return "chạy"
 	elseif status == "waiting" then
-		if is_plan or waiting_kind == "plan" then
-			return "duyệt plan"
-		elseif waiting_kind == "permission" then
-			return "cấp quyền"
-		end
 		return "chờ"
 	elseif status == "unread" then
 		return "mới"
@@ -300,17 +299,7 @@ M.BOT_STATUS_META = {
 
 function M.bot_live_status_label(bot: any): string
 	local ls = string.lower(tostring(bot.live_state or "standby"))
-	if ls == "needs_you" then
-		local wk = tostring(bot.waiting_kind or "")
-		if wk == "plan" then
-			return "Chờ duyệt plan"
-		elseif wk == "permission" then
-			return "Chờ cấp quyền"
-		elseif wk == "question" then
-			return "Chờ trả lời"
-		end
-		return "Cần duyệt"
-	elseif ls == "working" then
+	if ls == "working" then
 		return "Đang chạy"
 	elseif ls == "unread" then
 		return "Xong · chưa xem"
@@ -384,8 +373,6 @@ function M.bot_status_info(status: string?, paused: boolean?): (string, string)
 	local s = string.lower(tostring(status or "idle"))
 	if s == "working" then
 		return "Đang chạy", "working"
-	elseif s == "needs_you" then
-		return "Cần bạn", "waiting"
 	elseif s == "paused" then
 		return "Tạm dừng", "paused"
 	elseif s == "offline" then
@@ -432,8 +419,6 @@ function M.item_status_label(st_name: string?): string
 		return "Đang làm"
 	elseif s == "waiting" then
 		return "Đang chờ"
-	elseif s == "needs_you" then
-		return "Cần duyệt"
 	elseif s == "done" then
 		return "Hoàn thành"
 	elseif s == "canceled" then
@@ -577,6 +562,151 @@ function M.clean_exec_config(cfg: any): { [string]: any }
 		-- [omp-persistent]
 		omp_persistent = omp_p,
 	}
+end
+
+function M.estimate_host_pill_width(names: { string }): number
+	local max_units = 0
+	for _, raw in ipairs(names) do
+		local s = M.trim(raw)
+		if s ~= "" then
+			local units = 0
+			for i = 1, #s do
+				local b = string.byte(s, i)
+				if b == 77 or b == 87 or b == 109 or b == 119 then
+					-- M, W, m, w
+					units += 1.35
+				elseif
+					b == 73
+					or b == 105
+					or b == 108
+					or b == 106
+					or b == 116
+					or b == 45
+					or b == 46
+					or b == 95
+				then
+					-- I, i, l, j, t, -, ., _
+					units += 0.58
+				elseif b >= 65 and b <= 90 then
+					-- A-Z
+					units += 1.08
+				elseif b >= 48 and b <= 57 then
+					-- 0-9
+					units += 0.95
+				else
+					units += 0.92
+				end
+			end
+			if units > max_units then
+				max_units = units
+			end
+		end
+	end
+	if max_units <= 0 then
+		return 0
+	end
+	return math.clamp(math.ceil(max_units * 6.6) + 14, 46, 118)
+end
+
+function M.render_bot_dir_buttons(
+	kit: any,
+	acts: any,
+	opts: {
+		home_dir: string?,
+		working_dirs: { string }?,
+		session_id: number?,
+		host_name: string?,
+		host_kind: string?,
+		show_sep: boolean?,
+	}
+): boolean
+	local home_dir = M.trim(opts.home_dir)
+	local wdirs: { string } = {}
+	if type(opts.working_dirs) == "table" then
+		for _, d in ipairs(opts.working_dirs) do
+			if type(d) == "string" then
+				local t = M.trim(d)
+				if t ~= "" then
+					table.insert(wdirs, t)
+				end
+			end
+		end
+	end
+	if home_dir == "" and #wdirs == 0 then
+		return false
+	end
+
+	local function open_dir(u: any, dir_path: string)
+		M.send(u, "open_files_dir", {
+			session_id = opts.session_id or 0,
+			host_name = opts.host_name,
+			host_kind = opts.host_kind,
+			path = dir_path,
+		})
+	end
+
+	if home_dir ~= "" then
+		local htip = "Thư mục Bot: " .. home_dir
+		local bh = kit.el(acts, "dir_home", "button", {
+			class = "sb-mini-btn sb-dir-btn home",
+			title = htip,
+			["aria-label"] = "Mở " .. htip,
+			on = {
+				click = function(u)
+					open_dir(u, home_dir)
+				end,
+			},
+		})
+		kit.el(bh, "i", "span", { class = "sb-ico-sm", icon = "folder" })
+	end
+
+	local direct_limit = if #wdirs > 5 then 4 else #wdirs
+	for i = 1, direct_limit do
+		local dir = wdirs[i]
+		local bw = kit.el(acts, "wd_" .. tostring(i), "button", {
+			class = "sb-mini-btn sb-dir-btn work",
+			title = dir,
+			["aria-label"] = "Mở thư mục làm việc: " .. dir,
+			on = {
+				click = function(u)
+					open_dir(u, dir)
+				end,
+			},
+		})
+		kit.el(bw, "i", "span", { class = "sb-ico-sm", icon = "folder-open" })
+	end
+
+	if #wdirs > 5 then
+		local more_key = acts.key .. "/more_dirs"
+		local rem = #wdirs - 4
+		local bm = kit.el(acts, "more_dirs", "button", {
+			class = "sb-mini-btn sb-dir-btn work",
+			title = "Thêm " .. tostring(rem) .. " thư mục làm việc...",
+			["aria-label"] = "Thêm " .. tostring(rem) .. " thư mục làm việc",
+			on = {
+				click = function(u, ev)
+					local mx, my = M.event_coords(ev)
+					local rows: { any } = {}
+					for j = 5, #wdirs do
+						table.insert(rows, { id = "d:" .. tostring(j), label = wdirs[j] })
+					end
+					u.menu(more_key, rows, { x = mx, y = my })
+				end,
+				menu = function(u, ev)
+					local idx = tonumber(string.match(tostring(ev.value or ""), "^d:(%d+)$"))
+					if idx and wdirs[idx] then
+						open_dir(u, wdirs[idx])
+					end
+				end,
+			},
+		})
+		kit.el(bm, "i", "span", { class = "sb-ico-sm", icon = "files" })
+	end
+
+	if opts.show_sep ~= false then
+		kit.el(acts, "dir_sep", "span", { class = "sb-acts-sep" })
+	end
+	return true
 end
 
 return M

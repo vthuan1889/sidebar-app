@@ -407,7 +407,6 @@ pub fn post_group_message_with_mode(
                         policy: WakePolicy::AutoOpen,
                         wake_mode,
                         ack_on_push: true,
-                        queue_if_waiting: true,
                         hop_count: next_depth,
                         timeout: Duration::from_secs(5),
                     });
@@ -509,7 +508,6 @@ pub fn handle_local_group_mention(hub: &Arc<Hub>, params: &Value) -> Result<Valu
         policy: WakePolicy::AutoOpen,
         wake_mode,
         ack_on_push: true,
-        queue_if_waiting: true,
         hop_count: next_depth as u32,
         timeout: Duration::from_secs(5),
     });

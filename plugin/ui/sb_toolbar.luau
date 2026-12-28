@@ -122,7 +122,7 @@ function M.render(kit: any, parent: any, model: any, st: any, cb: any)
 		local active_tab = model.sidebar_tab or "sessions"
 		local sess_count = totals.total_sessions or 0
 		local bs = model.bots_summary or {}
-		local ny = bs.needs_you or 0
+		local ny = bs.waiting or 0
 		local bw = bs.working_bots or 0
 		local bl = bs.live_sessions or 0
 		local bots_count = bs.bots or 0

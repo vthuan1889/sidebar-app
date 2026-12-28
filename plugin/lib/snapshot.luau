@@ -100,7 +100,6 @@ function M.on_agent_state(ev: AgentStateEvent, cx: WindowCx)
 		end
 	elseif ev.new == "working" then
 		pane_notif[ev.pane] = nil
-		agy.clear_waiting_preview(ev.pane)
 	elseif ev.old == "working" and ev.new == "idle" then
 		if cx.session:focused() ~= ev.pane then
 			pane_notif[ev.pane] = "done"
@@ -383,8 +382,6 @@ function M.collect(cx: WindowCx): { [string]: any }
 						picon = "provider-google-antigravity"
 						akind = "agy"
 					end
-					local agy_waiting = is_agy and agy_meta ~= nil and agy_meta.state == "waiting"
-					local agy_plan_waiting = agy_waiting and agy_meta ~= nil and agy_meta.waiting_kind == "plan"
 					local mid_turn_idle = (not is_agy)
 						and pinfo.kind == "agent"
 						and astate == "idle"
@@ -412,16 +409,14 @@ function M.collect(cx: WindowCx): { [string]: any }
 					local pfocused = (user_focused == pid)
 						or (is_visible_tab and not tab_has_user_focus and (rem_pane == pid or (rem_pane == nil and pid == user_ids[1])))
 					local pviewed = pfocused or is_visible_tab
-					local is_plan_pending = agy.is_plan_pending(pid) or agy_plan_waiting
 					local pwaiting = not pbusy
 						and (
-							agy_waiting
+							(is_agy and effective_astate == "waiting_input")
 							or (
 								not is_agy
 								and astate == "waiting_input"
 								and (pinfo.busy == true or (pinfo.kind == "agent" and pinfo.at_prompt ~= true))
 							)
-							or is_plan_pending
 						)
 
 					if pane_notif[pid] == "waiting" and not pwaiting then
@@ -509,15 +504,7 @@ function M.collect(cx: WindowCx): { [string]: any }
 						primary_user_title = raw_title
 					end
 					local sub: string? = nil
-					if is_agy and pwaiting then
-						if is_plan_pending then
-							sub = "chờ duyệt plan"
-						elseif agy_meta and agy_meta.waiting_kind == "permission" then
-							sub = "chờ cấp quyền"
-						else
-							sub = "chờ trả lời"
-						end
-					elseif pinfo.running and pinfo.running.line and pinfo.running.line ~= "" then
+					if pinfo.running and pinfo.running.line and pinfo.running.line ~= "" then
 						sub = agy.short_text(pinfo.running.line, 48)
 					elseif effective_astate and effective_astate ~= "idle" then
 						sub = effective_astate
@@ -527,51 +514,6 @@ function M.collect(cx: WindowCx): { [string]: any }
 						tab_busy = true
 					end
 					tab_status = state.merge_status(tab_status, pstatus)
-
-					local pwaiting_kind: string? = nil
-					local pwaiting_prompt: string? = nil
-					local pwaiting_options: { string }? = nil
-					if pwaiting then
-						local wprev = agy.get_waiting_preview(pid)
-						if agy_waiting and agy_meta then
-							pwaiting_kind = if type(agy_meta.waiting_kind) == "string" and agy_meta.waiting_kind ~= ""
-								then agy_meta.waiting_kind
-								else "question"
-							if type(agy_meta.waiting_prompt) == "string" and agy_meta.waiting_prompt ~= "" then
-								pwaiting_prompt = agy_meta.waiting_prompt
-							end
-							if type(agy_meta.waiting_options) == "table" and #agy_meta.waiting_options > 0 then
-								pwaiting_options = agy_meta.waiting_options
-							end
-						elseif is_plan_pending then
-							pwaiting_kind = "plan"
-							if wprev and type(wprev.prompt) == "string" and wprev.prompt ~= "" then
-								pwaiting_prompt = wprev.prompt
-							end
-							if wprev and type(wprev.options) == "table" and #wprev.options > 0 then
-								pwaiting_options = wprev.options
-							end
-						elseif wprev then
-							pwaiting_kind = wprev.kind or "waiting_input"
-							if type(wprev.prompt) == "string" and wprev.prompt ~= "" then
-								pwaiting_prompt = wprev.prompt
-							end
-							if type(wprev.options) == "table" and #wprev.options > 0 then
-								pwaiting_options = wprev.options
-							end
-						else
-							pwaiting_kind = "waiting_input"
-						end
-						if not pwaiting_prompt then
-							local last_msg = agent_last_msg_by_pane[pid]
-							if type(last_msg) == "string" and last_msg ~= "" then
-								local flat_msg = agy.trim_text(string.gsub(last_msg, "%s+", " "))
-								if flat_msg ~= "" then
-									pwaiting_prompt = agy.short_utf8(flat_msg, 260)
-								end
-							end
-						end
-					end
 
 					table.insert(panes_out, {
 						id = pid,
@@ -586,10 +528,6 @@ function M.collect(cx: WindowCx): { [string]: any }
 						is_agent = is_agent,
 						agent_kind = akind,
 						agent_state = effective_astate,
-						plan_pending = is_plan_pending,
-						waiting_kind = pwaiting_kind,
-						waiting_prompt = pwaiting_prompt,
-						waiting_options = pwaiting_options,
 						provider_session_id = if agy_meta and type(agy_meta.conversation_id) == "string" and #agy_meta.conversation_id >= 8
 							then agy_meta.conversation_id
 							else nil,

@@ -5,10 +5,10 @@ use std::sync::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tern_bot_proto::{
-    AgentModelProfile, AskOption, AutomationExecConfig, AutomationSummary, BotAgent,
-    BotChatSummary, BotRef, BotRole, BotSummary, CreateBotInput, DispatchSummary, NeedsYouAsk,
+    AgentModelProfile, AutomationExecConfig, AutomationSummary, BotAgent,
+    BotChatSummary, BotRef, BotRole, BotSummary, CreateBotInput, DispatchSummary,
     ResolvedAutomationExecConfig, RpcRequest, RpcResponse, RunSummary, UiCommandOp, WorkItemLink,
-    WorkItemStatus, WorkItemSummary, is_valid_slug, resolve_automation_exec_config, slugify,
+    WorkItemStatus, is_valid_slug, resolve_automation_exec_config, slugify,
 };
 
 use crate::adapters::{LaunchOverrides, build_launch_spec_with_overrides, build_worker_launch_spec};
@@ -114,6 +114,43 @@ impl LocalEngine {
         trimmed.to_string()
     }
 
+    pub fn normalize_from_addr(&self, raw: &str) -> String {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.contains(':')
+            || matches!(
+                trimmed.to_ascii_lowercase().as_str(),
+                "owner" | "coordinator" | "worker"
+            )
+        {
+            return self.normalize_local_bot_addr(trimmed);
+        }
+        if self.db.get_bot_by_slug(trimmed).ok().flatten().is_some() {
+            return format!("bot:{}/{trimmed}", self.local_host_name());
+        }
+        trimmed.to_string()
+    }
+
+    fn build_ping_payload(&self) -> Value {
+        let pstat = crate::remote_install::detect_local_installed_plugin_status();
+        let pending_wakes_count = self
+            .db
+            .count_all_pending_wakes(crate::headless::MAX_WAKE_ATTEMPTS)
+            .unwrap_or(0);
+        json!({
+            "ok": true,
+            "host": self.local_host_name(),
+            "version": crate::version::PKG_VERSION,
+            "build_id": crate::version::BUILD_ID,
+            "os": crate::version::TARGET_OS,
+            "arch": crate::version::TARGET_ARCH,
+            "plugin_version": pstat.installed_stamp,
+            "has_tern": pstat.has_tern,
+            "plugin_linked": pstat.plugin_linked,
+            "pending_wakes_count": pending_wakes_count,
+        })
+    }
+
     pub fn set_local_host_name(&self, name: &str) {
         let trimmed = name.trim();
         if !trimmed.is_empty() && trimmed != "local" {
@@ -129,6 +166,17 @@ impl LocalEngine {
                 b.host_name = cur_host.clone();
             }
             let bot_home = self.paths.bot_home(&b.slug);
+            b.home_dir = Some(bot_home.to_string_lossy().to_string());
+            if let Some(added) = crate::home::diff_new_working_dirs_from_soul(&bot_home) {
+                let mut merged = b.working_dirs.clone();
+                merged.extend(added);
+                let normalized = crate::paths::normalize_working_dirs(&merged, &bot_home);
+                if normalized != b.working_dirs {
+                    let _ = self.db.set_bot_working_dirs(&b.slug, normalized.clone());
+                    b.working_dirs = normalized;
+                }
+            }
+            b.working_dirs = crate::paths::normalize_working_dirs(&b.working_dirs, &bot_home);
             for c in &mut b.chats {
                 if c.tern_pane_id.is_none() {
                     crate::headless::inspect_and_heal_headless_chat(&self.db, &bot_home, c);
@@ -174,6 +222,18 @@ impl LocalEngine {
             input.host.trim().to_string()
         };
         let now = now_unix_ms();
+        let raw_dirs: Vec<String> = if !input.working_dirs.is_empty() {
+            input.working_dirs.clone()
+        } else {
+            input
+                .default_cwd
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| vec![s.to_string()])
+                .unwrap_or_default()
+        };
+        let norm_dirs = crate::paths::normalize_working_dirs(&raw_dirs, &self.paths.bot_home(&slug));
         let rec = BotRecord {
             id: format!("bot_{}", uuid::Uuid::new_v4().simple()),
             slug: slug.clone(),
@@ -186,7 +246,8 @@ impl LocalEngine {
             role,
             purpose,
             paused: false,
-            default_cwd: input.default_cwd.clone().filter(|s| !s.trim().is_empty()),
+            default_cwd: norm_dirs.first().cloned(),
+            working_dirs: norm_dirs,
             avatar_color: pick_avatar_color(&slug).to_string(),
             home_chat_id: None,
             created_at: now,
@@ -204,6 +265,7 @@ impl LocalEngine {
         }
         let _ = self.db.ensure_home_chat(&rec)?;
         let _ = materialize_preamble(&home_dir, &rec);
+        crate::home::seed_soul_working_dirs_state(&home_dir);
 
         self.show_bot(&slug)?
             .ok_or_else(|| "bot_missing_after_create".into())
@@ -257,6 +319,10 @@ impl LocalEngine {
         } else {
             None
         };
+        let is_soul = file.to_ascii_uppercase().contains("SOUL");
+        if is_soul && home_dir.join("SOUL.md").is_file() {
+            crate::home::seed_soul_working_dirs_state(&home_dir);
+        }
         write_home_file(&home_dir, file, content)?;
         if let Some(before) = before_memory
             && before != content
@@ -269,12 +335,20 @@ impl LocalEngine {
                 "Edited by owner",
             )?;
         }
-        if file.to_ascii_uppercase().contains("SOUL") {
+        if is_soul {
             let p = first_soul_purpose(content);
             if !p.is_empty() {
                 let _ = self
                     .db
                     .update_bot_fields(&rec.slug, None, None, None, Some(&p), None);
+            }
+            if let Some(added) = crate::home::diff_new_working_dirs_from_soul(&home_dir) {
+                let mut merged = rec.working_dirs.clone();
+                merged.extend(added);
+                let normalized = crate::paths::normalize_working_dirs(&merged, &home_dir);
+                if normalized != rec.working_dirs {
+                    let _ = self.db.set_bot_working_dirs(&rec.slug, normalized);
+                }
             }
         }
         let updated = self
@@ -389,21 +463,23 @@ impl LocalEngine {
                 &rec.automation_config,
                 &AutomationExecConfig::default(),
             );
-            let host_name = self.resolved_host(&rec);
-            if let Ok(Some(stub)) = crate::omp_persistent::prepare_launch_extension(
-                &self.paths,
-                &format!("chat_{}", chat.id),
-                &resolved_p.omp_persistent,
-                crate::omp_persistent::OmpLaunchContext {
-                    host: Some(host_name),
-                    bot_slug: Some(rec.slug.clone()),
-                    chat_id: Some(chat.id.clone()),
-                    auto_start: false,
-                    verify_cwd: rec.default_cwd.clone(),
-                    ..Default::default()
-                },
-            ) {
-                overrides.omp_extension_file = Some(stub);
+            if resolved_p.omp_persistent.enabled == Some(true) {
+                let host_name = self.resolved_host(&rec);
+                if let Ok(Some(stub)) = crate::omp_persistent::prepare_launch_extension(
+                    &self.paths,
+                    &format!("chat_{}", chat.id),
+                    &resolved_p.omp_persistent,
+                    crate::omp_persistent::OmpLaunchContext {
+                        host: Some(host_name),
+                        bot_slug: Some(rec.slug.clone()),
+                        chat_id: Some(chat.id.clone()),
+                        auto_start: false,
+                        verify_cwd: rec.default_cwd.clone(),
+                        ..Default::default()
+                    },
+                ) {
+                    overrides.omp_extension_file = Some(stub);
+                }
             }
         }
         // [omp-persistent:end]
@@ -1210,18 +1286,58 @@ impl LocalEngine {
 
     fn dispatch_rpc(&self, method: &str, params: Value) -> Result<Value, String> {
         match method {
-            "ping" => {
-                let pstat = crate::remote_install::detect_local_installed_plugin_status();
+            "ping" => Ok(self.build_ping_payload()),
+            "host.sync_bundle" => {
+                let reconcile_live_panes: Option<Vec<u64>> = params
+                    .get("reconcile_live_panes")
+                    .and_then(Value::as_array)
+                    .map(|arr| arr.iter().filter_map(Value::as_u64).collect());
+                let grace_ms = params
+                    .get("grace_ms")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(10_000)
+                    .max(0);
+                let max_attempts = params
+                    .get("max_wake_attempts")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(crate::headless::MAX_WAKE_ATTEMPTS as u64)
+                    as u32;
+                let wake_limit = params
+                    .get("wake_limit")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(50) as usize;
+                let cleared_stale_panes = if let Some(ref live_ids) = reconcile_live_panes {
+                    self.db
+                        .reconcile_live_panes(live_ids, now_unix_ms() - grace_ms)?
+                } else {
+                    0
+                };
+                let cur = self.local_host_name();
+                let bots = self.list_bots()?;
+                let mut items = self.db.list_items(None, false)?;
+                for it in &mut items {
+                    if it.host_name == "local" && cur != "local" {
+                        it.host_name = cur.clone();
+                        if let Some((_, s)) = it.bot_ref.split_once('/') {
+                            it.bot_ref = format!("{cur}/{s}");
+                        }
+                    }
+                }
+                let mut automations = self.db.list_automations(None)?;
+                for a in &mut automations {
+                    normalize_automation_bot_ref(a, &cur);
+                }
+                let pending_wakes =
+                    self.db
+                        .list_pending_wakes(None, None, max_attempts, wake_limit)?;
+                let ping = self.build_ping_payload();
                 Ok(json!({
-                    "ok": true,
-                    "host": self.local_host_name(),
-                    "version": crate::version::PKG_VERSION,
-                    "build_id": crate::version::BUILD_ID,
-                    "os": crate::version::TARGET_OS,
-                    "arch": crate::version::TARGET_ARCH,
-                    "plugin_version": pstat.installed_stamp,
-                    "has_tern": pstat.has_tern,
-                    "plugin_linked": pstat.plugin_linked,
+                    "ping": ping,
+                    "bots": bots,
+                    "items": items,
+                    "automations": automations,
+                    "pending_wakes": pending_wakes,
+                    "cleared_stale_panes": cleared_stale_panes,
                 }))
             }
             "bots.list" => Ok(json!({ "bots": self.list_bots()? })),
@@ -1273,8 +1389,88 @@ impl LocalEngine {
                     role,
                     auto_cfg.as_ref(),
                 )?;
-                let _ = materialize_preamble(&self.paths.bot_home(&rec.slug), &rec);
+                let bot_home = self.paths.bot_home(&rec.slug);
+                let has_wd_op = params.get("working_dirs").is_some()
+                    || params.get("clear_working_dirs").and_then(Value::as_bool) == Some(true)
+                    || params.get("add_working_dirs").is_some()
+                    || params.get("remove_working_dirs").is_some()
+                    || params.get("discover_working_dirs").and_then(Value::as_bool) == Some(true);
+                if has_wd_op {
+                    let mut next_dirs = if params.get("clear_working_dirs").and_then(Value::as_bool) == Some(true) {
+                        Vec::new()
+                    } else if let Some(v) = params.get("working_dirs") {
+                        let arr: Vec<String> = if v.is_null() {
+                            Vec::new()
+                        } else {
+                            serde_json::from_value(v.clone())
+                                .map_err(|e| format!("invalid_params: working_dirs: {e}"))?
+                        };
+                        arr
+                    } else {
+                        rec.working_dirs.clone()
+                    };
+                    if let Some(v) = params.get("add_working_dirs") {
+                        let adds: Vec<String> = serde_json::from_value(v.clone())
+                            .map_err(|e| format!("invalid_params: add_working_dirs: {e}"))?;
+                        next_dirs.extend(adds);
+                    }
+                    if params.get("discover_working_dirs").and_then(Value::as_bool) == Some(true) {
+                        let found = crate::home::discover_working_dirs_from_soul(&bot_home);
+                        next_dirs.extend(found);
+                    }
+                    if let Some(v) = params.get("remove_working_dirs") {
+                        let rms: Vec<String> = serde_json::from_value(v.clone())
+                            .map_err(|e| format!("invalid_params: remove_working_dirs: {e}"))?;
+                        let rm_keys: std::collections::HashSet<String> = rms
+                            .iter()
+                            .filter_map(|s| crate::paths::expand_tilde_and_clean_dir(s))
+                            .map(|s| crate::paths::dir_compare_key(&s))
+                            .collect();
+                        next_dirs.retain(|d| {
+                            let key = crate::paths::expand_tilde_and_clean_dir(d)
+                                .map(|s| crate::paths::dir_compare_key(&s))
+                                .unwrap_or_else(|| crate::paths::dir_compare_key(d));
+                            !rm_keys.contains(&key)
+                        });
+                    }
+                    let normalized = crate::paths::normalize_working_dirs(&next_dirs, &bot_home);
+                    self.db.set_bot_working_dirs(slug, normalized)?;
+                }
+                let _ = materialize_preamble(&bot_home, &rec);
                 Ok(json!({ "bot": self.show_bot(slug)? }))
+            }
+            "bots.discover_working_dirs" => {
+                let slug = req_str(&params, "slug")?;
+                let apply = params.get("apply").and_then(Value::as_bool).unwrap_or(true);
+                let rec = self
+                    .db
+                    .get_bot_by_slug(slug)?
+                    .ok_or_else(|| format!("bot_not_found: '{slug}'"))?;
+                let bot_home = self.paths.bot_home(&rec.slug);
+                let discovered = crate::home::discover_working_dirs_from_soul(&bot_home);
+                let prev_norm = crate::paths::normalize_working_dirs(&rec.working_dirs, &bot_home);
+                let prev_keys: std::collections::HashSet<String> = prev_norm
+                    .iter()
+                    .map(|d| crate::paths::dir_compare_key(d))
+                    .collect();
+                let mut merged = prev_norm;
+                let mut added_count = 0usize;
+                for d in &discovered {
+                    let k = crate::paths::dir_compare_key(d);
+                    if !prev_keys.contains(&k) {
+                        added_count += 1;
+                    }
+                    merged.push(d.clone());
+                }
+                let normalized = crate::paths::normalize_working_dirs(&merged, &bot_home);
+                if apply && (normalized != rec.working_dirs || added_count > 0) {
+                    self.db.set_bot_working_dirs(slug, normalized)?;
+                }
+                Ok(json!({
+                    "discovered": discovered,
+                    "added_count": added_count,
+                    "bot": self.show_bot(slug)?,
+                }))
             }
             "bots.set_paused" => {
                 let slug = req_str(&params, "slug")?;
@@ -1364,6 +1560,14 @@ impl LocalEngine {
                 let session_name = params.get("session_name").and_then(Value::as_str);
                 self.db
                     .update_chat_pane(chat_id, session_name, pane_id, Some("open"))?;
+                Ok(json!({ "ok": true }))
+            }
+            "bots.clear_closed_pane" => {
+                let pane_id = params
+                    .get("pane_id")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| "invalid_params: missing numeric pane_id".to_string())?;
+                self.db.clear_closed_pane_id(pane_id)?;
                 Ok(json!({ "ok": true }))
             }
             "bots.resolve_thread_chat" => {
@@ -1605,68 +1809,22 @@ impl LocalEngine {
                     .ok_or_else(|| "invalid_params: missing numeric id".to_string())?;
                 let expected_version = params.get("expected_version").and_then(Value::as_i64);
                 let status = match params.get("status").and_then(Value::as_str) {
-                    Some(s) => Some(
-                        WorkItemStatus::from_str_lossy(s)
-                            .ok_or_else(|| format!("invalid_status: '{s}'"))?,
-                    ),
-                    None => None,
-                };
-                let ask = match params.get("ask").and_then(Value::as_str) {
-                    Some(q) if !q.trim().is_empty() => {
-                        let options: Vec<AskOption> = params
-                            .get("options")
-                            .cloned()
-                            .and_then(|v| serde_json::from_value(v).ok())
-                            .unwrap_or_default();
-                        let recommended = params
-                            .get("recommended")
-                            .and_then(Value::as_u64)
-                            .map(|v| v as usize);
-                        let multi = params
-                            .get("multi")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false);
-                        let context = params
-                            .get("comment")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string();
-                        Some(NeedsYouAsk {
-                            comment_id: String::new(),
-                            context,
-                            question: q.trim().to_string(),
-                            options,
-                            recommended,
-                            multi,
-                        })
+                    Some(s) => {
+                        let norm = s.trim().to_ascii_lowercase().replace('-', "_");
+                        if norm == "needs_you" || norm == "needsyou" {
+                            return Err("invalid_status: 'needs_you' has been removed; ask the owner directly in chat".into());
+                        }
+                        Some(
+                            WorkItemStatus::from_str_lossy(s)
+                                .ok_or_else(|| format!("invalid_status: '{s}'"))?,
+                        )
                     }
-                    _ => None,
-                };
-                let explicit_chat = params.get("origin_chat_id").and_then(Value::as_str);
-                let pane_id = params.get("pane_id").and_then(Value::as_u64);
-                let resolved_chat_id = if (status == Some(WorkItemStatus::NeedsYou) || ask.is_some())
-                    && (explicit_chat.is_some() || pane_id.is_some())
-                {
-                    self.db
-                        .get_item_detail(item_id)?
-                        .and_then(|d| {
-                            d.item
-                                .bot_ref
-                                .split_once('/')
-                                .map(|(_, s)| s.to_string())
-                                .or_else(|| Some(d.item.bot_ref))
-                        })
-                        .and_then(|slug| self.db.get_bot_by_slug(&slug).ok().flatten())
-                        .and_then(|rec| {
-                            self.resolve_origin_chat_id(&rec.id, explicit_chat, pane_id, None)
-                        })
-                } else {
-                    None
+                    None => None,
                 };
                 let item = self.db.update_item(UpdateItemInput {
                     item_id,
                     expected_version,
-                    origin_chat_id: resolved_chat_id,
+                    origin_chat_id: None,
                     title: params
                         .get("title")
                         .and_then(Value::as_str)
@@ -1688,7 +1846,6 @@ impl LocalEngine {
                         .get("comment")
                         .and_then(Value::as_str)
                         .map(ToString::to_string),
-                    ask,
                     force: params.get("force").and_then(Value::as_bool).unwrap_or(false),
                     reason: params
                         .get("reason")
@@ -1696,133 +1853,6 @@ impl LocalEngine {
                         .map(ToString::to_string),
                 })?;
                 Ok(json!({ "item": item }))
-            }
-            "items.answer" => {
-                let item_id = params
-                    .get("id")
-                    .and_then(Value::as_i64)
-                    .ok_or_else(|| "invalid_params: missing numeric id".to_string())?;
-                let text = req_str(&params, "text")?;
-                let comment_id = params.get("comment_id").and_then(Value::as_str);
-                let actor = params
-                    .get("actor")
-                    .and_then(Value::as_str)
-                    .unwrap_or("owner");
-                let pre_detail = self
-                    .db
-                    .get_item_detail(item_id)?
-                    .ok_or_else(|| format!("item_not_found: {item_id}"))?;
-                let item: WorkItemSummary =
-                    self.db.answer_item(item_id, comment_id, text, actor)?;
-                // Sync allowlist member approval if linked to an external member request.
-                let lower = text.trim().to_ascii_lowercase();
-                let mut has_member_link = false;
-                let mut member_denied = false;
-                for link in &item.links {
-                    if link.kind == "member" {
-                        has_member_link = true;
-                        if lower.contains("cho phép") || lower == "allow" || lower == "yes" {
-                            let _ = self.db.set_member_allowed(&link.ref_value, true);
-                        } else if lower.contains("từ chối") || lower == "deny" || lower == "no" {
-                            member_denied = true;
-                            let _ = self.db.set_member_allowed(&link.ref_value, false);
-                        }
-                    }
-                }
-                let dispatch_links: Vec<String> = pre_detail
-                    .item
-                    .links
-                    .iter()
-                    .filter(|l| l.kind == "dispatch")
-                    .map(|l| l.ref_value.clone())
-                    .collect();
-                let mut replied_mail_ids = Vec::new();
-                let mut reply_errors = Vec::new();
-                for link in &pre_detail.item.links {
-                    if link.kind == "mail" {
-                        match self.db.reply_to_mail(&link.ref_value, actor, text) {
-                            Ok(reply) => {
-                                replied_mail_ids.push(link.ref_value.clone());
-                                let target_did = reply
-                                    .dispatch_id
-                                    .as_deref()
-                                    .or_else(|| dispatch_links.first().map(String::as_str));
-                                if let Some(did) = target_did {
-                                    let _ = self.db.update_dispatch_progress(
-                                        did,
-                                        Some("running"),
-                                        Some("Owner answered Needs You"),
-                                    );
-                                }
-                            }
-                            Err(e) => reply_errors.push(e),
-                        }
-                    }
-                }
-                let bot_slug_opt = item
-                    .bot_ref
-                    .split_once('/')
-                    .map(|(_, s)| s)
-                    .or_else(|| (!item.bot_ref.trim().is_empty()).then_some(item.bot_ref.as_str()));
-                let owner_bot = bot_slug_opt.and_then(|s| self.db.get_bot_by_slug(s).ok().flatten());
-                let target_chat_id = item
-                    .origin_chat_id
-                    .clone()
-                    .or_else(|| owner_bot.as_ref().and_then(|b| b.home_chat_id.clone()));
-                let ask_part = pre_detail
-                    .item
-                    .pending_ask
-                    .as_ref()
-                    .map(|a| format!("\nQuestion: {}", a.question))
-                    .unwrap_or_default();
-                let unblocked_note = if !replied_mail_ids.is_empty() && reply_errors.is_empty() {
-                    "\n(Escalated worker question has already been replied to directly.)"
-                } else if !reply_errors.is_empty() {
-                    "\n(Note: escalated worker is no longer active to receive a direct mail reply.)"
-                } else {
-                    ""
-                };
-                let turn_body = format!(
-                    "Owner answered Needs You Work Item #{item_id} \"{}\":{ask_part}\nAnswer: {}\nInspect item details if needed: `{} item show {item_id}`.{unblocked_note}",
-                    item.title,
-                    text.trim(),
-                    crate::preamble::CLI_BIN,
-                );
-                let answer_mail_id = if let Some(rec) = &owner_bot {
-                    self.db
-                        .send_mail(NewMailInput {
-                            from_addr: format!("owner:{actor}"),
-                            to_addr: format!("bot:{}/{}", rec.host_name, rec.slug),
-                            to_chat_id: target_chat_id.clone(),
-                            run_id: None,
-                            dispatch_id: None,
-                            item_id: Some(item_id),
-                            msg_type: "item_answer".into(),
-                            subject: format!("Answer for Item #{item_id}"),
-                            body: turn_body.clone(),
-                            payload_json: None,
-                            reply_to_id: None,
-                            thread_key: Some(format!("item:{item_id}")),
-                            wake_state: None,
-                            wake_mode: None,
-                        })
-                        .ok()
-                        .map(|m| m.id)
-                } else {
-                    None
-                };
-                let skip_bot_nudge = owner_bot.as_ref().map(|b| b.paused).unwrap_or(true)
-                    || (has_member_link && member_denied)
-                    || (!replied_mail_ids.is_empty() && reply_errors.is_empty());
-                Ok(json!({
-                    "item": item,
-                    "bot_slug": owner_bot.as_ref().map(|b| b.slug.clone()),
-                    "target_chat_id": target_chat_id,
-                    "turn_body": turn_body,
-                    "mail_id": answer_mail_id,
-                    "replied_mail_ids": replied_mail_ids,
-                    "skip_bot_nudge": skip_bot_nudge,
-                }))
             }
             "items.comment" => {
                 let item_id = params
@@ -1840,7 +1870,6 @@ impl LocalEngine {
                     status: None,
                     wait_note: None,
                     comment_body: Some(text.to_string()),
-                    ask: None,
                     force: false,
                     reason: None,
                 })?;
@@ -2276,7 +2305,7 @@ impl LocalEngine {
                 Ok(json!({ "dispatch": dispatch }))
             }
             "mail.send" | "mail.deliver" => {
-                let from = self.normalize_local_bot_addr(req_str(&params, "from")?);
+                let from = self.normalize_from_addr(req_str(&params, "from")?);
                 let to = self.normalize_local_bot_addr(req_str(&params, "to")?);
                 let body = req_str(&params, "body")?;
                 let msg_type = params

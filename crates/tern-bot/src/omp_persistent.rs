@@ -120,14 +120,14 @@ fn clean_opt(v: Option<&str>) -> Option<String> {
 }
 
 /// Generate a per-session `.ts` extension stub pointing at the materialized
-/// `omp-persistent/index.ts`. Returns `Ok(None)` when disabled globally or via config.
+/// `omp-persistent/index.ts`. Returns `Ok(None)` when disabled globally or not explicitly opted in.
 pub fn prepare_launch_extension(
     paths: &Paths,
     launch_key: &str,
     cfg: &OmpPersistentConfig,
     ctx: OmpLaunchContext,
 ) -> Result<Option<PathBuf>, String> {
-    if is_globally_disabled() || cfg.enabled == Some(false) {
+    if is_globally_disabled() || cfg.enabled != Some(true) {
         return Ok(None);
     }
 
@@ -432,7 +432,6 @@ fn comment_user_item(engine: &LocalEngine, user_item_id: Option<i64>, note: &str
             status: None,
             wait_note: None,
             comment_body: Some(note.to_string()),
-            ask: None,
             force: false,
             reason: None,
         });
@@ -623,6 +622,19 @@ mod tests {
             crate::version::BUILD_ID
         );
 
+        let default_cfg = OmpPersistentConfig::default();
+        assert!(
+            prepare_launch_extension(
+                &eng.paths,
+                "chat_default_opt_in",
+                &default_cfg,
+                OmpLaunchContext::default()
+            )
+            .unwrap()
+            .is_none(),
+            "omp-persistent must stay disabled unless explicitly enabled == Some(true)"
+        );
+
         let disabled = OmpPersistentConfig {
             enabled: Some(false),
             ..Default::default()
@@ -690,6 +702,7 @@ mod tests {
                 model: None,
                 effort: None,
                 default_cwd: None,
+                working_dirs: Vec::new(),
             })
             .unwrap();
 

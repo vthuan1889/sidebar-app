@@ -189,9 +189,9 @@ impl BotRole {
 #[serde(rename_all = "snake_case")]
 pub enum BotRunStatus {
     #[default]
+    #[serde(alias = "needs_you")]
     Idle,
     Working,
-    NeedsYou,
     Paused,
     Offline,
     Error,
@@ -382,11 +382,13 @@ pub struct BotSummary {
     #[serde(default)]
     pub home_chat_id: Option<String>,
     #[serde(default)]
+    pub home_dir: Option<String>,
+    #[serde(default)]
+    pub working_dirs: Vec<String>,
+    #[serde(default)]
     pub chats: Vec<BotChatSummary>,
     #[serde(default)]
     pub workers: Vec<BotWorkerSummary>,
-    #[serde(default)]
-    pub needs_you_count: u32,
     #[serde(default)]
     pub open_items_count: u32,
     #[serde(default)]
@@ -432,4 +434,6 @@ pub struct CreateBotInput {
     pub role: Option<BotRole>,
     #[serde(default)]
     pub default_cwd: Option<String>,
+    #[serde(default)]
+    pub working_dirs: Vec<String>,
 }

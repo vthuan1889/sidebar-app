@@ -190,14 +190,13 @@ pub fn handle_webhook_http_connection(
         Ok(ExternalDispatchOutcome::Delivered { mail_id }) => {
             write_http(&mut stream, 200, &json!({ "ok": true, "delivered": true, "mail_id": mail_id }));
         }
-        Ok(ExternalDispatchOutcome::PendingApproval { item_id, member_id }) => {
+        Ok(ExternalDispatchOutcome::PendingApproval { member_id }) => {
             write_http(
                 &mut stream,
                 202,
                 &json!({
                     "ok": true,
                     "pending_approval": true,
-                    "needs_you_item_id": item_id,
                     "member_id": member_id
                 }),
             );

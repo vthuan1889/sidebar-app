@@ -571,5 +571,36 @@ pub fn apply_all(conn: &Connection) -> rusqlite::Result<()> {
             [now_unix_ms()],
         )?;
     }
+    if current < 11 {
+        ensure_column_if_table_exists(
+            conn,
+            "automations",
+            "description",
+            "TEXT NOT NULL DEFAULT ''",
+        )?;
+        conn.execute(
+            "INSERT INTO schema_migrations(version, applied_at) VALUES (11, ?1)",
+            [now_unix_ms()],
+        )?;
+    }
+    if current < 12 {
+        ensure_column_if_table_exists(conn, "mail_messages", "from_chat_id", "TEXT")?;
+        ensure_index_if_table_exists(
+            conn,
+            "idx_mail_to_chat",
+            "mail_messages",
+            "to_chat_id, wake_state, created_at ASC",
+        )?;
+        ensure_index_if_table_exists(
+            conn,
+            "idx_mail_from_to_thread",
+            "mail_messages",
+            "from_addr, to_addr, thread_key, created_at DESC",
+        )?;
+        conn.execute(
+            "INSERT INTO schema_migrations(version, applied_at) VALUES (12, ?1)",
+            [now_unix_ms()],
+        )?;
+    }
     Ok(())
 }

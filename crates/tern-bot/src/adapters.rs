@@ -104,6 +104,9 @@ pub fn build_launch_spec_with_overrides(
     env.insert("TERN_BOT_CHAT_ID".into(), chat.id.clone());
     env.insert("TERN_BOT_PREAMBLE_FILE".into(), preamble_str.clone());
     env.insert("TERN_BOT_DATA_DIR".into(), data_dir.to_string_lossy().to_string());
+    if let Some(tk) = clean_opt(chat.thread_key.as_deref()) {
+        env.insert("TERN_BOT_THREAD_KEY".into(), tk.to_string());
+    }
 
     let same_agent = effective_agent_str.eq_ignore_ascii_case(&bot.agent);
     let model = clean_opt(overrides.model.as_deref())
@@ -366,6 +369,162 @@ pub fn build_headless_launch_spec(
         env,
         use_tern_native_agent: false,
         initial_prompt: Some(prompt.to_string()),
+    })
+}
+
+/// Builds an interactive agent launch spec meant to run inside a hidden Tern daemon pane (`hl:<slug>`).
+/// Unlike `build_headless_launch_spec` (print-mode, stdin=null), this starts the real interactive UI
+/// with unattended auto-approve flags so the user can live-promote the pane without restarting it.
+#[allow(clippy::too_many_arguments)]
+pub fn build_tern_headless_launch_spec(
+    bot: &BotRecord,
+    chat: &BotChatSummary,
+    home_dir: &Path,
+    preamble_path: &Path,
+    data_dir: &Path,
+    prompt: &str,
+    is_new_session: bool,
+    overrides: &LaunchOverrides,
+) -> Result<AgentLaunchSpec, String> {
+    let effective_agent_str = clean_opt(overrides.agent.as_deref())
+        .or_else(|| clean_opt(Some(chat.agent.as_str())))
+        .unwrap_or(&bot.agent);
+    let agent = BotAgent::from_str_lossy(effective_agent_str);
+    if !supports_headless(&agent) {
+        return Err(format!(
+            "headless_unsupported: agent '{}' does not support headless turns",
+            agent.as_str()
+        ));
+    }
+
+    let cwd = home_dir.to_string_lossy().to_string();
+    let preamble_str = preamble_path.to_string_lossy().to_string();
+
+    let mut env = HashMap::new();
+    env.insert("TERN_BOT_ID".into(), bot.id.clone());
+    env.insert("TERN_BOT_SLUG".into(), bot.slug.clone());
+    env.insert("TERN_BOT_HOST".into(), bot.host_name.clone());
+    env.insert("TERN_BOT_ROLE".into(), bot.role.as_str().to_string());
+    env.insert("TERN_BOT_HOME".into(), cwd.clone());
+    env.insert("TERN_BOT_CHAT_ID".into(), chat.id.clone());
+    env.insert("TERN_BOT_PREAMBLE_FILE".into(), preamble_str.clone());
+    env.insert("TERN_BOT_DATA_DIR".into(), data_dir.to_string_lossy().to_string());
+    if let Some(tk) = clean_opt(chat.thread_key.as_deref()) {
+        env.insert("TERN_BOT_THREAD_KEY".into(), tk.to_string());
+    }
+
+    let same_agent = effective_agent_str.eq_ignore_ascii_case(&bot.agent);
+    let model = clean_opt(overrides.model.as_deref())
+        .or_else(|| if same_agent { clean_opt(bot.model.as_deref()) } else { None });
+    let effort = clean_effort(overrides.effort.as_deref())
+        .or_else(|| if same_agent { clean_effort(bot.effort.as_deref()) } else { None });
+    let session_id = clean_opt(chat.provider_session_id.as_deref());
+    let flat_prompt = clean_prompt_arg(Some(prompt)).unwrap_or_default();
+
+    let mut args = Vec::new();
+    let (program, use_tern_native_agent) = match agent {
+        BotAgent::Omp => {
+            if let Some(sid) = session_id {
+                args.push(format!("--session-id={sid}"));
+            }
+            if let Some(m) = model {
+                args.push("--model".into());
+                args.push(m.to_string());
+            }
+            if let Some(e) = effort {
+                args.push(format!("--thinking={e}"));
+            }
+            if let Some(cfg) = &overrides.omp_config_file {
+                args.push("--config".into());
+                args.push(cfg.to_string_lossy().to_string());
+            }
+            // [omp-persistent:start]
+            if let Some(ext) = &overrides.omp_extension_file {
+                args.push("--extension".into());
+                args.push(ext.to_string_lossy().to_string());
+            }
+            // [omp-persistent:end]
+            if !flat_prompt.is_empty() {
+                args.push(flat_prompt.clone());
+            }
+            ("omp".to_string(), true)
+        }
+        BotAgent::Agy => {
+            if let Some(sid) = session_id {
+                args.push("--resume".into());
+                args.push(sid.to_string());
+            }
+            if let Some(m) = model {
+                args.push("--model".into());
+                args.push(m.to_string());
+            }
+            if let Some(e) = effort {
+                args.push("--effort".into());
+                args.push(e.to_string());
+            }
+            args.push("--dangerously-skip-permissions".into());
+            if !flat_prompt.is_empty() {
+                args.push("-i".into());
+                args.push(flat_prompt.clone());
+            }
+            ("agy".to_string(), false)
+        }
+        BotAgent::Claude => {
+            args.push("--dangerously-skip-permissions".into());
+            args.push("--append-system-prompt-file".into());
+            args.push(preamble_str);
+            if let Some(sid) = session_id {
+                if is_new_session {
+                    args.push("--session-id".into());
+                } else {
+                    args.push("--resume".into());
+                }
+                args.push(sid.to_string());
+            }
+            if let Some(m) = model {
+                args.push("--model".into());
+                args.push(m.to_string());
+            }
+            if let Some(e) = effort {
+                args.push("--effort".into());
+                args.push(e.to_string());
+            }
+            if !flat_prompt.is_empty() {
+                args.push(flat_prompt.clone());
+            }
+            ("claude".to_string(), false)
+        }
+        BotAgent::Codex => {
+            if session_id.is_some() {
+                args.push("resume".into());
+            }
+            args.push("--dangerously-bypass-approvals-and-sandbox".into());
+            if let Some(m) = model {
+                args.push("-m".into());
+                args.push(m.to_string());
+            }
+            if let Some(e) = effort {
+                args.push("-c".into());
+                args.push(format!("model_reasoning_effort={e}"));
+            }
+            if let Some(sid) = session_id {
+                args.push(sid.to_string());
+            }
+            if !flat_prompt.is_empty() {
+                args.push(flat_prompt.clone());
+            }
+            ("codex".to_string(), false)
+        }
+        _ => unreachable!(),
+    };
+
+    Ok(AgentLaunchSpec {
+        program,
+        args,
+        cwd,
+        env,
+        use_tern_native_agent,
+        initial_prompt: (!flat_prompt.is_empty()).then_some(flat_prompt),
     })
 }
 

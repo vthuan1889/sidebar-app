@@ -260,6 +260,13 @@ local function name_has_bot_prefix(name: string?): boolean
 	return string.sub(lower, 1, 4) == "bot:" or string.sub(lower, 1, 6) == "ttbot:"
 end
 
+local function is_headless_bg_session(sess: any): boolean
+	if type(sess) ~= "table" or type(sess.name) ~= "string" then
+		return false
+	end
+	return string.sub(string.lower(sess.name), 1, 3) == "hl:"
+end
+
 local function build_bot_index(bots_snap: any): ({ [string]: boolean }, { [string]: boolean })
 	local names: { [string]: boolean } = {}
 	local cwds: { [string]: boolean } = {}
@@ -486,7 +493,7 @@ function M.all_sessions(snap: any, now_sec: number?): { any }
 	local live_sessions = if snap and type(snap.sessions) == "table" then snap.sessions else {}
 
 	for _, s in ipairs(live_sessions) do
-		if not is_overview_placeholder(s) then
+		if not is_overview_placeholder(s) and not is_headless_bg_session(s) then
 			local skey = M.skey_of(s)
 			local closed_at = closing_skeys[skey]
 			if not (closed_at and (now - closed_at) < CLOSING_TTL_SECS) then
@@ -499,7 +506,13 @@ function M.all_sessions(snap: any, now_sec: number?): { any }
 	-- Deterministic order for dormant saved sessions
 	local dormant_keys: { string } = {}
 	for skey, saved in pairs(M.persisted.saved_sessions) do
-		if not live_seen[skey] and type(saved) == "table" and type(saved.name) == "string" and saved.name ~= "" then
+		if
+			not live_seen[skey]
+			and type(saved) == "table"
+			and type(saved.name) == "string"
+			and saved.name ~= ""
+			and string.sub(string.lower(saved.name), 1, 3) ~= "hl:"
+		then
 			if not (saved.name == "Kanban Tổng quan" and (saved.host_kind == "local" or saved.host_kind == "" or saved.host_kind == nil)) then
 				table.insert(dormant_keys, skey)
 			end
@@ -632,7 +645,7 @@ function M.apply_snapshot(snap: any, now_sec: number?): boolean
 
 	local changed = false
 	for _, s in ipairs(live_sessions) do
-		if not is_overview_placeholder(s) then
+		if not is_overview_placeholder(s) and not is_headless_bg_session(s) then
 			local skey = M.skey_of(s)
 			if not closing_skeys[skey] then
 				local hname = if type(s.host_name) == "string" and s.host_name ~= "" then s.host_name else "local"
@@ -1327,6 +1340,9 @@ local function collect_attention_with_ctx(
 
 	-- Live waiting/unread/marked tabs & panes from Tern window snapshot (passive, native Tern state only)
 	for _, s in ipairs(sessions) do
+		if is_headless_bg_session(s) then
+			continue
+		end
 		local skey = M.skey_of(s)
 		local stage = M.persisted.groups[skey] or "todo"
 		local stage_meta = M.STAGE_META[stage] or M.STAGE_META.todo
@@ -1484,21 +1500,164 @@ local function project_tab(t: any): { [string]: any }
 	}
 end
 
-local function sanitize_working_dirs(raw: any): { string }
+local function is_win_drive_root(s: string): boolean
+	return #s == 3 and string.match(s, "^%a:[\\/]$") ~= nil
+end
+
+local function clean_dir_display(raw: string): string
+	local s = string.gsub(raw, "^%s*(.-)%s*$", "%1")
+	while #s > 1 and (string.sub(s, -1) == "/" or string.sub(s, -1) == "\\") and not is_win_drive_root(s) do
+		s = string.sub(s, 1, -2)
+	end
+	return s
+end
+
+local function dir_compare_key(path: string): string
+	local s = string.gsub(path, "^%s*(.-)%s*$", "%1")
+	if string.sub(s, 1, 4) == "\\\\?\\" then
+		s = string.sub(s, 5)
+	end
+	local had_backslash = string.find(s, "\\", 1, true) ~= nil
+	s = string.gsub(s, "\\", "/")
+
+	local is_unc = string.sub(s, 1, 2) == "//" and string.sub(s, 1, 3) ~= "///"
+	local starts_with_drive = string.match(s, "^%a:") ~= nil
+
+	local prefix = ""
+	local rest = s
+	local is_abs = false
+	if is_unc then
+		local after = string.sub(s, 3)
+		local server, share, tail = string.match(after, "^([^/]+)/+([^/]+)(.*)$")
+		if server and share then
+			prefix = "//" .. server .. "/" .. share
+			rest = tail or ""
+		else
+			prefix = "//"
+			rest = after
+		end
+		is_abs = true
+	elseif starts_with_drive then
+		if string.match(s, "^%a:/") ~= nil then
+			prefix = string.sub(s, 1, 3)
+			rest = string.sub(s, 4)
+			is_abs = true
+		else
+			prefix = string.sub(s, 1, 2)
+			rest = string.sub(s, 3)
+			is_abs = false
+		end
+	elseif string.sub(s, 1, 1) == "/" then
+		prefix = "/"
+		rest = string.sub(s, 2)
+		is_abs = true
+	end
+
+	local parts: { string } = {}
+	for seg in string.gmatch(rest, "[^/]+") do
+		if seg ~= "." then
+			if seg == ".." then
+				if #parts > 0 and parts[#parts] ~= ".." then
+					table.remove(parts)
+				elseif not is_abs and not is_unc then
+					table.insert(parts, "..")
+				end
+			else
+				table.insert(parts, seg)
+			end
+		end
+	end
+
+	local norm: string
+	if prefix == "" then
+		norm = table.concat(parts, "/")
+	elseif #parts == 0 then
+		norm = prefix
+	elseif string.sub(prefix, -1) == "/" then
+		norm = prefix .. table.concat(parts, "/")
+	else
+		norm = prefix .. "/" .. table.concat(parts, "/")
+	end
+
+	while #norm > 1 and string.sub(norm, -1) == "/" do
+		if norm == "//" or string.match(norm, "^%a:/$") ~= nil then
+			break
+		end
+		norm = string.sub(norm, 1, -2)
+	end
+
+	if is_unc or had_backslash or starts_with_drive then
+		norm = string.lower(norm)
+	end
+	return norm
+end
+
+local function is_fs_root_key(key: string): boolean
+	if key == "" or key == "/" or key == "//" then
+		return true
+	end
+	return string.match(key, "^%a:/?$") ~= nil
+end
+
+local function is_strict_subpath_key(child_key: string, parent_key: string): boolean
+	if parent_key == "" or #child_key <= #parent_key then
+		return false
+	end
+	if string.sub(child_key, 1, #parent_key) ~= parent_key then
+		return false
+	end
+	return string.sub(parent_key, -1) == "/" or string.sub(child_key, #parent_key + 1, #parent_key + 1) == "/"
+end
+
+local function sanitize_working_dirs(raw: any, home_dir: string?): { string }
 	local out: { string } = {}
 	if type(raw) ~= "table" then
 		return out
 	end
+	local home_key: string? = nil
+	if type(home_dir) == "string" then
+		local hc = clean_dir_display(home_dir)
+		if hc ~= "" then
+			local hk = dir_compare_key(hc)
+			if not is_fs_root_key(hk) then
+				home_key = hk
+			end
+		end
+	end
+	local seen: { [string]: boolean } = {}
+	local deduped: { { clean: string, key: string } } = {}
 	for _, v in ipairs(raw) do
 		if type(v) == "string" then
-			local t = string.gsub(v, "^%s*(.-)%s*$", "%1")
-			if t ~= "" then
-				table.insert(out, t)
+			local clean = clean_dir_display(v)
+			if clean ~= "" then
+				local key = dir_compare_key(clean)
+				if
+					not is_fs_root_key(key)
+					and not (home_key ~= nil and (key == home_key or is_strict_subpath_key(key, home_key)))
+					and not seen[key]
+				then
+					seen[key] = true
+					table.insert(deduped, { clean = clean, key = key })
+				end
 			end
+		end
+	end
+	for i, entry in ipairs(deduped) do
+		local has_ancestor = false
+		for j, other in ipairs(deduped) do
+			if j ~= i and is_strict_subpath_key(entry.key, other.key) then
+				has_ancestor = true
+				break
+			end
+		end
+		if not has_ancestor then
+			table.insert(out, entry.clean)
 		end
 	end
 	return out
 end
+
+M.sanitize_working_dirs = sanitize_working_dirs
 
 local function project_session_item(item: any, sync_ctx: any?): { [string]: any }
 	local s = item.info
@@ -1693,7 +1852,7 @@ local function index_live_snap(snap: any, bots_snap: any): {
 
 	if type(snap) == "table" and type(snap.sessions) == "table" then
 		for _, s in ipairs(snap.sessions) do
-			if type(s) == "table" then
+			if type(s) == "table" and not is_headless_bg_session(s) then
 				local skey = M.skey_of(s)
 				local tabs = s.tabs
 				if type(tabs) == "table" and #tabs > 0 then
@@ -1935,6 +2094,7 @@ local function project_bot_summary(
 					updated_at = upd,
 					headless_state = if type(c.headless_state) == "string" and c.headless_state ~= "" then c.headless_state else nil,
 					headless_pid = tonumber(c.headless_pid),
+					headless_pane_id = tonumber(c.headless_pane_id),
 					headless_started_at = tonumber(c.headless_started_at),
 					last_headless_at = tonumber(c.last_headless_at),
 					last_headless_error = if type(c.last_headless_error) == "string" and c.last_headless_error ~= "" then c.last_headless_error else nil,
@@ -2408,7 +2568,7 @@ local function project_bot_summary(
 			end
 		end
 	end
-	local working_dirs = sanitize_working_dirs(b.working_dirs)
+	local working_dirs = sanitize_working_dirs(b.working_dirs, home_dir)
 	local dept = office_depts.resolve(hname, if bot_is_local then "local" else "remote", slug, bref)
 	return {
 		id = tostring(b.id or ""),

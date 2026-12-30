@@ -509,6 +509,8 @@ enum MailCommands {
         #[arg(long)]
         item: Option<i64>,
         #[arg(long)]
+        to_chat: Option<String>,
+        #[arg(long)]
         nudge: bool,
         #[arg(long, default_value = "auto")]
         wake_mode: String,
@@ -558,8 +560,8 @@ enum MailCommands {
         body: Option<String>,
         #[arg(long)]
         body_file: Option<String>,
-        #[arg(long, default_value = "coordinator")]
-        from: String,
+        #[arg(long)]
+        from: Option<String>,
         #[arg(long)]
         nudge: bool,
         #[arg(long, default_value = "auto")]
@@ -649,6 +651,8 @@ enum AutoCommands {
         bot: String,
         #[arg(long)]
         name: String,
+        #[arg(long, short = 'd')]
+        description: Option<String>,
         #[arg(long)]
         cron: Option<String>,
         #[arg(long)]
@@ -680,6 +684,8 @@ enum AutoCommands {
         bot: Option<String>,
         #[arg(long)]
         name: Option<String>,
+        #[arg(long, short = 'd')]
+        description: Option<String>,
         #[arg(long)]
         cron: Option<String>,
         #[arg(long)]
@@ -726,7 +732,11 @@ enum AutoCommands {
     Enable { id: String },
     Disable { id: String },
     Delete { id: String },
-    RunNow { id: String },
+    RunNow {
+        id: String,
+        #[arg(long)]
+        bot: Option<String>,
+    },
     History {
         id: String,
         #[arg(long, default_value_t = 20)]
@@ -978,8 +988,8 @@ fn resolve_cli_from_addr(explicit: Option<String>, fallback: &str) -> String {
         .filter(|s| !s.is_empty());
     match explicit.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
         None => {
-            if let (Some(h), Some(sl)) = (env_host, env_slug) {
-                format!("bot:{h}/{sl}")
+            if let Some(sl) = env_slug {
+                format!("bot:{}/{sl}", env_host.unwrap_or_else(|| "local".into()))
             } else {
                 fallback.to_string()
             }
@@ -995,6 +1005,24 @@ fn resolve_cli_from_addr(explicit: Option<String>, fallback: &str) -> String {
             }
         }
     }
+}
+
+fn resolve_cli_from_chat_and_pane(resolved_from: &str) -> (Option<String>, Option<u64>) {
+    let Some(rest) = resolved_from.strip_prefix("bot:") else {
+        return (None, None);
+    };
+    let (env_chat, env_pane) = env_chat_and_pane();
+    let env_slug = std::env::var("TERN_BOT_SLUG")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if let Some(sl) = env_slug {
+        let (_, resolved_slug) = rest.split_once('/').unwrap_or(("local", rest));
+        if !resolved_slug.eq_ignore_ascii_case(&sl) {
+            return (None, None);
+        }
+    }
+    (env_chat, env_pane)
 }
 
 fn resolve_dispatch_id_from_env(paths: &Paths, explicit: Option<String>) -> Option<String> {
@@ -2261,14 +2289,19 @@ fn run(cli: Cli) -> Result<(), String> {
                 body_file,
                 thread,
                 item,
+                to_chat,
                 nudge,
                 wake_mode,
             } => {
                 let body_text = resolve_text_input(body, body_file, "--body", "--body-file")?;
                 let resolved_from = resolve_cli_from_addr(from, "owner");
+                let (from_chat_id, from_pane_id) = resolve_cli_from_chat_and_pane(&resolved_from);
                 let params = json!({
                     "from": resolved_from,
+                    "from_chat_id": from_chat_id,
+                    "from_pane_id": from_pane_id,
                     "to": to,
+                    "to_chat_id": to_chat,
                     "msg_type": msg_type,
                     "subject": subject,
                     "body": body_text,
@@ -2331,7 +2364,8 @@ fn run(cli: Cli) -> Result<(), String> {
                 let did = resolve_dispatch_id_from_env(&paths, dispatch_id);
                 let from_addr = from
                     .or_else(|| did.as_ref().map(|d| format!("dispatch:{d}")))
-                    .unwrap_or_else(|| "worker".into());
+                    .unwrap_or_else(|| resolve_cli_from_addr(None, "worker"));
+                let (from_chat_id, from_pane_id) = resolve_cli_from_chat_and_pane(&from_addr);
                 let to_addr = to.unwrap_or_else(|| "bot:local/orch".into());
                 let msg_id = if let Some(rid) = resume {
                     rid
@@ -2346,6 +2380,8 @@ fn run(cli: Cli) -> Result<(), String> {
                         .unwrap_or_default();
                     let send_params = json!({
                         "from": from_addr,
+                        "from_chat_id": from_chat_id,
+                        "from_pane_id": from_pane_id,
                         "to": to_addr,
                         "dispatch_id": did,
                         "msg_type": "question",
@@ -2518,10 +2554,22 @@ fn run(cli: Cli) -> Result<(), String> {
                 wake_mode,
             } => {
                 let body_text = resolve_text_input(body, body_file, "--body", "--body-file")?;
+                let from_was_default = from.is_none();
+                let resolved_from = resolve_cli_from_addr(from, "coordinator");
+                let (from_chat_id, from_pane_id) = if resolved_from.starts_with("bot:") {
+                    resolve_cli_from_chat_and_pane(&resolved_from)
+                } else if from_was_default {
+                    (None, env_chat_and_pane().1)
+                } else {
+                    (None, None)
+                };
                 let params = json!({
                     "id": id,
                     "body": body_text,
-                    "from": from,
+                    "from": resolved_from,
+                    "from_chat_id": from_chat_id,
+                    "from_pane_id": from_pane_id,
+                    "from_was_default": from_was_default,
                     "nudge": nudge,
                     "wake_mode": wake_mode,
                 });
@@ -2591,6 +2639,7 @@ fn run(cli: Cli) -> Result<(), String> {
             AutoCommands::Add {
                 bot,
                 name,
+                description,
                 cron,
                 every,
                 in_dur,
@@ -2622,6 +2671,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 let mut payload = json!({
                     "slug": br.slug,
                     "name": name,
+                    "description": description.unwrap_or_default(),
                     "trigger_kind": trigger_kind,
                     "trigger_spec": trigger_spec,
                     "prompt": prompt,
@@ -2652,6 +2702,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 id,
                 bot,
                 name,
+                description,
                 cron,
                 every,
                 in_dur,
@@ -2674,6 +2725,9 @@ fn run(cli: Cli) -> Result<(), String> {
                 let mut params = json!({ "id": id });
                 if let Some(n) = name {
                     params["name"] = json!(n);
+                }
+                if let Some(d) = description {
+                    params["description"] = json!(d);
                 }
                 let trigger_pair: Option<(&str, Value)> = if memory_upkeep {
                     Some((
@@ -2822,9 +2876,20 @@ fn run(cli: Cli) -> Result<(), String> {
                 print_val(&out, cli.json, || format!("Deleted automation {id}"));
                 Ok(())
             }
-            AutoCommands::RunNow { id } => {
+            AutoCommands::RunNow { id, bot } => {
+                let host = if let Some(b) = bot {
+                    BotRef::parse(&b)?.host
+                } else {
+                    "local".into()
+                };
                 let res = if read_daemon_endpoint(&paths).is_some() {
-                    call_daemon_rpc(&paths, "hub.auto_run_now", json!({ "id": id }))?
+                    call_daemon_rpc(
+                        &paths,
+                        "hub.auto_run_now",
+                        json!({ "id": id, "host": host }),
+                    )?
+                } else if !host.eq_ignore_ascii_case("local") {
+                    call_host_or_local(&paths, &host, "auto.run_now", json!({ "id": id }))?
                 } else {
                     let eng = std::sync::Arc::new(LocalEngine::open(paths.clone())?);
                     let hub = std::sync::Arc::new(tern_bot::hub::Hub::new(eng));

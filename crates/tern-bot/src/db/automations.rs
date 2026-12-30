@@ -13,6 +13,7 @@ const AUTOMATION_RUN_RETENTION: i64 = 100;
 pub struct NewAutomationInput {
     pub bot_id: String,
     pub name: String,
+    pub description: String,
     pub trigger_kind: String,
     pub trigger_spec: Value,
     pub target_chat_mode: String,
@@ -27,6 +28,7 @@ pub struct NewAutomationInput {
 pub struct UpdateAutomationInput {
     pub id: String,
     pub name: String,
+    pub description: String,
     pub trigger_kind: String,
     pub trigger_spec: Value,
     pub target_chat_mode: String,
@@ -66,13 +68,14 @@ impl Db {
             let conn = self.conn();
             conn.execute(
                 "INSERT INTO automations (
-                    id, bot_id, name, enabled, trigger_kind, trigger_spec_json,
+                    id, bot_id, name, description, enabled, trigger_kind, trigger_spec_json,
                     target_chat_mode, prompt, exec_config_json, linked_item_id, next_run_at, expires_at, created_at
-                 ) VALUES (?1,?2,?3,1,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+                 ) VALUES (?1,?2,?3,?4,1,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
                 params![
                     id,
                     input.bot_id,
                     input.name.trim(),
+                    input.description.trim(),
                     input.trigger_kind,
                     spec_json,
                     input.target_chat_mode,
@@ -100,7 +103,8 @@ impl Db {
                     (SELECT summary FROM automation_runs ar WHERE ar.automation_id=a.id ORDER BY ar.started_at DESC, ar.rowid DESC LIMIT 1),
                     a.exec_config_json,
                     (SELECT chat_id FROM automation_runs ar WHERE ar.automation_id=a.id ORDER BY ar.started_at DESC, ar.rowid DESC LIMIT 1),
-                    (SELECT orch_run_id FROM automation_runs ar WHERE ar.automation_id=a.id ORDER BY ar.started_at DESC, ar.rowid DESC LIMIT 1)
+                    (SELECT orch_run_id FROM automation_runs ar WHERE ar.automation_id=a.id ORDER BY ar.started_at DESC, ar.rowid DESC LIMIT 1),
+                    a.description
              FROM automations a JOIN bots b ON b.id = a.bot_id
              WHERE a.id = ?1",
             [id],
@@ -115,7 +119,7 @@ impl Db {
         let base = "SELECT a.id, a.bot_id, b.host_name || '/' || b.slug, b.name, a.name, a.enabled,
                            a.trigger_kind, a.trigger_spec_json, a.target_chat_mode, a.prompt,
                            a.linked_item_id, a.next_run_at, a.expires_at, a.last_run_at,
-                           lr.status, lr.summary, a.exec_config_json, lr.chat_id, lr.orch_run_id
+                           lr.status, lr.summary, a.exec_config_json, lr.chat_id, lr.orch_run_id, a.description
                     FROM automations a
                     JOIN bots b ON b.id = a.bot_id
                     LEFT JOIN (
@@ -183,18 +187,20 @@ impl Db {
                 .execute(
                     "UPDATE automations
                      SET name = ?1,
-                         trigger_kind = ?2,
-                         trigger_spec_json = ?3,
-                         target_chat_mode = ?4,
-                         prompt = ?5,
-                         exec_config_json = ?6,
-                         linked_item_id = ?7,
-                         next_run_at = ?8,
-                         expires_at = ?9,
-                         enabled = COALESCE(?10, enabled)
-                     WHERE id = ?11",
+                         description = ?2,
+                         trigger_kind = ?3,
+                         trigger_spec_json = ?4,
+                         target_chat_mode = ?5,
+                         prompt = ?6,
+                         exec_config_json = ?7,
+                         linked_item_id = ?8,
+                         next_run_at = ?9,
+                         expires_at = ?10,
+                         enabled = COALESCE(?11, enabled)
+                     WHERE id = ?12",
                     params![
                         input.name.trim(),
+                        input.description.trim(),
                         input.trigger_kind,
                         spec_json,
                         input.target_chat_mode,
@@ -231,7 +237,7 @@ impl Db {
                 "SELECT a.id, a.bot_id, b.host_name || '/' || b.slug, b.name, a.name, a.enabled,
                         a.trigger_kind, a.trigger_spec_json, a.target_chat_mode, a.prompt,
                         a.linked_item_id, a.next_run_at, a.expires_at, a.last_run_at,
-                        NULL, NULL, a.exec_config_json, NULL, NULL
+                        NULL, NULL, a.exec_config_json, NULL, NULL, a.description
                  FROM automations a JOIN bots b ON b.id = a.bot_id
                  WHERE a.enabled = 1
                    AND b.paused = 0
@@ -499,6 +505,7 @@ fn row_to_automation(r: &rusqlite::Row<'_>) -> rusqlite::Result<AutomationSummar
         bot_ref: r.get(2)?,
         bot_name: r.get(3)?,
         name: r.get(4)?,
+        description: r.get::<_, Option<String>>(19)?.unwrap_or_default(),
         enabled: en != 0,
         trigger_kind: r.get(6)?,
         trigger_spec: spec,

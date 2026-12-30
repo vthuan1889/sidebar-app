@@ -669,11 +669,8 @@ local function truncate_txt(s: string?, max_len: number): string
 	if type(s) ~= "string" then
 		return ""
 	end
-	local clean = string.gsub(s, "[\r\n]+", " ")
-	if #clean <= max_len then
-		return clean
-	end
-	return string.sub(clean, 1, max_len) .. "..."
+	local clean = string.gsub(s, "[\r\n\t]+", " ")
+	return shared.truncate_utf8(clean, max_len, "...")
 end
 
 local function headless_recent_badge(state: string?): (string, string)
@@ -712,9 +709,12 @@ local function render_workers_tab(kit: any, parent: any, bot: any, bdata: any, n
 					kit.el(top, "tk", "span", { class = "ov-code-chip", text = tostring(s.thread_key) })
 				end
 				local is_handoff = (s.headless_state == "handoff")
+				local is_live_ui = (type(s.headless_pane_id) == "number")
 				local elapsed = fmt_elapsed(s.headless_started_at or s.last_headless_at or s.updated_at, now_sec)
 				local badge_txt = if is_handoff
 					then "Đang chuyển lên UI"
+					elseif is_live_ui and elapsed ~= "" then ("Đang chạy · Live UI · " .. elapsed)
+					elseif is_live_ui then "Đang chạy · Live UI"
 					elseif elapsed ~= "" then ("Đang chạy · " .. elapsed)
 					else "Đang chạy"
 				kit.el(top, "st", "span", {
@@ -747,6 +747,9 @@ local function render_workers_tab(kit: any, parent: any, bot: any, bdata: any, n
 					},
 				})
 				local meta = tostring(bot.host_name or "") .. " · " .. tostring(s.agent or bot.agent or "")
+				if type(s.headless_pane_id) == "number" then
+					meta ..= " · Pane #" .. tostring(s.headless_pane_id)
+				end
 				if type(s.headless_pid) == "number" then
 					meta ..= " · PID " .. tostring(s.headless_pid)
 				end
@@ -1363,11 +1366,24 @@ function M.render(kit: any, parent: any, model: any, st: any, redraw: (any) -> (
 		if #list == 0 then
 			kit.el(body, "empty", "div", { class = "ov-muted-note", text = "Bot này chưa có automation nào." })
 		else
-			for _, a in ipairs(list) do
-				get_auto_ui().render_card(kit, body, a, false, now_sec, function(u)
-					st.bot_auto_form = get_auto_ui().edit_form_state(a)
-					redraw(u)
-				end)
+			local auto_ui = get_auto_ui()
+			local sorted = auto_ui.sort_automations(list)
+			local list_box = kit.el(body, "auto_list", "div", { class = "ov-auto-list" })
+			for _, a in ipairs(sorted) do
+				local aid = tostring(a.id or "")
+				auto_ui.render_card(kit, list_box, a, {
+					show_bot = false,
+					now_sec = now_sec,
+					prompt_active = (st.auto_prompt_id == aid),
+					on_view_prompt = function(u)
+						st.auto_prompt_id = aid
+						redraw(u)
+					end,
+					on_edit = function(u)
+						st.bot_auto_form = auto_ui.edit_form_state(a)
+						redraw(u)
+					end,
+				})
 			end
 		end
 	elseif dt == "soul" then

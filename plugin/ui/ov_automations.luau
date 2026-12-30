@@ -20,36 +20,143 @@ local function render_automations_subview(kit: any, parent: any, bdata: any, st:
 	local auto_ui = get_auto_ui()
 	local body = kit.el(parent, "autos_body", "div", { class = "ov-detail-scroll" })
 
-	auto_ui.render_global_defaults(kit, body, bdata, st, redraw)
+	local all_autos = bdata.automations or {}
+	local total = #all_autos
+	local enabled_cnt = 0
+	local disabled_cnt = 0
+	local failed_cnt = 0
 
-	local bar = kit.el(body, "bar", "div", { class = "ov-panel-h" })
-	local chips = kit.el(bar, "flt", "div", { class = "ov-chip-row" })
+	local bot_map: { [string]: { bot_ref: string, host: string, name: string, count: number } } = {}
+	local active_bots: { { bot_ref: string, host: string, name: string, count: number } } = {}
+	local name_counts: { [string]: number } = {}
+	local host_set: { [string]: boolean } = {}
+	local host_count = 0
+
+	for _, a in ipairs(all_autos) do
+		if a.enabled then
+			enabled_cnt += 1
+		else
+			disabled_cnt += 1
+		end
+		if a.last_status == "failed" then
+			failed_cnt += 1
+		end
+		local br = tostring(a.bot_ref or "")
+		local br_low = string.lower(br)
+		local host = string.match(br, "^([^/]+)/") or ""
+		if host ~= "" and not host_set[string.lower(host)] then
+			host_set[string.lower(host)] = true
+			host_count += 1
+		end
+		local entry = bot_map[br_low]
+		if not entry then
+			local bnm = tostring(a.bot_name or br)
+			entry = { bot_ref = br, host = host, name = bnm, count = 0 }
+			bot_map[br_low] = entry
+			table.insert(active_bots, entry)
+			local nm_low = string.lower(bnm)
+			name_counts[nm_low] = (name_counts[nm_low] or 0) + 1
+		end
+		entry.count += 1
+	end
+
+	table.sort(active_bots, function(x, y)
+		local nx = string.lower(x.name)
+		local ny = string.lower(y.name)
+		if nx ~= ny then
+			return nx < ny
+		end
+		return string.lower(x.bot_ref) < string.lower(y.bot_ref)
+	end)
+
 	local flt = st.ag_bot_filter or ""
-	kit.el(chips, "all", "button", {
-		class = if flt == "" then "ov-chip on" else "ov-chip",
-		text = "Tất cả (" .. tostring(#(bdata.automations or {})) .. ")",
-		on = {
-			click = function(u)
-				st.ag_bot_filter = ""
-				redraw(u)
-			end,
-		},
-	})
-	for bi, b in ipairs(bdata.bots or {}) do
-		local br = tostring(b.bot_ref or "")
-		kit.el(chips, "b_" .. tostring(bi), "button", {
-			class = if flt == br then "ov-chip on" else "ov-chip",
-			text = tostring(b.name or br),
+	if flt ~= "" and not bot_map[string.lower(flt)] then
+		flt = ""
+		st.ag_bot_filter = ""
+	end
+
+	local sflt = st.ag_status_filter or "all"
+	if sflt == "failed" and failed_cnt == 0 then
+		sflt = "all"
+		st.ag_status_filter = "all"
+	elseif sflt == "disabled" and disabled_cnt == 0 then
+		sflt = "all"
+		st.ag_status_filter = "all"
+	end
+
+	-- Compact single-row toolbar (~36-40px)
+	local bar = kit.el(body, "bar", "div", { class = "ov-auto-bar" })
+	local bar_l = kit.el(bar, "l", "div", { class = "ov-auto-bar-l" })
+
+	local st_items: { { id: string, label: string, cls: string? } } = {
+		{ id = "all", label = "Tất cả (" .. tostring(total) .. ")" },
+		{ id = "enabled", label = "Đang bật (" .. tostring(enabled_cnt) .. ")" },
+	}
+	if failed_cnt > 0 then
+		table.insert(st_items, { id = "failed", label = "Lỗi (" .. tostring(failed_cnt) .. ")", cls = "bad" })
+	end
+	if disabled_cnt > 0 then
+		table.insert(st_items, { id = "disabled", label = "Đã tắt (" .. tostring(disabled_cnt) .. ")" })
+	end
+	for _, it in ipairs(st_items) do
+		local c = if sflt == it.id then "ov-chip on" else "ov-chip"
+		if it.cls then
+			c ..= " " .. it.cls
+		end
+		kit.el(bar_l, "st_" .. it.id, "button", {
+			class = c,
+			text = it.label,
 			on = {
 				click = function(u)
-					st.ag_bot_filter = br
+					st.ag_status_filter = it.id
 					redraw(u)
 				end,
 			},
 		})
 	end
 
-	kit.el(bar, "new", "button", {
+	if #active_bots >= 2 then
+		kit.el(bar_l, "sep", "span", { class = "ov-bar-sep" })
+		for bi, b in ipairs(active_bots) do
+			local dup = (name_counts[string.lower(b.name)] or 0) > 1
+			local blbl = if dup and b.host ~= "" then (b.host .. " / " .. b.name) else b.name
+			local is_on = (string.lower(flt) == string.lower(b.bot_ref))
+			kit.el(bar_l, "b_" .. tostring(bi), "button", {
+				class = if is_on then "ov-chip on" else "ov-chip",
+				text = blbl .. " (" .. tostring(b.count) .. ")",
+				title = if is_on then ("Bỏ lọc " .. b.bot_ref) else ("Lọc theo " .. b.bot_ref),
+				on = {
+					click = function(u)
+						if is_on then
+							st.ag_bot_filter = ""
+						else
+							st.ag_bot_filter = b.bot_ref
+						end
+						redraw(u)
+					end,
+				},
+			})
+		end
+	end
+
+	local bar_r = kit.el(bar, "r", "div", { class = "ov-auto-bar-r" })
+	local defs_b = kit.el(bar_r, "defs", "button", {
+		class = if st.auto_defs_open then "ov-pill-btn sm on" else "ov-pill-btn sm",
+		title = "Cấu hình mặc định Automation toàn cục",
+		on = {
+			click = function(u)
+				st.auto_defs_open = not st.auto_defs_open
+				if st.auto_defs_open and not st.auto_defs_draft then
+					st.auto_defs_draft = shared.clone_exec_config(bdata.automation_defaults)
+				end
+				redraw(u)
+			end,
+		},
+	})
+	kit.el(defs_b, "i", "span", { class = "ov-ico-sm", icon = "gear" })
+	kit.el(defs_b, "t", "span", { text = "Mặc định" })
+
+	kit.el(bar_r, "new", "button", {
 		class = "ov-primary-btn",
 		text = "+ Tạo Automation",
 		on = {
@@ -60,6 +167,8 @@ local function render_automations_subview(kit: any, parent: any, bdata: any, st:
 		},
 	})
 
+	auto_ui.render_global_defaults_panel(kit, body, bdata, st, redraw)
+
 	if st.ag_auto_form then
 		auto_ui.render_form(kit, body, bdata, st.ag_auto_form, nil, redraw, function(u)
 			st.ag_auto_form = nil
@@ -67,18 +176,74 @@ local function render_automations_subview(kit: any, parent: any, bdata: any, st:
 		end)
 	end
 
-	local count = 0
-	for _, a in ipairs(bdata.automations or {}) do
-		if flt == "" or string.lower(tostring(a.bot_ref or "")) == string.lower(flt) then
-			count += 1
-			auto_ui.render_card(kit, body, a, true, now_sec, function(u)
-				st.ag_auto_form = auto_ui.edit_form_state(a)
-				redraw(u)
-			end)
+	local filtered: { any } = {}
+	local flt_low = string.lower(flt)
+	for _, a in ipairs(all_autos) do
+		local bot_ok = (flt_low == "") or (string.lower(tostring(a.bot_ref or "")) == flt_low)
+		local st_ok = true
+		if sflt == "enabled" then
+			st_ok = (a.enabled == true)
+		elseif sflt == "disabled" then
+			st_ok = (a.enabled ~= true)
+		elseif sflt == "failed" then
+			st_ok = (a.last_status == "failed")
+		end
+		if bot_ok and st_ok then
+			table.insert(filtered, a)
 		end
 	end
-	if count == 0 then
-		kit.el(body, "empty", "div", { class = "ov-muted-note", text = "Chưa có automation nào." })
+
+	if #filtered == 0 then
+		kit.el(body, "empty", "div", { class = "ov-muted-note", text = "Chưa có automation nào phù hợp bộ lọc." })
+		return
+	end
+
+	local sorted = auto_ui.sort_automations(filtered)
+	local show_host = (host_count > 1)
+	local function render_row(container: any, a: any)
+		local aid = tostring(a.id or "")
+		auto_ui.render_card(kit, container, a, {
+			show_bot = true,
+			show_host = show_host,
+			now_sec = now_sec,
+			prompt_active = (st.auto_prompt_id == aid),
+			on_view_prompt = function(u)
+				st.auto_prompt_id = aid
+				redraw(u)
+			end,
+			on_edit = function(u)
+				st.ag_auto_form = auto_ui.edit_form_state(a)
+				redraw(u)
+			end,
+		})
+	end
+
+	local en_list: { any } = {}
+	local dis_list: { any } = {}
+	for _, a in ipairs(sorted) do
+		if a.enabled then
+			table.insert(en_list, a)
+		else
+			table.insert(dis_list, a)
+		end
+	end
+
+	if sflt == "all" and #en_list > 0 and #dis_list > 0 then
+		kit.el(body, "en_h", "div", { class = "ov-auto-sec-h", text = "ĐANG BẬT · " .. tostring(#en_list) })
+		local en_box = kit.el(body, "en_list", "div", { class = "ov-auto-list" })
+		for _, a in ipairs(en_list) do
+			render_row(en_box, a)
+		end
+		kit.el(body, "dis_h", "div", { class = "ov-auto-sec-h", text = "ĐÃ TẮT · " .. tostring(#dis_list) })
+		local dis_box = kit.el(body, "dis_list", "div", { class = "ov-auto-list" })
+		for _, a in ipairs(dis_list) do
+			render_row(dis_box, a)
+		end
+	else
+		local list_box = kit.el(body, "list", "div", { class = "ov-auto-list" })
+		for _, a in ipairs(sorted) do
+			render_row(list_box, a)
+		end
 	end
 end
 

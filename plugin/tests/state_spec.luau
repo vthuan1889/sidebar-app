@@ -1053,4 +1053,264 @@ for _, g in ipairs(s14_model.groups) do
 end
 check(s14_sess ~= nil and s14_sess.bot_home_dir == "C:\\Users\\thuanvo\\.tern-bots\\bots\\studio-series-bible", "s14 session exposes authoritative bot_home_dir")
 
+-- 15. Background `hl:*` headless sessions stay hidden from kanban/saved/attention/live_tabs while headless_pane_id is preserved
+state.reset_for_test()
+local s15_snap = {
+	hosts = {
+		{ id = 1, name = "TT-PC-2", kind = "local", state = "connected" },
+	},
+	sessions = {
+		{
+			id = 90,
+			name = "hl:kkworkspace",
+			host_id = 1,
+			host_name = "TT-PC-2",
+			host_kind = "local",
+			status = "waiting",
+			busy = true,
+			tabs = {
+				{
+					id = 900,
+					pos = 1,
+					title = "chat:hl_chat_1",
+					panes = {
+						{ id = 9001, is_agent = true, agent_kind = "omp", status = "waiting", busy = true, focused = false },
+					},
+				},
+			},
+		},
+		{
+			id = 91,
+			name = "Regular",
+			host_id = 1,
+			host_name = "TT-PC-2",
+			host_kind = "local",
+			status = "none",
+			busy = false,
+			tabs = {
+				{ id = 910, pos = 1, title = "Shell", panes = { { id = 9101, kind = "terminal", focused = true } } },
+			},
+		},
+	},
+}
+local s15_bots = {
+	daemon_connected = true,
+	hosts = {
+		{ host_name = "TT-PC-2", host_kind = "local", transport = "local", online = true, enabled = true, install_state = "ready" },
+	},
+	bots = {
+		{
+			id = "b15",
+			slug = "kkworkspace",
+			name = "KKWorkspace",
+			host_name = "TT-PC-2",
+			agent = "omp",
+			status = "working",
+			paused = false,
+			updated_at = 500,
+			chats = {
+				{
+					id = "hl_chat_1",
+					kind = "thread",
+					title = "Daily Check",
+					agent = "omp",
+					status = "working",
+					headless_state = "running",
+					headless_pid = 12345,
+					headless_pane_id = 9001,
+					headless_started_at = 400,
+					updated_at = 500,
+				},
+			},
+			workers = {},
+		},
+	},
+}
+state.apply_snapshot(s15_snap, 2000)
+local s15_all = state.all_sessions(s15_snap, 2000)
+check(#s15_all == 1 and s15_all[1].name == "Regular", "all_sessions excludes hl:* background sessions")
+check(state.persisted.saved_sessions["TT-PC-2::hl:kkworkspace"] == nil, "apply_snapshot does not persist hl:* sessions")
+local s15_att = state.collect_attention(s15_snap, s15_bots)
+check(#s15_att.waiting == 0, "collect_attention excludes hl:* waiting panes from regular session alerts")
+local s15_groups = state.partitioned_groups(s15_snap, s15_bots)
+local found_hl_group = false
+for _, g in pairs(s15_groups) do
+	for _, s in ipairs(g.regular) do if s.info.name == "hl:kkworkspace" then found_hl_group = true end end
+	for _, s in ipairs(g.bots) do if s.info.name == "hl:kkworkspace" then found_hl_group = true end end
+end
+check(not found_hl_group, "partitioned_groups excludes hl:* sessions")
+local s15_model = state.build_sidebar_model(s15_snap, s15_bots)
+local s15_bot = s15_model.bots.status_groups[1].bots[1]
+check(s15_bot ~= nil and #s15_bot.live_tabs == 0, "hl:* pane is not projected into bot live_tabs")
+check(s15_bot ~= nil and #s15_bot.headless_running == 1 and s15_bot.headless_running[1].headless_pane_id == 9001, "headless_running preserves headless_pane_id")
+
+-- 16. sanitize_working_dirs prunes subfolders, bare roots, and bot_home children across Bots & Sessions models
+local function same_list(a: { string }, b: { string }): boolean
+	if #a ~= #b then
+		return false
+	end
+	for i = 1, #a do
+		if a[i] ~= b[i] then
+			return false
+		end
+	end
+	return true
+end
+
+check(
+	same_list(
+		state.sanitize_working_dirs({
+			"D:\\Work\\repo",
+			"D:\\Work\\repo\\src",
+			"D:\\Work\\repo\\src\\nested",
+		}),
+		{ "D:\\Work\\repo" }
+	),
+	"sanitize_working_dirs parent-first collapses nested subfolders"
+)
+check(
+	same_list(
+		state.sanitize_working_dirs({
+			"D:\\Work\\repo\\src\\nested",
+			"D:\\Work\\repo-v2",
+			"D:\\Work\\repo",
+		}),
+		{ "D:\\Work\\repo-v2", "D:\\Work\\repo" }
+	),
+	"sanitize_working_dirs child-first keeps sibling prefix and preserves order"
+)
+check(
+	same_list(
+		state.sanitize_working_dirs({
+			"D:\\Developer\\Studio\\Libraries",
+			"D:\\Developer\\Studio",
+			"D:\\",
+			"D:\\Developer\\Studio\\Libraries\\_catalog\\stages",
+		}),
+		{ "D:\\Developer\\Studio" }
+	),
+	"sanitize_working_dirs studio-producer pattern collapses to main folder"
+)
+check(
+	same_list(
+		state.sanitize_working_dirs({
+			"D:\\Developer\\Studio\\loi-co-nhan-productions",
+			"D:\\Developer\\Studio\\dao-duc-kinh-productions",
+			"D:\\Developer\\Studio\\dao-lao-stage",
+			"D:\\Developer\\Studio\\loi-co-nhan-productions\\video\\loi-co-nhan",
+			"D:\\Developer\\Studio\\loi-co-nhan-productions\\video\\intro-chung",
+			"D:\\Developer\\Studio\\loi-co-nhan-productions\\video\\outro-chung",
+		}),
+		{
+			"D:\\Developer\\Studio\\loi-co-nhan-productions",
+			"D:\\Developer\\Studio\\dao-duc-kinh-productions",
+			"D:\\Developer\\Studio\\dao-lao-stage",
+		}
+	),
+	"sanitize_working_dirs video-channel-loi-co-nhan pattern drops video subfolders"
+)
+check(
+	same_list(
+		state.sanitize_working_dirs({
+			"D:\\Work\\app",
+			"D:\\Work\\app-v2",
+			"C:\\",
+			"/",
+		}),
+		{ "D:\\Work\\app", "D:\\Work\\app-v2" }
+	),
+	"sanitize_working_dirs preserves sibling prefix dirs and drops bare roots"
+)
+check(
+	same_list(
+		state.sanitize_working_dirs({
+			"C:\\Users\\thuan\\.tern-bots\\bots\\alpha",
+			"C:\\Users\\thuan\\.tern-bots\\bots\\alpha\\skills",
+			"D:\\Work\\proj",
+		}, "C:\\Users\\thuan\\.tern-bots\\bots\\alpha"),
+		{ "D:\\Work\\proj" }
+	),
+	"sanitize_working_dirs excludes bot home and bot home subfolders"
+)
+check(
+	same_list(
+		state.sanitize_working_dirs({
+			"/home/user/repo",
+			"/home/user/repo/sub",
+			"/home/user/Repo/sub",
+		}),
+		{ "/home/user/repo", "/home/user/Repo/sub" }
+	),
+	"sanitize_working_dirs keeps POSIX paths case-sensitive"
+)
+check(
+	same_list(
+		state.sanitize_working_dirs({
+			"d:/Work/App/sub",
+			"D:\\work\\app",
+			"D:\\work\\app-v2",
+		}),
+		{ "D:\\work\\app", "D:\\work\\app-v2" }
+	),
+	"sanitize_working_dirs compares Windows paths case-insensitively across slash styles"
+)
+
+-- End-to-end build_sidebar_model propagation (Bots + Sessions)
+state.reset_for_test()
+local s16_bots = {
+	hosts = { { host_name = "TTKK1", host_kind = "remote", online = true, enabled = true } },
+	bots = {
+		{
+			id = "s16b",
+			slug = "studio-producer",
+			name = "Studio Producer",
+			host_name = "TTKK1",
+			status = "idle",
+			paused = false,
+			home_dir = "C:\\Users\\thuanvo\\.tern-bots\\bots\\studio-producer",
+			working_dirs = {
+				"D:\\Developer\\Studio\\Libraries",
+				"D:\\Developer\\Studio",
+				"D:\\",
+				"D:\\Developer\\Studio\\Libraries\\_catalog\\stages",
+				"C:\\Users\\thuanvo\\.tern-bots\\bots\\studio-producer\\skills",
+			},
+			chats = {},
+			workers = {},
+		},
+	},
+}
+local s16_snap = {
+	hosts = { { id = 5, name = "TTKK1", kind = "remote", state = "connected" } },
+	sessions = {
+		{
+			id = 160,
+			name = "bot:studio-producer",
+			host_id = 5,
+			host_name = "TTKK1",
+			host_kind = "remote",
+			host_state = "connected",
+			last_cwd = "C:\\Users\\thuanvo\\.tern-bots\\bots\\studio-producer",
+			tabs = { { id = 161, pos = 1, panes = { { id = 1601, kind = "agent", cwd = "C:\\Users\\thuanvo\\.tern-bots\\bots\\studio-producer" } } } },
+		},
+	},
+}
+local s16_model = state.build_sidebar_model(s16_snap, s16_bots)
+local s16_bot, s16_sess = nil, nil
+for _, col in ipairs(s16_model.bots.status_groups) do
+	for _, b in ipairs(col.bots) do
+		if b.bot_ref == "TTKK1/studio-producer" then s16_bot = b end
+	end
+end
+for _, g in ipairs(s16_model.groups) do
+	for _, s in ipairs(g.bots) do
+		if s.skey == "TTKK1::bot:studio-producer" then s16_sess = s end
+	end
+	for _, s in ipairs(g.regular) do
+		if s.skey == "TTKK1::bot:studio-producer" then s16_sess = s end
+	end
+end
+check(s16_bot ~= nil and same_list(s16_bot.working_dirs, { "D:\\Developer\\Studio" }), "s16 bot model exposes only main working dir")
+check(s16_sess ~= nil and same_list(s16_sess.working_dirs, { "D:\\Developer\\Studio" }), "s16 session model exposes only main working dir")
+
 print("ALL " .. tostring(passed) .. " STATE SPEC CHECKS PASSED")

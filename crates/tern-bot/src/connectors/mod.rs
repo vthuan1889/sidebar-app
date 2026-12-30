@@ -72,6 +72,7 @@ pub fn handle_incoming_external_message(
 
     let mail = hub.engine.db.send_mail(NewMailInput {
         from_addr: format!("{source}:{external_user_id}"),
+        from_chat_id: None,
         to_addr: format!("bot:{bot_ref}"),
         to_chat_id: chat_id.clone(),
         run_id: None,

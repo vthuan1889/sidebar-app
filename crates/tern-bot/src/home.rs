@@ -580,6 +580,33 @@ fn is_prohibited_or_readonly_line(line: &str) -> bool {
         || low.contains("tham khảo kiến trúc kỹ thuật (chỉ đọc")
 }
 
+fn is_non_project_root_key(
+    key: &str,
+    user_home_key: Option<&str>,
+    user_home_canon_key: Option<&str>,
+) -> bool {
+    if crate::paths::is_fs_root_key(key) {
+        return true;
+    }
+    if matches!(
+        key,
+        "/home"
+            | "/Users"
+            | "/users"
+            | "/srv"
+            | "/opt"
+            | "/var"
+            | "/mnt"
+            | "/etc"
+            | "/Volumes"
+            | "/volumes"
+            | "/root"
+    ) {
+        return true;
+    }
+    user_home_key == Some(key) || user_home_canon_key == Some(key)
+}
+
 pub fn discover_working_dirs_from_soul(home_dir: &Path) -> Vec<String> {
     let Ok(soul) = fs::read_to_string(home_dir.join("SOUL.md")) else {
         return Vec::new();
@@ -603,19 +630,28 @@ pub fn discover_working_dirs_from_soul(home_dir: &Path) -> Vec<String> {
         .ok()
         .map(|p| crate::paths::dir_compare_key(&p.to_string_lossy()));
     let is_inside_home = |key: &str| -> bool {
-        if key == home_key || key.starts_with(&format!("{home_key}/")) {
+        if key == home_key || crate::paths::is_strict_subpath_key(key, &home_key) {
             return true;
         }
         if let Some(ref ck) = home_canon_key
-            && (key == ck || key.starts_with(&format!("{ck}/")))
+            && (key == ck || crate::paths::is_strict_subpath_key(key, ck))
         {
             return true;
         }
         false
     };
 
+    let user_home = crate::paths::user_home_dir();
+    let user_home_key = user_home
+        .as_ref()
+        .map(|p| crate::paths::dir_compare_key(&p.to_string_lossy()));
+    let user_home_canon_key = user_home
+        .as_ref()
+        .and_then(|p| fs::canonicalize(p).ok())
+        .map(|p| crate::paths::dir_compare_key(&p.to_string_lossy()));
+
     let mut seen = std::collections::HashSet::new();
-    let mut out = Vec::new();
+    let mut candidates: Vec<(String, String, Option<String>)> = Vec::new();
     for cand in raw_candidates {
         if cand.contains("://")
             || cand
@@ -632,19 +668,60 @@ pub fn discover_working_dirs_from_soul(home_dir: &Path) -> Vec<String> {
             continue;
         }
         let key = crate::paths::dir_compare_key(&expanded);
-        if is_inside_home(&key) {
+        if is_inside_home(&key)
+            || is_non_project_root_key(
+                &key,
+                user_home_key.as_deref(),
+                user_home_canon_key.as_deref(),
+            )
+        {
             continue;
         }
-        if let Ok(canon) = fs::canonicalize(p) {
-            let ck = crate::paths::dir_compare_key(&canon.to_string_lossy());
-            if is_inside_home(&ck) {
-                continue;
+        let canon_key = fs::canonicalize(p)
+            .ok()
+            .map(|c| crate::paths::dir_compare_key(&c.to_string_lossy()));
+        if let Some(ref ck) = canon_key
+            && (is_inside_home(ck)
+                || is_non_project_root_key(
+                    ck,
+                    user_home_key.as_deref(),
+                    user_home_canon_key.as_deref(),
+                ))
+        {
+            continue;
+        }
+        let is_dup = seen.contains(&key)
+            || canon_key.as_ref().is_some_and(|ck| seen.contains(ck));
+        if is_dup {
+            continue;
+        }
+        seen.insert(key.clone());
+        if let Some(ref ck) = canon_key {
+            seen.insert(ck.clone());
+        }
+        candidates.push((expanded, key, canon_key));
+    }
+
+    let mut out = Vec::new();
+    for (i, (expanded, lex_key, canon_key)) in candidates.iter().enumerate() {
+        let has_ancestor = candidates.iter().enumerate().any(|(j, (_, o_lex, o_canon))| {
+            if j == i {
+                return false;
             }
-        }
-        if !seen.insert(key) {
+            if crate::paths::is_strict_subpath_key(lex_key, o_lex) {
+                return true;
+            }
+            if let (Some(ck), Some(ock)) = (canon_key.as_deref(), o_canon.as_deref())
+                && crate::paths::is_strict_subpath_key(ck, ock)
+            {
+                return true;
+            }
+            false
+        });
+        if has_ancestor {
             continue;
         }
-        out.push(expanded);
+        out.push(expanded.clone());
         if out.len() >= MAX_DISCOVERED_WORKING_DIRS {
             break;
         }
@@ -745,7 +822,12 @@ pub fn diff_new_working_dirs_from_soul(home_dir: &Path) -> Option<Vec<String>> {
             .collect();
         let added: Vec<String> = cur_found
             .iter()
-            .filter(|d| !prev_keys.contains(&crate::paths::dir_compare_key(d)))
+            .filter(|d| {
+                let k = crate::paths::dir_compare_key(d);
+                !prev_keys
+                    .iter()
+                    .any(|pk| pk == &k || crate::paths::is_strict_subpath_key(&k, pk))
+            })
             .cloned()
             .collect();
         let updated = SoulWorkingDirsState {

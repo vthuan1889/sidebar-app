@@ -329,6 +329,8 @@ pub struct BotChatSummary {
     #[serde(default)]
     pub headless_pid: Option<u32>,
     #[serde(default)]
+    pub headless_pane_id: Option<u64>,
+    #[serde(default)]
     pub headless_started_at: Option<i64>,
     #[serde(default)]
     pub last_headless_at: Option<i64>,

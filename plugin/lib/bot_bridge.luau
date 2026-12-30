@@ -868,6 +868,284 @@ local function serve_bot_ui_command(cx: WindowCx, cmd: { [string]: any })
 		end, function()
 			ack_bot_ui(cmd_id, false, nil, nil, nil, "host unreachable")
 		end)
+	elseif kind == "promote_headless_pane" then
+		local target_host = if type(op.host) == "string" and op.host ~= "" then op.host else "local"
+		local source_pid = tonumber(op.source_pane_id)
+		local source_sess_name = tostring(op.source_session_name or ("hl:" .. tostring(op.bot_slug or "bot")))
+		local target_sess_name = tostring(op.target_session_name or ("bot:" .. tostring(op.bot_slug or "bot")))
+		local chat_id = tostring(op.chat_id or "")
+		local want_focus = (op.focus ~= false)
+
+		actions.run_on_host(cx, target_host, function(tcx: WindowCx, info: actions.HostSwitchInfo)
+			local function find_source_pane(scx: WindowCx): (number?, number?)
+				local found_sid: number? = nil
+				local ok_sl, sl = pcall(function()
+					return scx.sessions:list()
+				end)
+				if ok_sl and type(sl) == "table" then
+					for _, s in ipairs(sl) do
+						if s.host == info.target_id and s.name == source_sess_name then
+							found_sid = s.id
+							break
+						end
+					end
+				end
+				if source_pid then
+					local ok_p, pinfo = pcall(function()
+						return scx.session:pane(source_pid)
+					end)
+					if ok_p and pinfo and pane_matches_target_host(scx, source_pid, target_host) then
+						return source_pid, found_sid
+					end
+				end
+				if not found_sid then
+					return nil, nil
+				end
+				local cand_title: number? = nil
+				local cand_needle: number? = nil
+				local cand_low20: number? = nil
+				local all_pids: { number } = {}
+				local seen_pid: { [number]: boolean } = {}
+				local title_tag = if chat_id ~= "" then ("chat:" .. chat_id) else ""
+				local source_low20 = if source_pid then (source_pid % 1048576) else nil
+
+				local ok_tl, tlist = pcall(function()
+					return scx.session:tabs()
+				end)
+				local tab_title_by_id: { [number]: string } = {}
+				local in_source_tab: { [number]: boolean } = {}
+				if ok_tl and type(tlist) == "table" then
+					for _, t in ipairs(tlist) do
+						if t.session == found_sid then
+							in_source_tab[t.id] = true
+							if type(t.title) == "string" then
+								tab_title_by_id[t.id] = t.title
+							end
+						end
+					end
+				end
+
+				local ok_pl, plist = pcall(function()
+					return scx.session:panes()
+				end)
+				if ok_pl and type(plist) == "table" then
+					for _, p in ipairs(plist) do
+						if p.tab ~= nil and in_source_tab[p.tab] and type(p.pane) == "number" then
+							local pid = p.pane
+							if not seen_pid[pid] then
+								seen_pid[pid] = true
+								table.insert(all_pids, pid)
+							end
+							local tab_ttl = tab_title_by_id[p.tab] or ""
+							local p_ttl = tostring(p.title or "")
+							if title_tag ~= "" and (tab_ttl == title_tag or p_ttl == title_tag) then
+								cand_title = cand_title or pid
+							end
+							if chat_id ~= "" then
+								local rline = if p.running and type(p.running.line) == "string" then p.running.line else ""
+								local prog = tostring(p.program or "")
+								if
+									string.find(p_ttl, chat_id, 1, true) ~= nil
+									or string.find(tab_ttl, chat_id, 1, true) ~= nil
+									or string.find(rline, chat_id, 1, true) ~= nil
+									or string.find(prog, chat_id, 1, true) ~= nil
+								then
+									cand_needle = cand_needle or pid
+								end
+							end
+							if source_low20 ~= nil and (pid % 1048576) == source_low20 then
+								cand_low20 = cand_low20 or pid
+							end
+						end
+					end
+				end
+
+				local resolved = cand_title or cand_needle or cand_low20 or (if #all_pids == 1 then all_pids[1] else nil)
+				return resolved, found_sid
+			end
+
+			local resolved_pid, source_sid = find_source_pane(tcx)
+			if not resolved_pid then
+				info.release_suppress()
+				ack_bot_ui(cmd_id, false, nil, nil, nil, "headless_pane_gone")
+				return
+			end
+
+			local existing_sid: number? = nil
+			local auto_sids: { number } = {}
+			local ok_sl, sl = pcall(function()
+				return tcx.sessions:list()
+			end)
+			if ok_sl and type(sl) == "table" then
+				for _, s in ipairs(sl) do
+					if s.host == info.target_id then
+						if s.name == target_sess_name then
+							existing_sid = existing_sid or s.id
+						elseif info.switched_empty and not info.before_sids[s.id] then
+							table.insert(auto_sids, s.id)
+						end
+					end
+				end
+			end
+
+			local function close_transient(ids: { number }, keep_id: number?)
+				for _, aid in ipairs(ids) do
+					if aid ~= keep_id then
+						snapshot.ignore_transient_session(aid, 4.0)
+						pcall(function()
+							tcx.sessions:close(aid)
+						end)
+					end
+				end
+			end
+
+			local target_sid: number? = nil
+			local created_new_session = false
+			if existing_sid then
+				target_sid = existing_sid
+				close_transient(auto_sids, target_sid)
+			else
+				local ok_c, created = pcall(function()
+					return tcx.sessions:create({ name = target_sess_name })
+				end)
+				if ok_c and created then
+					target_sid = created.id
+					created_new_session = true
+					close_transient(auto_sids, target_sid)
+				elseif #auto_sids > 0 then
+					target_sid = auto_sids[1]
+					created_new_session = true
+					close_transient(auto_sids, target_sid)
+					pcall(function()
+						tcx.sessions:rename(target_sid, target_sess_name)
+					end)
+				end
+			end
+
+			local function finish_move(scx: WindowCx, initial_panes: { number })
+				local moved_tid: number? = nil
+				if target_sid then
+					local ok_mv, new_tid = pcall(function()
+						return scx.layout:move_to_new_tab(resolved_pid, target_sid, { focus = want_focus })
+					end)
+					if ok_mv and type(new_tid) == "number" then
+						moved_tid = new_tid
+					end
+				end
+				if moved_tid ~= nil and target_sid then
+					bot_launched_panes[resolved_pid] = true
+					if type(op.tab_title) == "string" and op.tab_title ~= "" then
+						pcall(function()
+							scx.layout:name_tab(moved_tid, op.tab_title)
+						end)
+					end
+					if created_new_session then
+						local closed_initial = false
+						for _, pid in ipairs(initial_panes) do
+							if pid ~= resolved_pid and not bot_launched_panes[pid] then
+								pcall(function()
+									scx.layout:close(pid)
+								end)
+								closed_initial = true
+							end
+						end
+						if not closed_initial then
+							for _, pid in ipairs(collect_non_bot_session_panes(scx, target_sid)) do
+								if pid ~= resolved_pid then
+									local ok_pi, pinfo = pcall(function()
+										return scx.session:pane(pid)
+									end)
+									if is_default_shell_pane_info(if ok_pi then pinfo else nil) then
+										pcall(function()
+											scx.layout:close(pid)
+										end)
+										closed_initial = true
+									end
+								end
+							end
+						end
+						if not closed_initial then
+							schedule_late_shell_cleanup(target_sid, resolved_pid, want_focus)
+						end
+					end
+					if want_focus then
+						pcall(function()
+							scx.sessions:switch(target_sid)
+						end)
+						pcall(function()
+							scx.layout:focus(resolved_pid)
+						end)
+					end
+					if source_sid and source_sid ~= target_sid then
+						local rem_tabs = 0
+						local ok_t2, tlist2 = pcall(function()
+							return scx.session:tabs()
+						end)
+						if ok_t2 and type(tlist2) == "table" then
+							for _, t in ipairs(tlist2) do
+								if t.session == source_sid then
+									rem_tabs += 1
+								end
+							end
+						end
+						if rem_tabs == 0 then
+							snapshot.ignore_transient_session(source_sid, 4.0)
+							pcall(function()
+								scx.sessions:close(source_sid)
+							end)
+						end
+					end
+					info.release_suppress()
+					notify_dirty(scx)
+					ack_bot_ui(cmd_id, true, resolved_pid, target_sid, nil, nil)
+				else
+					-- Fallback: focus the live pane directly inside its source `hl:<slug>` session.
+					bot_launched_panes[resolved_pid] = true
+					if source_sid and want_focus then
+						pcall(function()
+							scx.sessions:switch(source_sid)
+						end)
+					end
+					if want_focus then
+						pcall(function()
+							scx.layout:focus(resolved_pid)
+						end)
+					end
+					info.release_suppress()
+					notify_dirty(scx)
+					ack_bot_ui(cmd_id, true, resolved_pid, source_sid, nil, nil)
+				end
+			end
+
+			if created_new_session and target_sid then
+				local sid: number = target_sid
+				local initial_panes = collect_non_bot_session_panes(tcx, sid)
+				if #initial_panes > 0 then
+					finish_move(tcx, initial_panes)
+				else
+					local tries = 0
+					local function wait_initial(scx: WindowCx?)
+						if not scx or unloading then
+							info.release_suppress()
+							ack_bot_ui(cmd_id, false, nil, sid, nil, "window unloading")
+							return
+						end
+						tries += 1
+						local panes = collect_non_bot_session_panes(scx, sid)
+						if #panes > 0 or tries >= 6 then
+							finish_move(scx, panes)
+						else
+							tern.timer(30, wait_initial)
+						end
+					end
+					tern.timer(30, wait_initial)
+				end
+			else
+				finish_move(tcx, {})
+			end
+		end, function()
+			ack_bot_ui(cmd_id, false, nil, nil, nil, "host unreachable")
+		end)
 	elseif kind == "focus_pane" then
 		local pid = tonumber(op.pane_id)
 		if pid then

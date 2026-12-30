@@ -142,23 +142,11 @@ fn is_win_drive_root(s: &str) -> bool {
         && (b[2] == b'\\' || b[2] == b'/')
 }
 
-pub fn expand_tilde_and_clean_dir(raw: &str) -> Option<String> {
-    let mut s = raw.trim().trim_matches(|c| matches!(c, '"' | '\'' | '`')).trim();
+pub fn clean_dir_lexical(raw: &str) -> Option<String> {
+    let s = raw.trim().trim_matches(|c| matches!(c, '"' | '\'' | '`')).trim();
     if s.is_empty() {
         return None;
     }
-    let expanded: String = if s == "~" {
-        user_home_dir()?.to_string_lossy().to_string()
-    } else if let Some(rest) = s.strip_prefix("~/").or_else(|| s.strip_prefix("~\\")) {
-        let mut base = user_home_dir()?;
-        if !rest.is_empty() {
-            base = base.join(rest);
-        }
-        base.to_string_lossy().to_string()
-    } else {
-        s.to_string()
-    };
-    s = expanded.trim();
     let mut cleaned = s.to_string();
     while cleaned.len() > 1
         && (cleaned.ends_with('/') || cleaned.ends_with('\\'))
@@ -173,55 +161,212 @@ pub fn expand_tilde_and_clean_dir(raw: &str) -> Option<String> {
     }
 }
 
+pub fn expand_tilde_and_clean_dir(raw: &str) -> Option<String> {
+    let s = raw.trim().trim_matches(|c| matches!(c, '"' | '\'' | '`')).trim();
+    if s.is_empty() {
+        return None;
+    }
+    let expanded: String = if s == "~" {
+        user_home_dir()?.to_string_lossy().to_string()
+    } else if let Some(rest) = s.strip_prefix("~/").or_else(|| s.strip_prefix("~\\")) {
+        let mut base = user_home_dir()?;
+        if !rest.is_empty() {
+            base = base.join(rest);
+        }
+        base.to_string_lossy().to_string()
+    } else {
+        s.to_string()
+    };
+    clean_dir_lexical(&expanded)
+}
+
 pub fn dir_compare_key(path: &str) -> String {
     let mut s = path.trim().to_string();
     if let Some(rest) = s.strip_prefix("\\\\?\\") {
         s = rest.to_string();
     }
+    let had_backslash = s.contains('\\');
     s = s.replace('\\', "/");
-    while s.len() > 1 && s.ends_with('/') {
-        let b = s.as_bytes();
-        if b.len() == 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'/' {
+
+    let is_unc = s.starts_with("//") && !s.starts_with("///");
+    let sb = s.as_bytes();
+    let starts_with_drive = sb.len() >= 2 && sb[0].is_ascii_alphabetic() && sb[1] == b':';
+
+    let (prefix, rest, is_abs) = if is_unc {
+        let after = &s[2..];
+        let mut segs = after.split('/').filter(|seg| !seg.is_empty());
+        match (segs.next(), segs.next()) {
+            (Some(server), Some(share)) => {
+                let mut rest_parts: Vec<&str> = segs.collect();
+                let tail = if rest_parts.is_empty() {
+                    ""
+                } else {
+                    rest_parts.clear();
+                    // Re-slice from original after server/share so internal slashes stay intact.
+                    let s_after = after.trim_start_matches('/');
+                    let idx1 = s_after.find('/').unwrap_or(s_after.len());
+                    let after_srv = s_after[idx1..].trim_start_matches('/');
+                    let idx2 = after_srv.find('/').unwrap_or(after_srv.len());
+                    &after_srv[idx2..]
+                };
+                (format!("//{server}/{share}"), tail, true)
+            }
+            _ => ("//".to_string(), after, true),
+        }
+    } else if starts_with_drive {
+        if sb.len() >= 3 && sb[2] == b'/' {
+            (format!("{}:/", sb[0] as char), &s[3..], true)
+        } else {
+            (format!("{}:", sb[0] as char), &s[2..], false)
+        }
+    } else if s.starts_with('/') {
+        ("/".to_string(), &s[1..], true)
+    } else {
+        (String::new(), s.as_str(), false)
+    };
+
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in rest.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            if let Some(&last) = parts.last()
+                && last != ".."
+            {
+                parts.pop();
+            } else if !is_abs && !is_unc {
+                parts.push("..");
+            }
+            continue;
+        }
+        parts.push(seg);
+    }
+
+    let mut norm = if prefix.is_empty() {
+        parts.join("/")
+    } else if parts.is_empty() {
+        prefix
+    } else if prefix.ends_with('/') {
+        format!("{prefix}{}", parts.join("/"))
+    } else {
+        format!("{prefix}/{}", parts.join("/"))
+    };
+
+    while norm.len() > 1 && norm.ends_with('/') {
+        let nb = norm.as_bytes();
+        if (nb.len() == 2 && nb[0] == b'/' && nb[1] == b'/')
+            || (nb.len() == 3 && nb[0].is_ascii_alphabetic() && nb[1] == b':' && nb[2] == b'/')
+        {
             break;
         }
-        s.pop();
+        norm.pop();
     }
-    let is_win_style = cfg!(windows) || {
-        let b = s.as_bytes();
-        b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
-    };
+
+    let is_win_style = is_unc
+        || had_backslash
+        || starts_with_drive
+        || (cfg!(windows) && !norm.starts_with('/'));
     if is_win_style {
-        s = s.to_ascii_lowercase();
+        norm = norm.to_ascii_lowercase();
     }
-    s
+    norm
+}
+
+pub fn is_fs_root_key(key: &str) -> bool {
+    if key.is_empty() || key == "/" || key == "//" {
+        return true;
+    }
+    let b = key.as_bytes();
+    (b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':')
+        || (b.len() == 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'/')
+}
+
+pub fn is_strict_subpath_key(child_key: &str, parent_key: &str) -> bool {
+    if parent_key.is_empty() || child_key.len() <= parent_key.len() {
+        return false;
+    }
+    if !child_key.starts_with(parent_key) {
+        return false;
+    }
+    parent_key.ends_with('/') || child_key.as_bytes().get(parent_key.len()) == Some(&b'/')
 }
 
 pub const MAX_WORKING_DIRS: usize = 16;
 
-pub fn normalize_working_dirs(dirs: &[String], bot_home: &Path) -> Vec<String> {
-    let home_key = dir_compare_key(&bot_home.to_string_lossy());
-    let home_canon_key = fs::canonicalize(bot_home)
-        .ok()
-        .map(|p| dir_compare_key(&p.to_string_lossy()));
+fn dedup_and_prune_working_dirs(
+    entries: Vec<(String, String)>,
+    exclude_keys: &[String],
+    max_len: usize,
+) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
+    let mut deduped: Vec<(String, String)> = Vec::new();
+    for (clean, key) in entries {
+        if is_fs_root_key(&key) {
+            continue;
+        }
+        if exclude_keys
+            .iter()
+            .any(|ek| key == *ek || is_strict_subpath_key(&key, ek))
+        {
+            continue;
+        }
+        if !seen.insert(key.clone()) {
+            continue;
+        }
+        deduped.push((clean, key));
+    }
+
     let mut out = Vec::new();
-    for raw in dirs {
-        let Some(clean) = expand_tilde_and_clean_dir(raw) else {
-            continue;
-        };
-        let key = dir_compare_key(&clean);
-        if key == home_key || home_canon_key.as_deref() == Some(key.as_str()) {
-            continue;
-        }
-        if !seen.insert(key) {
+    for (i, (clean, key)) in deduped.iter().enumerate() {
+        let has_ancestor = deduped
+            .iter()
+            .enumerate()
+            .any(|(j, (_, other_key))| j != i && is_strict_subpath_key(key, other_key));
+        if has_ancestor {
             continue;
         }
-        out.push(clean);
-        if out.len() >= MAX_WORKING_DIRS {
+        out.push(clean.clone());
+        if out.len() >= max_len {
             break;
         }
     }
     out
+}
+
+pub fn normalize_working_dirs(dirs: &[String], bot_home: &Path) -> Vec<String> {
+    let mut exclude_keys = vec![dir_compare_key(&bot_home.to_string_lossy())];
+    if let Ok(canon) = fs::canonicalize(bot_home) {
+        let ck = dir_compare_key(&canon.to_string_lossy());
+        if !exclude_keys.contains(&ck) {
+            exclude_keys.push(ck);
+        }
+    }
+    let entries: Vec<(String, String)> = dirs
+        .iter()
+        .filter_map(|raw| {
+            let clean = expand_tilde_and_clean_dir(raw)?;
+            let key = dir_compare_key(&clean);
+            Some((clean, key))
+        })
+        .collect();
+    dedup_and_prune_working_dirs(entries, &exclude_keys, MAX_WORKING_DIRS)
+}
+
+pub fn prune_working_dirs_lexical(dirs: &[String], home_dir: Option<&str>) -> Vec<String> {
+    let exclude_keys: Vec<String> = home_dir
+        .and_then(clean_dir_lexical)
+        .map(|h| vec![dir_compare_key(&h)])
+        .unwrap_or_default();
+    let entries: Vec<(String, String)> = dirs
+        .iter()
+        .filter_map(|raw| {
+            let clean = clean_dir_lexical(raw)?;
+            let key = dir_compare_key(&clean);
+            Some((clean, key))
+        })
+        .collect();
+    dedup_and_prune_working_dirs(entries, &exclude_keys, MAX_WORKING_DIRS)
 }
 
 pub fn atomic_write_text(path: &Path, content: &str, private_mode: bool) -> io::Result<()> {

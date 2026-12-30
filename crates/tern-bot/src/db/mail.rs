@@ -7,11 +7,12 @@ use super::Db;
 
 const MAIL_SELECT_COLS: &str = "id, from_addr, to_addr, to_chat_id, run_id, dispatch_id, item_id, \
     msg_type, subject, body, reply_to_id, thread_key, wake_state, wake_mode, wake_attempts, \
-    wake_error, delivery_id, acked_at, created_at";
+    wake_error, delivery_id, acked_at, created_at, from_chat_id";
 
 #[derive(Clone, Debug)]
 pub struct NewMailInput {
     pub from_addr: String,
+    pub from_chat_id: Option<String>,
     pub to_addr: String,
     pub to_chat_id: Option<String>,
     pub run_id: Option<String>,
@@ -37,8 +38,8 @@ impl Db {
                 "INSERT INTO mail_messages (
                     id, from_addr, to_addr, to_chat_id, run_id, dispatch_id, item_id,
                     msg_type, subject, body, payload_json, reply_to_id,
-                    thread_key, wake_state, wake_mode, wake_attempts, created_at
-                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,0,?16)",
+                    thread_key, wake_state, wake_mode, wake_attempts, created_at, from_chat_id
+                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,0,?16,?17)",
                 params![
                     id,
                     input.from_addr,
@@ -55,7 +56,8 @@ impl Db {
                     input.thread_key,
                     input.wake_state,
                     input.wake_mode,
-                    now
+                    now,
+                    input.from_chat_id
                 ],
             )
             .map_err(|e| format!("insert mail failed: {e}"))?;
@@ -173,6 +175,159 @@ impl Db {
             out.push(r.map_err(|e| format!("read pending wake row failed: {e}"))?);
         }
         Ok(out)
+    }
+
+    pub fn list_pending_wakes_for_chat(
+        &self,
+        to_addr: &str,
+        chat_id: &str,
+        chat_thread_key: Option<&str>,
+        max_attempts: u32,
+        limit: usize,
+    ) -> Result<Vec<MailMessageSummary>, String> {
+        let conn = self.conn();
+        let sql = format!(
+            "SELECT {MAIL_SELECT_COLS} FROM mail_messages \
+             WHERE wake_state = 'pending' \
+               AND acked_at IS NULL \
+               AND wake_attempts < ?1 \
+               AND to_addr = ?2 \
+               AND ( \
+                   to_chat_id = ?3 \
+                   OR (to_chat_id IS NULL AND ?4 IS NOT NULL AND COALESCE(thread_key, 'home') = ?4) \
+               ) \
+             ORDER BY created_at ASC \
+             LIMIT ?5"
+        );
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| format!("prepare pending wakes for chat failed: {e}"))?;
+        let rows = stmt
+            .query_map(
+                params![
+                    max_attempts as i64,
+                    to_addr,
+                    chat_id,
+                    chat_thread_key,
+                    limit.clamp(1, 200) as i64
+                ],
+                row_to_mail,
+            )
+            .map_err(|e| format!("query pending wakes for chat failed: {e}"))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| format!("read pending wake for chat row failed: {e}"))?);
+        }
+        Ok(out)
+    }
+
+    pub fn set_mails_to_chat_id_if_null(
+        &self,
+        mail_ids: &[String],
+        chat_id: &str,
+    ) -> Result<usize, String> {
+        let cid = chat_id.trim();
+        if mail_ids.is_empty() || cid.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.conn();
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("begin set_mails_to_chat_id tx failed: {e}"))?;
+        let mut total = 0usize;
+        for mid in mail_ids {
+            let n = tx
+                .execute(
+                    "UPDATE mail_messages
+                     SET to_chat_id = ?1
+                     WHERE id = ?2 AND (to_chat_id IS NULL OR TRIM(to_chat_id) = '')",
+                    params![cid, mid],
+                )
+                .map_err(|e| format!("set mail to_chat_id failed: {e}"))?;
+            total += n;
+        }
+        tx.commit()
+            .map_err(|e| format!("commit set_mails_to_chat_id tx failed: {e}"))?;
+        Ok(total)
+    }
+
+    pub fn infer_reply_target_chat(
+        &self,
+        sender_addr: &str,
+        recipient_addr: &str,
+        sender_chat_id: Option<&str>,
+        sender_chat_is_home: bool,
+        sender_chat_thread_key: Option<&str>,
+        explicit_thread_key: Option<&str>,
+    ) -> Result<Option<String>, String> {
+        let conn = self.conn();
+        if let Some(tk) = explicit_thread_key.map(str::trim).filter(|s| !s.is_empty()) {
+            return conn
+                .query_row(
+                    "SELECT from_chat_id FROM mail_messages
+                     WHERE LOWER(from_addr) = LOWER(?1)
+                       AND LOWER(to_addr) = LOWER(?2)
+                       AND COALESCE(thread_key, 'home') = ?3
+                       AND from_chat_id IS NOT NULL
+                       AND TRIM(from_chat_id) != ''
+                     ORDER BY created_at DESC
+                     LIMIT 1",
+                    params![recipient_addr, sender_addr, tk],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| format!("infer reply target chat by thread failed: {e}"));
+        }
+        let Some(cid) = sender_chat_id.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(None);
+        };
+        let non_home_tk = if sender_chat_is_home {
+            None
+        } else {
+            sender_chat_thread_key
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != "home")
+        };
+        let latest: Option<(String, i64)> = conn
+            .query_row(
+                "SELECT from_chat_id, created_at FROM mail_messages
+                 WHERE LOWER(from_addr) = LOWER(?1)
+                   AND LOWER(to_addr) = LOWER(?2)
+                   AND from_chat_id IS NOT NULL
+                   AND TRIM(from_chat_id) != ''
+                   AND (
+                       to_chat_id = ?3
+                       OR (?4 IS NOT NULL AND COALESCE(thread_key, 'home') = ?4)
+                   )
+                 ORDER BY created_at DESC
+                 LIMIT 1",
+                params![recipient_addr, sender_addr, cid, non_home_tk],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| format!("infer reply target chat by sender chat failed: {e}"))?;
+        let Some((target_chat_id, created_at)) = latest else {
+            return Ok(None);
+        };
+        if !sender_chat_is_home {
+            return Ok(Some(target_chat_id));
+        }
+        if created_at < now_unix_ms() - 30 * 60 * 1000 {
+            return Ok(None);
+        }
+        let already_replied: i64 = conn
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM mail_messages
+                    WHERE LOWER(from_addr) = LOWER(?1)
+                      AND LOWER(to_addr) = LOWER(?2)
+                      AND created_at > ?3
+                )",
+                params![sender_addr, recipient_addr, created_at],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("check subsequent outgoing mail failed: {e}"))?;
+        Ok((already_replied == 0).then_some(target_chat_id))
     }
 
     pub fn has_any_pending_wakes(&self) -> Result<bool, String> {
@@ -448,6 +603,16 @@ impl Db {
         from_addr: &str,
         body: &str,
     ) -> Result<MailMessageSummary, String> {
+        self.reply_to_mail_with_chat(question_msg_id, from_addr, None, body)
+    }
+
+    pub fn reply_to_mail_with_chat(
+        &self,
+        question_msg_id: &str,
+        from_addr: &str,
+        from_chat_id: Option<&str>,
+        body: &str,
+    ) -> Result<MailMessageSummary, String> {
         let orig = self
             .get_mail(question_msg_id)?
             .ok_or_else(|| format!("message_not_found: '{question_msg_id}'"))?;
@@ -470,10 +635,30 @@ impl Db {
                 params![now_unix_ms(), question_msg_id],
             );
         }
+        let reply_thread_key = match orig.thread_key.as_deref() {
+            Some(tk) if tk.starts_with("dm:") => {
+                if let Some(orig_peer) = orig.from_addr.strip_prefix("bot:")
+                    && let Some(orig_peer_clean) = crate::headless::sanitize_thread_key(orig_peer)
+                    && tk == format!("dm:{orig_peer_clean}")
+                    && let Some(replier_peer) = from_addr.strip_prefix("bot:")
+                    && let Some(replier_clean) = crate::headless::sanitize_thread_key(replier_peer)
+                {
+                    Some(format!("dm:{replier_clean}"))
+                } else {
+                    orig.thread_key
+                }
+            }
+            _ => orig.thread_key,
+        };
+        let clean_from_chat_id = from_chat_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
         self.send_mail(NewMailInput {
             from_addr: from_addr.to_string(),
+            from_chat_id: clean_from_chat_id,
             to_addr: orig.from_addr,
-            to_chat_id: None,
+            to_chat_id: orig.from_chat_id,
             run_id: orig.run_id,
             dispatch_id: orig.dispatch_id,
             item_id: orig.item_id,
@@ -482,7 +667,7 @@ impl Db {
             body: body.to_string(),
             payload_json: None,
             reply_to_id: Some(question_msg_id.to_string()),
-            thread_key: orig.thread_key,
+            thread_key: reply_thread_key,
             wake_state: None,
             wake_mode: None,
         })
@@ -504,6 +689,7 @@ fn row_to_mail(r: &rusqlite::Row<'_>) -> rusqlite::Result<MailMessageSummary> {
     Ok(MailMessageSummary {
         id: r.get(0)?,
         from_addr: r.get(1)?,
+        from_chat_id: r.get(19)?,
         to_addr: r.get(2)?,
         to_chat_id: r.get(3)?,
         run_id: r.get(4)?,

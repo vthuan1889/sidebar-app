@@ -17,6 +17,7 @@ pub mod preamble;
 pub mod remote_install;
 pub mod scheduler;
 pub mod serve_stdio;
+pub mod tern_headless;
 pub mod transport;
 pub mod version;
 pub mod worktree;

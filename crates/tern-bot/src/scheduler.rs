@@ -338,6 +338,7 @@ fn run_body(
             };
             let mail = hub.engine.db.send_mail(NewMailInput {
                 from_addr: format!("auto:{}", auto.id),
+                from_chat_id: None,
                 to_addr: format!("bot:{}", auto.bot_ref),
                 to_chat_id: rec.home_chat_id.clone(),
                 run_id: None,
@@ -369,6 +370,7 @@ fn run_body(
             };
             let mail = hub.engine.db.send_mail(NewMailInput {
                 from_addr: format!("auto:{}", auto.id),
+                from_chat_id: None,
                 to_addr: format!("bot:{}", auto.bot_ref),
                 to_chat_id: rec.home_chat_id.clone(),
                 run_id: None,
@@ -389,7 +391,7 @@ fn run_body(
             );
             hub.notify_mail_change();
             dispatch_automation_execution(hub, auto, rec, arun_id, &body, &mail)?;
-            Ok(("succeeded".into(), body))
+            Ok(("succeeded".into(), "Đã kích hoạt".into()))
         }
     }
 }

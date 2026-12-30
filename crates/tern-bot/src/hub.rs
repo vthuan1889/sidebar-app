@@ -341,18 +341,27 @@ impl Hub {
         mut prep: OpenChatPrepared,
     ) -> Result<Option<u64>, String> {
         let canonical_host = self.canonical_host_name(host);
-        if let UiCommandOp::OpenBotChat {
-            host: op_host,
-            env,
-            ..
-        } = &mut prep.op
-        {
-            *op_host = canonical_host.clone();
-            env.insert("TERN_BOT_HOST".into(), canonical_host.clone());
+        match &mut prep.op {
+            UiCommandOp::OpenBotChat {
+                host: op_host,
+                env,
+                ..
+            } => {
+                *op_host = canonical_host.clone();
+                env.insert("TERN_BOT_HOST".into(), canonical_host.clone());
+            }
+            UiCommandOp::PromoteHeadlessPane { host: op_host, .. } => {
+                *op_host = canonical_host.clone();
+            }
+            _ => {}
         }
         let chat_id_opened = prep.chat.id.clone();
         let session_name = match &prep.op {
             UiCommandOp::OpenBotChat { session_name, .. } => session_name.clone(),
+            UiCommandOp::PromoteHeadlessPane {
+                target_session_name,
+                ..
+            } => target_session_name.clone(),
             _ => format!("bot:{}", prep.chat.bot_id),
         };
         let ack = self.execute_ui_command(prep.op, Duration::from_secs(12))?;
@@ -648,12 +657,12 @@ impl Hub {
         title: Option<&str>,
         create_if_missing: bool,
     ) -> (Option<BotChatSummary>, bool) {
-        if let Some(cid) = target_chat_id {
-            if let Some(c) = self.get_chat_by_id_any_host(host, bot_slug, cid) {
-                let is_home = c.kind == "home" || c.thread_key.as_deref() == Some("home");
-                return (Some(c), is_home);
-            }
-            return (None, false);
+        if let Some(cid) = target_chat_id.map(str::trim).filter(|s| !s.is_empty())
+            && let Some(c) = self.get_chat_by_id_any_host(host, bot_slug, cid)
+            && c.status != "closed"
+        {
+            let is_home = c.kind == "home" || c.thread_key.as_deref() == Some("home");
+            return (Some(c), is_home);
         }
         if thread_key == "home" {
             return (self.resolve_home_chat(host, bot_slug), true);
@@ -680,6 +689,103 @@ impl Hub {
             self.resolve_thread_chat_rpc(host, bot_slug, thread_key, title, create_if_missing),
             false,
         )
+    }
+
+    fn resolve_sender_chat_any_host(
+        &self,
+        from_addr: &str,
+        explicit_chat_id: Option<&str>,
+        pane_id: Option<u64>,
+    ) -> Option<String> {
+        let clean_explicit = explicit_chat_id.map(str::trim).filter(|s| !s.is_empty());
+        let rest = from_addr.strip_prefix("bot:")?;
+        let (f_host, f_slug) = rest.split_once('/').unwrap_or(("local", rest));
+        if self.is_local_target(f_host) {
+            return self
+                .engine
+                .resolve_sender_chat_id(from_addr, clean_explicit, pane_id);
+        }
+        let cache = self.remote_cache.read().unwrap();
+        if let Some(bot) = cache
+            .values()
+            .find(|c| c.host_name.eq_ignore_ascii_case(f_host))
+            .and_then(|c| c.bots.iter().find(|b| b.slug.eq_ignore_ascii_case(f_slug)))
+        {
+            if let Some(cid) = clean_explicit
+                && let Some(chat) = bot.chats.iter().find(|ch| ch.id == cid && ch.status != "closed")
+            {
+                return Some(chat.id.clone());
+            }
+            if let Some(pid) = pane_id {
+                if let Some(chat) = bot.chats.iter().find(|ch| ch.tern_pane_id == Some(pid)) {
+                    return Some(chat.id.clone());
+                }
+                if pid > 0
+                    && pid < 1_048_576
+                    && let Some(chat) = bot
+                        .chats
+                        .iter()
+                        .find(|ch| ch.tern_pane_id.is_some_and(|gp| (gp & 1_048_575) == pid))
+                {
+                    return Some(chat.id.clone());
+                }
+            }
+        }
+        clean_explicit.map(ToString::to_string)
+    }
+
+    fn resolve_bot_chat_for_reply_addr_any_host(
+        &self,
+        expected_to_addr: &str,
+        pane_id: u64,
+    ) -> Option<(String, String)> {
+        let rest = expected_to_addr.strip_prefix("bot:")?;
+        let (t_host, t_slug) = rest.split_once('/').unwrap_or(("local", rest));
+        if self.is_local_target(t_host) {
+            return self
+                .engine
+                .resolve_local_bot_chat_for_reply_addr(expected_to_addr, pane_id);
+        }
+        let canonical = self.canonical_host_name(t_host);
+        let cache = self.remote_cache.read().unwrap();
+        let bot = cache
+            .values()
+            .find(|c| c.host_name.eq_ignore_ascii_case(&canonical))
+            .and_then(|c| c.bots.iter().find(|b| b.slug.eq_ignore_ascii_case(t_slug)))?;
+        let chat = bot
+            .chats
+            .iter()
+            .find(|ch| ch.tern_pane_id == Some(pane_id))
+            .or_else(|| {
+                if pane_id > 0 && pane_id < 1_048_576 {
+                    bot.chats
+                        .iter()
+                        .find(|ch| ch.tern_pane_id.is_some_and(|gp| (gp & 1_048_575) == pane_id))
+                } else {
+                    None
+                }
+            })?;
+        Some((format!("bot:{canonical}/{}", bot.slug), chat.id.clone()))
+    }
+
+    fn backfill_mail_to_chat_id(
+        self: &Arc<Self>,
+        host: &str,
+        mail_ids: &[String],
+        chat_id: &str,
+    ) {
+        if mail_ids.is_empty() || chat_id.trim().is_empty() {
+            return;
+        }
+        if self.is_local_target(host) {
+            let _ = self.engine.db.set_mails_to_chat_id_if_null(mail_ids, chat_id);
+        } else {
+            let _ = self.route_rpc(
+                host,
+                "mail.set_to_chat_id",
+                json!({ "mail_ids": mail_ids, "chat_id": chat_id }),
+            );
+        }
     }
 
     fn is_bot_paused(self: &Arc<Self>, host: &str, bot_slug: &str) -> bool {
@@ -779,10 +885,17 @@ impl Hub {
         mail_id: Option<&str>,
         tag: &str,
         ack: bool,
+        chat_id: Option<&str>,
     ) {
         let Some(mid) = mail_id else { return };
         if self.is_local_target(host) {
             let _ = self.engine.db.mark_mail_delivered(mid, tag, ack);
+            if let Some(cid) = chat_id.map(str::trim).filter(|s| !s.is_empty()) {
+                let _ = self
+                    .engine
+                    .db
+                    .set_mails_to_chat_id_if_null(&[mid.to_string()], cid);
+            }
         } else {
             let _ = self.route_rpc(
                 host,
@@ -791,6 +904,7 @@ impl Hub {
                     "mail_id": mid,
                     "delivery_tag": tag,
                     "ack": ack,
+                    "chat_id": chat_id,
                 }),
             );
         }
@@ -802,8 +916,9 @@ impl Hub {
         mail_id: Option<&str>,
         pane_id: u64,
         ack: bool,
+        chat_id: Option<&str>,
     ) {
-        self.mark_wake_delivered_tag(host, mail_id, &format!("pane:{pane_id}"), ack);
+        self.mark_wake_delivered_tag(host, mail_id, &format!("pane:{pane_id}"), ack, chat_id);
     }
 
     fn is_pending_wake_mail(
@@ -987,10 +1102,17 @@ impl Hub {
         }
 
         let canonical_host = self.canonical_host_name(&req.host);
+        let lock_target = req
+            .target_chat_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|cid| format!("chat:{cid}"))
+            .unwrap_or_else(|| thread_key.clone());
         let lock_key = (
             canonical_host.to_ascii_lowercase(),
             req.bot_slug.to_ascii_lowercase(),
-            thread_key.to_ascii_lowercase(),
+            lock_target.to_ascii_lowercase(),
         );
         let _flush_guard = {
             let mut flushing = self.flushing_threads.lock().unwrap();
@@ -1012,7 +1134,7 @@ impl Hub {
                 )
             });
         let create_if_missing = effective_mode != WakeMode::NudgeIfOpen;
-        let (chat_opt, is_home_chat) = self.resolve_target_chat_for_wake(
+        let (mut chat_opt, is_home_chat) = self.resolve_target_chat_for_wake(
             &canonical_host,
             &req.bot_slug,
             req.target_chat_id.as_deref(),
@@ -1131,6 +1253,7 @@ impl Hub {
                             req.mail_id.as_deref(),
                             pid,
                             req.ack_on_push,
+                            chat_id.as_deref(),
                         );
                         return WakeDeliveryReceipt {
                             status: "pushed".into(),
@@ -1179,6 +1302,23 @@ impl Hub {
             };
         }
 
+        if let Some(ref mut chat) = chat_opt
+            && let Some(stale_pid) = chat.tern_pane_id
+            && self.has_bridge_subscriber()
+            && !self.fleet.read().unwrap().hosts.is_empty()
+        {
+            if self.is_local_target(&canonical_host) {
+                let _ = self.engine.db.clear_closed_pane_id(stale_pid);
+            } else {
+                let _ = self.route_rpc(
+                    &canonical_host,
+                    "bots.clear_closed_pane",
+                    json!({ "pane_id": stale_pid }),
+                );
+            }
+            chat.tern_pane_id = None;
+        }
+
         // Decision A (`headless-first`): try detached headless turn before unfocused GUI open.
         let bot_agent_str = chat_opt
             .as_ref()
@@ -1196,6 +1336,9 @@ impl Hub {
                 req.mail_id.as_deref(),
                 effective_mode,
             );
+            if let Some(mid) = req.mail_id.as_deref() {
+                self.backfill_mail_to_chat_id(&canonical_host, &[mid.to_string()], &chat.id);
+            }
             match self.try_start_headless_turn(&canonical_host, &req.bot_slug, chat, &thread_key) {
                 Ok(()) => {
                     return WakeDeliveryReceipt {
@@ -1337,6 +1480,7 @@ impl Hub {
                     req.mail_id.as_deref(),
                     &tag,
                     req.ack_on_push,
+                    Some(&opened_chat_id),
                 );
                 WakeDeliveryReceipt {
                     status: "opened".into(),
@@ -1380,8 +1524,46 @@ impl Hub {
         self.flush_pending_wakes();
     }
 
+    fn has_remote_route(&self, host: &str) -> bool {
+        if self
+            .transports
+            .lock()
+            .unwrap()
+            .contains_key(&cache_key(host))
+        {
+            return true;
+        }
+        self.engine
+            .db
+            .get_remote_host(host)
+            .ok()
+            .flatten()
+            .is_some_and(|r| r.enabled)
+    }
+
+    fn is_remote_host_explicitly_disabled(&self, host: &str) -> bool {
+        self.engine
+            .db
+            .get_remote_host(host)
+            .ok()
+            .flatten()
+            .is_some_and(|r| !r.enabled)
+    }
+
     pub fn flush_pending_wakes(self: &Arc<Self>) {
-        // Group DB-backed pending wakes by (host, bot_slug, thread_key).
+        let wake_group_key = |m: &MailMessageSummary| -> String {
+            if let Some(cid) = m
+                .to_chat_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                format!("chat:{cid}")
+            } else {
+                m.thread_key.clone().unwrap_or_else(|| "home".to_string())
+            }
+        };
+        // Group DB-backed pending wakes by (host, bot_slug, group_key).
         let local_host = self.engine.local_host_name();
         let mut grouped: HashMap<(String, String, String), Vec<MailMessageSummary>> =
             HashMap::new();
@@ -1393,13 +1575,71 @@ impl Hub {
         {
             for m in local_rows {
                 if let Some(rest) = m.to_addr.strip_prefix("bot:") {
-                    let (h, slug) = rest.split_once('/').unwrap_or((local_host.as_str(), rest));
-                    let tk = m
-                        .thread_key
-                        .clone()
-                        .unwrap_or_else(|| "home".to_string());
+                    let (raw_h, slug) = rest.split_once('/').unwrap_or((local_host.as_str(), rest));
+                    let dest_host = self.canonical_host_name(raw_h);
+                    if !self.is_local_target(&dest_host) {
+                        if !self.has_remote_route(&dest_host) {
+                            // Leave untouched in local SQLite outbox so upstream Hub relays via serve-stdio.
+                            continue;
+                        }
+                        let Ok(claimed) = self.engine.db.claim_pending_wakes(&[m.id.clone()])
+                        else {
+                            continue;
+                        };
+                        if claimed.is_empty() {
+                            continue;
+                        }
+                        let relay_only = m.wake_mode.as_deref() == Some("relay_only");
+                        let fwd = json!({
+                            "from": m.from_addr,
+                            "from_chat_id": m.from_chat_id,
+                            "to": m.to_addr,
+                            "to_chat_id": m.to_chat_id,
+                            "msg_type": m.msg_type,
+                            "subject": m.subject,
+                            "body": m.body,
+                            "reply_to_id": m.reply_to_id,
+                            "thread_key": m.thread_key,
+                            "item_id": m.item_id,
+                            "wake_state": if relay_only { Value::Null } else { json!("pending") },
+                            "wake_mode": if relay_only {
+                                Value::Null
+                            } else {
+                                json!(m.wake_mode.as_deref().unwrap_or("auto"))
+                            },
+                        });
+                        match self.route_rpc(&dest_host, "mail.send", fwd) {
+                            Ok(fv) => {
+                                let _ = self.engine.db.mark_wakes_delivered(
+                                    &[m.id.clone()],
+                                    &format!("relay:{dest_host}"),
+                                    true,
+                                );
+                                if !relay_only
+                                    && let Some(fm) = fv.get("mail").and_then(|mv| {
+                                        serde_json::from_value::<MailMessageSummary>(mv.clone()).ok()
+                                    })
+                                {
+                                    let gk = wake_group_key(&fm);
+                                    grouped
+                                        .entry((dest_host, slug.to_string(), gk))
+                                        .or_default()
+                                        .push(fm);
+                                }
+                            }
+                            Err(err) => {
+                                let _ = self.engine.db.requeue_or_fail_wakes(
+                                    &[m.id.clone()],
+                                    &err,
+                                    MAX_WAKE_ATTEMPTS,
+                                );
+                            }
+                        }
+                        continue;
+                    }
+                    let gk = wake_group_key(&m);
                     grouped
-                        .entry((h.to_string(), slug.to_string(), tk))
+                        .entry((dest_host, slug.to_string(), gk))
                         .or_default()
                         .push(m);
                 }
@@ -1436,13 +1676,91 @@ impl Hub {
                 } else {
                     for m in rows {
                         if let Some(rest) = m.to_addr.strip_prefix("bot:") {
-                            let (_, slug) = rest.split_once('/').unwrap_or((r_host.as_str(), rest));
-                            let tk = m
-                                .thread_key
-                                .clone()
-                                .unwrap_or_else(|| "home".to_string());
+                            let (raw_dest_host, slug) =
+                                rest.split_once('/').unwrap_or((r_host.as_str(), rest));
+                            let dest_host = self.canonical_host_name(raw_dest_host);
+                            if !dest_host.eq_ignore_ascii_case(r_host) {
+                                let claimed = self
+                                    .route_rpc(
+                                        r_host,
+                                        "mail.claim_wakes",
+                                        json!({ "mail_ids": [m.id] }),
+                                    )
+                                    .ok()
+                                    .and_then(|v| {
+                                        v.get("messages")
+                                            .and_then(Value::as_array)
+                                            .map(|a| !a.is_empty())
+                                    })
+                                    .unwrap_or(false);
+                                if !claimed {
+                                    continue;
+                                }
+                                let relay_only = m.wake_mode.as_deref() == Some("relay_only");
+                                let fwd = json!({
+                                    "from": m.from_addr,
+                                    "from_chat_id": m.from_chat_id,
+                                    "to": m.to_addr,
+                                    "to_chat_id": m.to_chat_id,
+                                    "msg_type": m.msg_type,
+                                    "subject": m.subject,
+                                    "body": m.body,
+                                    "reply_to_id": m.reply_to_id,
+                                    "thread_key": m.thread_key,
+                                    "item_id": m.item_id,
+                                    "wake_state": if relay_only { Value::Null } else { json!("pending") },
+                                    "wake_mode": if relay_only {
+                                        Value::Null
+                                    } else {
+                                        json!(m.wake_mode.as_deref().unwrap_or("auto"))
+                                    },
+                                });
+                                match self.route_rpc(&dest_host, "mail.send", fwd) {
+                                    Ok(fv) => {
+                                        let _ = self.route_rpc(
+                                            r_host,
+                                            "mail.mark_wakes_delivered",
+                                            json!({
+                                                "mail_ids": [m.id],
+                                                "delivery_tag": format!("relay:{dest_host}"),
+                                                "ack": true,
+                                            }),
+                                        );
+                                        if self.is_local_target(&dest_host) {
+                                            self.notify_mail_change();
+                                        }
+                                        if !relay_only
+                                            && let Some(fm) = fv.get("mail").and_then(|mv| {
+                                                serde_json::from_value::<MailMessageSummary>(
+                                                    mv.clone(),
+                                                )
+                                                .ok()
+                                            })
+                                        {
+                                            let gk = wake_group_key(&fm);
+                                            grouped
+                                                .entry((dest_host, slug.to_string(), gk))
+                                                .or_default()
+                                                .push(fm);
+                                        }
+                                    }
+                                    Err(err) => {
+                                        let _ = self.route_rpc(
+                                            r_host,
+                                            "mail.requeue_wakes",
+                                            json!({
+                                                "mail_ids": [m.id],
+                                                "error": err,
+                                                "max_attempts": MAX_WAKE_ATTEMPTS,
+                                            }),
+                                        );
+                                    }
+                                }
+                                continue;
+                            }
+                            let gk = wake_group_key(&m);
                             grouped
-                                .entry((r_host.clone(), slug.to_string(), tk))
+                                .entry((r_host.clone(), slug.to_string(), gk))
                                 .or_default()
                                 .push(m);
                         }
@@ -1451,14 +1769,14 @@ impl Hub {
             }
         }
 
-        for ((host, bot_slug, thread_key), mails) in grouped {
+        for ((host, bot_slug, group_key), mails) in grouped {
             if mails.is_empty() {
                 continue;
             }
             let lock_key = (
                 host.to_ascii_lowercase(),
                 bot_slug.to_ascii_lowercase(),
-                thread_key.to_ascii_lowercase(),
+                group_key.to_ascii_lowercase(),
             );
             {
                 let mut flushing = self.flushing_threads.lock().unwrap();
@@ -1478,7 +1796,17 @@ impl Hub {
                 continue;
             }
 
-            let target_chat_id = mails.iter().find_map(|m| m.to_chat_id.as_deref());
+            let target_chat_id = group_key
+                .strip_prefix("chat:")
+                .or_else(|| mails.iter().find_map(|m| m.to_chat_id.as_deref()));
+            let thread_key = if group_key.starts_with("chat:") {
+                mails[0]
+                    .thread_key
+                    .clone()
+                    .unwrap_or_else(|| "home".to_string())
+            } else {
+                group_key.clone()
+            };
             let title_hint = thread_chat_title(&thread_key, Some(&mails[0].subject));
             let (mut chat_opt, is_home_chat) = self.resolve_target_chat_for_wake(
                 &host,
@@ -1552,11 +1880,22 @@ impl Hub {
                                 .engine
                                 .db
                                 .mark_wakes_delivered(&claimed_ids, &tag, ack);
+                            if !chat_ref.is_empty() {
+                                let _ = self
+                                    .engine
+                                    .db
+                                    .set_mails_to_chat_id_if_null(&claimed_ids, chat_ref);
+                            }
                         } else {
                             let _ = self.route_rpc(
                                 &host,
                                 "mail.mark_wakes_delivered",
-                                json!({ "mail_ids": claimed_ids, "delivery_tag": tag, "ack": ack }),
+                                json!({
+                                    "mail_ids": claimed_ids,
+                                    "delivery_tag": tag,
+                                    "ack": ack,
+                                    "chat_id": (!chat_ref.is_empty()).then_some(chat_ref),
+                                }),
                             );
                         }
                     } else if is_local {
@@ -1613,11 +1952,14 @@ impl Hub {
                             && supports_headless(&BotAgent::from_str_lossy(&bot_agent_str)));
                     if want_headless
                         && let Some(ref chat) = chat_opt
-                        && self
+                    {
+                        self.backfill_mail_to_chat_id(&host, &ids, &chat.id);
+                        if self
                             .try_start_headless_turn(&host, &bot_slug, chat, &thread_key)
                             .is_ok()
-                    {
-                        continue;
+                        {
+                            continue;
+                        }
                     }
                     if !self.has_bridge_subscriber() {
                         continue;
@@ -1674,16 +2016,28 @@ impl Hub {
                                     let tag = pid_opt
                                         .map(|p| format!("pane:{p}"))
                                         .unwrap_or_else(|| "gui_open".into());
+                                    let opened_cid = chat_opt.as_ref().map(|c| c.id.as_str());
                                     if is_local {
                                         let _ = self
                                             .engine
                                             .db
                                             .mark_wakes_delivered(&claimed_ids, &tag, ack);
+                                        if let Some(cid) = opened_cid {
+                                            let _ = self
+                                                .engine
+                                                .db
+                                                .set_mails_to_chat_id_if_null(&claimed_ids, cid);
+                                        }
                                     } else {
                                         let _ = self.route_rpc(
                                             &host,
                                             "mail.mark_wakes_delivered",
-                                            json!({ "mail_ids": claimed_ids, "delivery_tag": tag, "ack": ack }),
+                                            json!({
+                                                "mail_ids": claimed_ids,
+                                                "delivery_tag": tag,
+                                                "ack": ack,
+                                                "chat_id": opened_cid,
+                                            }),
                                         );
                                     }
                                 }
@@ -2463,9 +2817,7 @@ impl Hub {
                                 .lock()
                                 .unwrap()
                                 .insert((host_for_ev.clone(), String::new()));
-                            if h.has_bridge_subscriber() {
-                                h.flush_pending_wakes();
-                            }
+                            h.flush_pending_wakes();
                         }
                     });
                 match SshStdioTransport::connect_ssh_with_events(
@@ -2913,6 +3265,8 @@ impl Hub {
 
         for b in &mut bots {
             b.host_name = canonical.clone();
+            b.working_dirs =
+                crate::paths::prune_working_dirs_lexical(&b.working_dirs, b.home_dir.as_deref());
         }
         for it in &mut items {
             it.host_name = canonical.clone();
@@ -2955,12 +3309,10 @@ impl Hub {
                 .lock()
                 .unwrap()
                 .insert((canonical, String::new()));
-            if self.has_bridge_subscriber() {
-                let h = Arc::clone(self);
-                std::thread::spawn(move || {
-                    h.flush_pending_wakes();
-                });
-            }
+            let h = Arc::clone(self);
+            std::thread::spawn(move || {
+                h.flush_pending_wakes();
+            });
         }
         Ok(())
     }
@@ -3362,7 +3714,8 @@ impl Hub {
                         params["automation_config"] = serde_json::to_value(ac).unwrap_or(Value::Null);
                     }
                     if let Some(wds) = working_dirs {
-                        params["working_dirs"] = json!(wds);
+                        let pruned = crate::paths::prune_working_dirs_lexical(&wds, None);
+                        params["working_dirs"] = json!(pruned);
                     }
                     match self.route_rpc(&br.host, "bots.update", params) {
                         Ok(_) => {
@@ -3725,6 +4078,7 @@ impl Hub {
             BridgeToHub::BotAutoCreate {
                 bot_ref,
                 name,
+                description,
                 trigger_kind,
                 trigger_spec,
                 prompt,
@@ -3738,6 +4092,7 @@ impl Hub {
                         json!({
                             "slug": br.slug,
                             "name": name,
+                            "description": description.unwrap_or_default(),
                             "trigger_kind": trigger_kind,
                             "trigger_spec": trigger_spec,
                             "prompt": prompt,
@@ -3764,6 +4119,7 @@ impl Hub {
                 bot_ref,
                 automation_id,
                 name,
+                description,
                 trigger_kind,
                 trigger_spec,
                 prompt,
@@ -3779,6 +4135,9 @@ impl Hub {
                         "trigger_spec": trigger_spec,
                         "prompt": prompt,
                     });
+                    if let Some(d) = description {
+                        params["description"] = json!(d);
+                    }
                     if let Some(mode) = target_chat_mode {
                         params["target_chat_mode"] = json!(mode);
                     }
@@ -3833,18 +4192,40 @@ impl Hub {
                 }
             }
             BridgeToHub::BotAutoRunNow {
-                bot_ref: _,
+                bot_ref,
                 automation_id,
             } => {
-                if let Ok(Some(auto)) = self.engine.db.get_automation(&automation_id)
-                    && let Err(err) = execute_automation_now(self, &self.scheduler_state, &auto)
-                {
-                    self.broadcast(HubToBridge::Notice {
-                        level: "error".into(),
-                        title: "Automation thất bại".into(),
-                        detail: Some(err),
-                    });
-                }
+                let target_host = tern_bot_proto::BotRef::parse(&bot_ref)
+                    .map(|br| br.host)
+                    .unwrap_or_else(|_| "local".into());
+                let h = Arc::clone(self);
+                std::thread::spawn(move || {
+                    let res = if h.is_local_target(&target_host) {
+                        match h.engine.db.get_automation(&automation_id) {
+                            Ok(Some(auto)) => {
+                                execute_automation_now(&h, &h.scheduler_state, &auto).map(|_| ())
+                            }
+                            Ok(None) => Err(format!("automation_not_found: '{automation_id}'")),
+                            Err(err) => Err(err),
+                        }
+                    } else {
+                        match h.route_rpc(&target_host, "auto.run_now", json!({ "id": automation_id })) {
+                            Ok(_) => {
+                                let _ = h.sync_remote_host(&target_host);
+                                h.broadcast_snapshot();
+                                Ok(())
+                            }
+                            Err(err) => Err(err),
+                        }
+                    };
+                    if let Err(err) = res {
+                        h.broadcast(HubToBridge::Notice {
+                            level: "error".into(),
+                            title: "Automation thất bại".into(),
+                            detail: Some(err),
+                        });
+                    }
+                });
             }
             BridgeToHub::BotAutoDelete {
                 bot_ref,
@@ -4579,20 +4960,34 @@ impl Hub {
             )?;
             let prep: OpenChatPrepared = serde_json::from_value(prep_val)
                 .map_err(|e| format!("decode promote headless: {e}"))?;
-            let is_headless_attach = matches!(
-                &prep.op,
-                UiCommandOp::OpenBotChat { args, .. }
-                    if args.iter().any(|a| a == "headless-attach")
-            );
-            if is_headless_attach {
+            let is_promote_live = matches!(&prep.op, UiCommandOp::PromoteHeadlessPane { .. });
+            if is_promote_live {
                 let chat_out = prep.chat.clone();
-                let pid_opt = self.dispatch_prepared_chat(&canonical_host, prep)?;
-                return Ok(json!({
-                    "chat": chat_out,
-                    "pane_id": pid_opt,
-                    "opened": true,
-                    "mode": "headless_attach",
-                }));
+                if let Ok(pid_opt) = self.dispatch_prepared_chat(&canonical_host, prep) {
+                    return Ok(json!({
+                        "chat": chat_out,
+                        "pane_id": pid_opt,
+                        "opened": true,
+                        "mode": "headless_promote_live",
+                    }));
+                }
+                // Live pane vanished mid-promotion (headless_pane_gone race); fall through to resume.
+            } else {
+                let is_headless_attach = matches!(
+                    &prep.op,
+                    UiCommandOp::OpenBotChat { args, .. }
+                        if args.iter().any(|a| a == "headless-attach")
+                );
+                if is_headless_attach {
+                    let chat_out = prep.chat.clone();
+                    let pid_opt = self.dispatch_prepared_chat(&canonical_host, prep)?;
+                    return Ok(json!({
+                        "chat": chat_out,
+                        "pane_id": pid_opt,
+                        "opened": true,
+                        "mode": "headless_attach",
+                    }));
+                }
             }
         }
 
@@ -4642,7 +5037,42 @@ impl Hub {
         let mut claimed: Vec<MailMessageSummary> = Vec::new();
         if !new_chat {
             let to_addr = format!("bot:{canonical_host}/{bot_slug}");
-            let pending = if is_local {
+            let chat_tk = target_chat
+                .as_ref()
+                .and_then(|c| {
+                    if c.kind == "home" {
+                        Some("home")
+                    } else {
+                        c.thread_key.as_deref()
+                    }
+                })
+                .or(clean_tk.as_deref());
+            let pending = if let Some(cid) = resolved_chat_id.as_deref() {
+                if is_local {
+                    self.engine
+                        .db
+                        .list_pending_wakes_for_chat(&to_addr, cid, chat_tk, MAX_WAKE_ATTEMPTS, 50)
+                        .unwrap_or_default()
+                } else {
+                    self.route_rpc(
+                        &canonical_host,
+                        "mail.pending_wakes",
+                        json!({
+                            "bot_slug": bot_slug,
+                            "chat_id": cid,
+                            "thread_key": chat_tk,
+                            "max_attempts": MAX_WAKE_ATTEMPTS,
+                            "limit": 50,
+                        }),
+                    )
+                    .ok()
+                    .and_then(|v| {
+                        serde_json::from_value::<Vec<MailMessageSummary>>(v.get("messages")?.clone())
+                            .ok()
+                    })
+                    .unwrap_or_default()
+                }
+            } else if is_local {
                 self.engine
                     .db
                     .list_pending_wakes(Some(&to_addr), Some(&eff_thread_key), MAX_WAKE_ATTEMPTS, 50)
@@ -5278,13 +5708,81 @@ impl Hub {
                     .map(|(h, _)| h)
                     .unwrap_or("local");
                 let mut send_params = req.params.clone();
-                if nudge
-                    && to.starts_with("bot:")
-                    && let Some(obj) = send_params.as_object_mut()
-                {
-                    obj.entry("wake_state").or_insert_with(|| json!("pending"));
-                    obj.insert("wake_mode".into(), json!(wake_mode.as_str()));
+                if let Some(obj) = send_params.as_object_mut() {
+                    let from_raw = req
+                        .params
+                        .get("from")
+                        .and_then(Value::as_str)
+                        .unwrap_or("owner");
+                    let norm_from = self.engine.normalize_from_addr(from_raw);
+                    let from_chat_param = req.params.get("from_chat_id").and_then(Value::as_str);
+                    let from_pane_id = req.params.get("from_pane_id").and_then(Value::as_u64);
+                    let resolved_from_chat_id =
+                        self.resolve_sender_chat_any_host(&norm_from, from_chat_param, from_pane_id);
+                    if let Some(ref cid) = resolved_from_chat_id {
+                        obj.insert("from_chat_id".into(), json!(cid));
+                    }
+                    let has_to_chat = obj
+                        .get("to_chat_id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.trim().is_empty());
+                    let has_reply_to = obj
+                        .get("reply_to_id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.trim().is_empty());
+                    if !has_to_chat
+                        && !has_reply_to
+                        && norm_from.starts_with("bot:")
+                        && to.starts_with("bot:")
+                        && !self.is_local_target(target_host)
+                    {
+                        let sender_host = norm_from
+                            .strip_prefix("bot:")
+                            .and_then(|r| r.split_once('/'))
+                            .map(|(h, _)| h)
+                            .unwrap_or("local");
+                        if self.is_local_target(sender_host) {
+                            let explicit_tk = req
+                                .params
+                                .get("thread_key")
+                                .and_then(Value::as_str)
+                                .and_then(sanitize_thread_key)
+                                .or_else(|| {
+                                    req.params
+                                        .get("item_id")
+                                        .and_then(Value::as_i64)
+                                        .map(|id| format!("item:{id}"))
+                                });
+                            let sender_chat = resolved_from_chat_id
+                                .as_deref()
+                                .and_then(|cid| self.engine.db.get_chat(cid).ok().flatten());
+                            let sender_is_home = sender_chat.as_ref().is_some_and(|c| {
+                                c.kind == "home" || c.thread_key.as_deref() == Some("home")
+                            });
+                            let sender_tk =
+                                sender_chat.as_ref().and_then(|c| c.thread_key.as_deref());
+                            if let Ok(Some(inferred)) = self.engine.db.infer_reply_target_chat(
+                                &norm_from,
+                                to,
+                                resolved_from_chat_id.as_deref(),
+                                sender_is_home,
+                                sender_tk,
+                                explicit_tk.as_deref(),
+                            ) {
+                                obj.insert("to_chat_id".into(), json!(inferred));
+                            }
+                        }
+                    }
+                    if nudge && to.starts_with("bot:") {
+                        obj.entry("wake_state").or_insert_with(|| json!("pending"));
+                        obj.insert("wake_mode".into(), json!(wake_mode.as_str()));
+                    }
                 }
+                let outbox_fallback = if !self.is_local_target(target_host) && to.starts_with("bot:") {
+                    Some(send_params.clone())
+                } else {
+                    None
+                };
                 let res = self.route_rpc(target_host, "mail.send", send_params);
                 if let Ok(mut val) = res {
                     self.notify_mail_change();
@@ -5341,7 +5839,17 @@ impl Hub {
                                 .params
                                 .get("to_chat_id")
                                 .and_then(Value::as_str)
-                                .map(ToString::to_string);
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(ToString::to_string)
+                                .or_else(|| {
+                                    mail_summary
+                                        .as_ref()
+                                        .and_then(|m| m.to_chat_id.as_deref())
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(ToString::to_string)
+                                });
                             let thread_key = req
                                 .params
                                 .get("thread_key")
@@ -5380,6 +5888,52 @@ impl Hub {
                     RpcResponse::ok(id, val)
                 } else {
                     let err = res.unwrap_err();
+                    if let Some(mut outbox_params) = outbox_fallback
+                        && !self.is_remote_host_explicitly_disabled(target_host)
+                    {
+                        if let Some(obj) = outbox_params.as_object_mut() {
+                            obj.insert("wake_state".into(), json!("pending"));
+                            obj.insert(
+                                "wake_mode".into(),
+                                json!(if nudge {
+                                    wake_mode.as_str()
+                                } else {
+                                    "relay_only"
+                                }),
+                            );
+                        }
+                        let resp = self.engine.handle_rpc(RpcRequest {
+                            id: id.clone(),
+                            method: "mail.send".into(),
+                            params: outbox_params,
+                        });
+                        if resp.ok {
+                            let mut val = resp.result.unwrap_or_default();
+                            let mail_summary: Option<MailMessageSummary> = val
+                                .get("mail")
+                                .and_then(|m| serde_json::from_value(m.clone()).ok());
+                            let receipt = WakeDeliveryReceipt {
+                                status: "queued_hub_relay".into(),
+                                mode: Some("relay".into()),
+                                thread_key: mail_summary
+                                    .as_ref()
+                                    .and_then(|m| m.thread_key.clone()),
+                                chat_id: mail_summary
+                                    .as_ref()
+                                    .and_then(|m| m.to_chat_id.clone()),
+                                ..Default::default()
+                            };
+                            if let Some(obj) = val.as_object_mut() {
+                                obj.insert(
+                                    "delivery".into(),
+                                    serde_json::to_value(receipt).unwrap_or(Value::Null),
+                                );
+                            }
+                            self.notify_mail_change();
+                            self.broadcast_snapshot();
+                            return RpcResponse::ok(id, val);
+                        }
+                    }
                     let (c, m) = err.split_once(':').unwrap_or(("mail_send_failed", &err));
                     RpcResponse::err(id, c.trim(), m.trim())
                 }
@@ -5394,6 +5948,13 @@ impl Hub {
                     .get("from")
                     .and_then(Value::as_str)
                     .unwrap_or("coordinator");
+                let from_was_default = req
+                    .params
+                    .get("from_was_default")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let from_chat_param = req.params.get("from_chat_id").and_then(Value::as_str);
+                let from_pane_id = req.params.get("from_pane_id").and_then(Value::as_u64);
                 let nudge = req.params.get("nudge").and_then(Value::as_bool).unwrap_or(false);
                 let wake_mode = WakeMode::from_str_lossy(
                     req.params
@@ -5406,7 +5967,24 @@ impl Hub {
                     Ok(None) => return RpcResponse::err(id, "message_not_found", format!("'{orig_id}'")),
                     Err(e) => return RpcResponse::err(id, "db_error", e),
                 };
-                let mut local_reply = match self.engine.db.reply_to_mail(orig_id, from_raw, body) {
+                let (effective_from, reply_from_chat_id) = if from_was_default
+                    && from_raw == "coordinator"
+                    && let Some(pid) = from_pane_id
+                    && let Some((bot_addr, cid)) =
+                        self.resolve_bot_chat_for_reply_addr_any_host(&orig.to_addr, pid)
+                {
+                    (bot_addr, Some(cid))
+                } else {
+                    let norm = self.engine.normalize_from_addr(from_raw);
+                    let cid = self.resolve_sender_chat_any_host(&norm, from_chat_param, from_pane_id);
+                    (norm, cid)
+                };
+                let mut local_reply = match self.engine.db.reply_to_mail_with_chat(
+                    orig_id,
+                    &effective_from,
+                    reply_from_chat_id.as_deref(),
+                    body,
+                ) {
                     Ok(m) => m,
                     Err(e) => {
                         let (c, m) = e.split_once(':').unwrap_or(("mail_reply_failed", &e));
@@ -5419,10 +5997,13 @@ impl Hub {
                     let (b_host, b_slug) = rest.split_once('/').unwrap_or(("local", rest));
                     let target_host = self.canonical_host_name(b_host);
                     let mut remote_mail: Option<MailMessageSummary> = None;
-                    if !self.is_local_target(&target_host) {
+                    let is_local_target = self.is_local_target(&target_host);
+                    if !is_local_target {
                         let fwd = json!({
-                            "from": from_raw,
+                            "from": effective_from,
+                            "from_chat_id": local_reply.from_chat_id,
                             "to": orig.from_addr,
+                            "to_chat_id": local_reply.to_chat_id,
                             "msg_type": "reply",
                             "subject": local_reply.subject,
                             "body": body,
@@ -5432,26 +6013,59 @@ impl Hub {
                             "wake_state": if nudge { Some("pending") } else { None::<&str> },
                             "wake_mode": if nudge { Some(wake_mode.as_str()) } else { None::<&str> },
                         });
-                        if let Ok(v) = self.route_rpc(&target_host, "mail.send", fwd) {
-                            remote_mail = v
-                                .get("mail")
-                                .and_then(|m| serde_json::from_value(m.clone()).ok());
+                        match self.route_rpc(&target_host, "mail.send", fwd) {
+                            Ok(v) => {
+                                remote_mail = v
+                                    .get("mail")
+                                    .and_then(|m| serde_json::from_value(m.clone()).ok());
+                            }
+                            Err(_) if !self.is_remote_host_explicitly_disabled(&target_host) => {
+                                let mode_str = if nudge {
+                                    wake_mode.as_str()
+                                } else {
+                                    "relay_only"
+                                };
+                                let _ = self.engine.db.set_mail_wake_state(
+                                    &local_reply.id,
+                                    "pending",
+                                    Some(mode_str),
+                                    None,
+                                );
+                                local_reply.wake_state = Some("pending".into());
+                                local_reply.wake_mode = Some(mode_str.into());
+                                delivery_val = serde_json::to_value(WakeDeliveryReceipt {
+                                    status: "queued_hub_relay".into(),
+                                    mode: Some("relay".into()),
+                                    thread_key: local_reply.thread_key.clone(),
+                                    chat_id: local_reply.to_chat_id.clone(),
+                                    ..Default::default()
+                                })
+                                .unwrap_or(Value::Null);
+                            }
+                            Err(_) => {}
                         }
-                    } else if nudge {
-                        let _ = self.engine.db.set_mail_wake_state(
-                            &local_reply.id,
-                            "pending",
-                            Some(wake_mode.as_str()),
-                            None,
+                    } else {
+                        let _ = crate::headless::write_mail_file(
+                            &self.engine.paths.bot_home(b_slug),
+                            &local_reply,
                         );
-                        local_reply.wake_state = Some("pending".into());
+                        if nudge {
+                            let _ = self.engine.db.set_mail_wake_state(
+                                &local_reply.id,
+                                "pending",
+                                Some(wake_mode.as_str()),
+                                None,
+                            );
+                            local_reply.wake_state = Some("pending".into());
+                            local_reply.wake_mode = Some(wake_mode.as_str().into());
+                        }
                     }
-                    if nudge {
+                    if nudge && (is_local_target || remote_mail.is_some()) {
                         let wake_mail = remote_mail.unwrap_or_else(|| local_reply.clone());
                         let receipt = self.deliver_bot_wake(WakeRequest {
                             host: target_host,
                             bot_slug: b_slug.to_string(),
-                            target_chat_id: None,
+                            target_chat_id: wake_mail.to_chat_id.clone(),
                             thread_key: wake_mail.thread_key.clone(),
                             title: None,
                             mail_id: Some(wake_mail.id.clone()),
@@ -5465,6 +6079,15 @@ impl Hub {
                             timeout: Duration::from_secs(6),
                         });
                         delivery_val = serde_json::to_value(receipt).unwrap_or(Value::Null);
+                    } else if nudge && delivery_val.is_null() {
+                        delivery_val = serde_json::to_value(WakeDeliveryReceipt {
+                            status: "queued_remote_retry".into(),
+                            mode: Some("queued".into()),
+                            thread_key: local_reply.thread_key.clone(),
+                            chat_id: local_reply.to_chat_id.clone(),
+                            ..Default::default()
+                        })
+                        .unwrap_or(Value::Null);
                     }
                 }
                 self.broadcast_snapshot();
@@ -5528,6 +6151,19 @@ impl Hub {
             }
             "hub.auto_run_now" => {
                 let aid = req.params.get("id").and_then(Value::as_str).unwrap_or("");
+                let host = req.params.get("host").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+                if let Some(target_host) = host
+                    && !self.is_local_target(target_host)
+                {
+                    return match self.route_rpc(target_host, "auto.run_now", json!({ "id": aid })) {
+                        Ok(val) => {
+                            let _ = self.sync_remote_host(target_host);
+                            self.broadcast_snapshot();
+                            RpcResponse::ok(id, val)
+                        }
+                        Err(e) => RpcResponse::err(id, "auto_run_failed", e),
+                    };
+                }
                 match self.engine.db.get_automation(aid) {
                     Ok(Some(auto)) => match execute_automation_now(self, &self.scheduler_state, &auto) {
                         Ok(summary) => RpcResponse::ok(id, json!({ "ok": true, "summary": summary })),
@@ -5824,6 +6460,19 @@ fn snapshot_fingerprint(snap: &BotsSnapshot) -> u64 {
 fn normalize_routed_host_value(method: &str, canonical_host: &str, val: &mut Value) {
     let rewrite_bot_obj = |obj: &mut serde_json::Map<String, Value>| {
         obj.insert("host_name".into(), json!(canonical_host));
+        let home_dir = obj
+            .get("home_dir")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        if let Some(arr) = obj.get("working_dirs").and_then(Value::as_array) {
+            let raw_wdirs: Vec<String> = arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(ToString::to_string)
+                .collect();
+            let pruned = crate::paths::prune_working_dirs_lexical(&raw_wdirs, home_dir.as_deref());
+            obj.insert("working_dirs".into(), json!(pruned));
+        }
     };
     let rewrite_bot_ref_field = |obj: &mut serde_json::Map<String, Value>| {
         if let Some(br) = obj.get("bot_ref").and_then(Value::as_str)

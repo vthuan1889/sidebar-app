@@ -37,6 +37,10 @@ pub struct HeadlessLockInfo {
     pub pid: u32,
     #[serde(default)]
     pub child_pid: Option<u32>,
+    #[serde(default)]
+    pub tern_pane_id: Option<u64>,
+    #[serde(default)]
+    pub tern_session_name: Option<String>,
     pub started_at: i64,
     #[serde(default)]
     pub agent: String,
@@ -194,7 +198,7 @@ fn sanitize_ascii_single_line(s: &str, max_bytes: usize) -> String {
     out.trim().to_string()
 }
 
-fn truncate_chars(s: &str, max_chars: usize) -> String {
+pub(crate) fn truncate_chars(s: &str, max_chars: usize) -> String {
     let mut chars = s.chars();
     let head: String = chars.by_ref().take(max_chars).collect();
     if chars.next().is_some() {
@@ -217,21 +221,86 @@ fn mail_reply_hint(mail: &MailMessageSummary, bot_ref: &str) -> String {
     format!("tern-bot mail reply {} --nudge --body-file -", mail.id)
 }
 
-fn fit_pointer_line(prefix: &str, subj: &str, suffix: &str) -> String {
-    let full = if subj.is_empty() {
-        format!("{prefix}] {suffix}")
+pub(crate) fn chat_match_thread_key(chat: &BotChatSummary) -> Option<&str> {
+    if chat.kind == "home" {
+        Some("home")
     } else {
-        format!("{prefix} | s='{subj}'] {suffix}")
-    };
-    if full.len() <= MAX_POINTER_BYTES {
-        return full;
+        chat.thread_key.as_deref()
     }
-    // Drop subject first if needed to strictly respect MAX_POINTER_BYTES.
-    let no_subj = format!("{prefix}] {suffix}");
-    if no_subj.len() <= MAX_POINTER_BYTES {
-        return no_subj;
+}
+
+fn fit_ascii_bytes(s: &str, max_bytes: usize) -> String {
+    let mut out = String::with_capacity(s.len().min(max_bytes));
+    for ch in s.chars() {
+        if !ch.is_ascii() || ch.is_ascii_control() {
+            continue;
+        }
+        if out.len() + 1 > max_bytes {
+            break;
+        }
+        out.push(ch);
     }
-    let mut cut = no_subj;
+    out
+}
+
+fn fit_pointer_line(
+    mail_id: &str,
+    from_addr: &str,
+    thread: &str,
+    subj: &str,
+    reply: &str,
+) -> String {
+    let full_suffix = format!(
+        "Read runtime/mail/{mail_id}.md (or: tern-bot mail read {mail_id}). Reply: {reply}"
+    );
+    let short_suffix = format!("Read runtime/mail/{mail_id}.md. Reply: {reply}");
+
+    // Tier 1: full line with subject.
+    if !subj.is_empty() {
+        let t1 = format!(
+            "[Mail {mail_id} from {from_addr} | thread={thread} | s='{subj}'] {full_suffix}"
+        );
+        if t1.len() <= MAX_POINTER_BYTES {
+            return t1;
+        }
+    }
+    // Tier 2: drop subject.
+    let t2 = format!("[Mail {mail_id} from {from_addr} | thread={thread}] {full_suffix}");
+    if t2.len() <= MAX_POINTER_BYTES {
+        return t2;
+    }
+    // Tier 3: drop redundant "(or: tern-bot mail read <id>)".
+    let t3 = format!("[Mail {mail_id} from {from_addr} | thread={thread}] {short_suffix}");
+    if t3.len() <= MAX_POINTER_BYTES {
+        return t3;
+    }
+    // Tier 4: shorten thread then from in header while keeping full mail ID, file path, and reply cmd.
+    let from_ascii = fit_ascii_bytes(from_addr, from_addr.len());
+    let thread_ascii = fit_ascii_bytes(thread, thread.len());
+    let fixed_len = format!("[Mail {mail_id} from  | thread=] {short_suffix}").len();
+    if fixed_len <= MAX_POINTER_BYTES {
+        let budget = MAX_POINTER_BYTES - fixed_len;
+        let (f_keep, th_keep) = if from_ascii.len() <= budget {
+            (from_ascii.len(), budget - from_ascii.len())
+        } else {
+            (budget, 0)
+        };
+        let f_cut = fit_ascii_bytes(&from_ascii, f_keep);
+        let th_cut = fit_ascii_bytes(&thread_ascii, th_keep);
+        let t4 = format!("[Mail {mail_id} from {f_cut} | thread={th_cut}] {short_suffix}");
+        if t4.len() <= MAX_POINTER_BYTES {
+            return t4;
+        }
+    }
+    let min_fixed_len = format!("[Mail {mail_id} from ] {short_suffix}").len();
+    if min_fixed_len <= MAX_POINTER_BYTES {
+        let f_cut = fit_ascii_bytes(&from_ascii, MAX_POINTER_BYTES - min_fixed_len);
+        let t4b = format!("[Mail {mail_id} from {f_cut}] {short_suffix}");
+        if t4b.len() <= MAX_POINTER_BYTES {
+            return t4b;
+        }
+    }
+    let mut cut = t3;
     while cut.len() > MAX_POINTER_BYTES {
         cut.pop();
     }
@@ -262,12 +331,7 @@ pub fn format_wake_envelope(mails: &[MailMessageSummary], bot_ref: &str) -> Stri
                 m.id, m.from_addr, m.body
             );
         }
-        let prefix = format!("[Mail {} from {} | thread={thread}", m.id, m.from_addr);
-        let suffix = format!(
-            "Read runtime/mail/{}.md (or: tern-bot mail read {}). Reply: {reply}",
-            m.id, m.id
-        );
-        return fit_pointer_line(&prefix, &subj, &suffix);
+        return fit_pointer_line(&m.id, &m.from_addr, thread, &subj, &reply);
     }
 
     let all_single = mails
@@ -338,7 +402,13 @@ pub fn write_mail_file(bot_home: &Path, mail: &MailMessageSummary) -> Result<Pat
     content.push_str("---\n");
     content.push_str(&format!("id: {}\n", mail.id));
     content.push_str(&format!("from: {}\n", mail.from_addr));
+    if let Some(fcid) = &mail.from_chat_id {
+        content.push_str(&format!("from_chat_id: {fcid}\n"));
+    }
     content.push_str(&format!("to: {}\n", mail.to_addr));
+    if let Some(tcid) = &mail.to_chat_id {
+        content.push_str(&format!("to_chat_id: {tcid}\n"));
+    }
     content.push_str(&format!("msg_type: {}\n", mail.msg_type));
     if let Some(tk) = &mail.thread_key {
         content.push_str(&format!("thread: {tk}\n"));
@@ -585,7 +655,16 @@ pub fn spawn_detached_headless_turn(
     let child = cmd
         .spawn()
         .map_err(|e| format!("spawn headless-turn failed: {e}"))?;
-    Ok(child.id())
+    let pid = child.id();
+    // Reap detached child on a background thread to prevent Linux `<defunct>` zombies.
+    std::thread::Builder::new()
+        .name("tern-bot-hl-reap".into())
+        .spawn(move || {
+            let mut c = child;
+            let _ = c.wait();
+        })
+        .ok();
+    Ok(pid)
 }
 
 pub fn headless_dir(bot_home: &Path) -> PathBuf {
@@ -637,13 +716,15 @@ pub fn read_lock_info(bot_home: &Path, chat_id: &str) -> Option<HeadlessLockInfo
     Some(HeadlessLockInfo {
         pid,
         child_pid: None,
+        tern_pane_id: None,
+        tern_session_name: None,
         started_at,
         agent: String::new(),
         thread_key: String::new(),
     })
 }
 
-fn write_lock_info(path: &Path, info: &HeadlessLockInfo) -> Result<(), String> {
+pub(crate) fn write_lock_info(path: &Path, info: &HeadlessLockInfo) -> Result<(), String> {
     let encoded = serde_json::to_string(info).map_err(|e| format!("encode lock info: {e}"))?;
     atomic_write_text(path, &format!("{encoded}\n"), false)
         .map_err(|e| format!("write lock info failed: {e}"))
@@ -881,7 +962,7 @@ fn format_headless_stream_line(_agent: &BotAgent, raw_line: &str) -> Option<Stri
     None
 }
 
-struct ChatLockGuard {
+pub(crate) struct ChatLockGuard {
     path: PathBuf,
 }
 
@@ -899,7 +980,7 @@ struct HeadlessStreamContext {
     on_session_id: Option<Arc<dyn Fn(&str) + Send + Sync>>,
 }
 
-fn acquire_chat_lock(
+pub(crate) fn acquire_chat_lock(
     bot_home: &Path,
     chat_id: &str,
     info: &HeadlessLockInfo,
@@ -994,6 +1075,7 @@ fn exec_agent_with_timeout(
     let out_thread = std::thread::spawn(move || {
         let mut buf = String::new();
         let mut sid_emitted = false;
+        let mut last_log_line: Option<String> = None;
         if let Some(pipe) = stdout_pipe {
             let mut reader = BufReader::new(pipe);
             let mut line = String::new();
@@ -1012,8 +1094,10 @@ fn exec_agent_with_timeout(
                         }
                         if let (Some(lf), Some(ag)) = (&out_log, &out_agent)
                             && let Some(fmt) = format_headless_stream_line(ag, &line)
+                            && last_log_line.as_deref() != Some(fmt.as_str())
                         {
                             append_log_line(lf, &fmt);
+                            last_log_line = Some(fmt);
                         }
                     }
                 }
@@ -1104,13 +1188,17 @@ pub fn inspect_and_heal_headless_chat(
 ) {
     if chat.tern_pane_id.is_some() {
         chat.headless_pid = None;
+        chat.headless_pane_id = None;
         chat.headless_started_at = None;
         return;
     }
     match read_lock_info(bot_home, &chat.id) {
         Some(lock) if is_pid_alive(lock.pid) => {
-            chat.status = "working".into();
+            if chat.status != "waiting" {
+                chat.status = "working".into();
+            }
             chat.headless_pid = Some(lock.pid);
+            chat.headless_pane_id = lock.tern_pane_id;
             chat.headless_started_at = Some(lock.started_at);
             chat.headless_state = Some(
                 if has_handoff_marker(bot_home, &chat.id) {
@@ -1132,6 +1220,7 @@ pub fn inspect_and_heal_headless_chat(
             chat.headless_state = Some("failed".into());
             chat.last_headless_error = Some(STALE_CRASH_ERROR.into());
             chat.headless_pid = None;
+            chat.headless_pane_id = None;
             chat.headless_started_at = None;
         }
         None => {
@@ -1145,6 +1234,7 @@ pub fn inspect_and_heal_headless_chat(
                 chat.last_headless_error = Some(STALE_CRASH_ERROR.into());
             }
             chat.headless_pid = None;
+            chat.headless_pane_id = None;
             chat.headless_started_at = None;
         }
     }
@@ -1170,6 +1260,22 @@ pub fn stop_headless_chat(
     let lock_opt = read_lock_info(&bot_home, chat_id);
     let mut was_running = false;
     if let Some(lock) = lock_opt {
+        if let Some(bid) = lock.tern_pane_id
+            && let Some(tern_exe) = crate::tern_headless::resolve_tern_exe()
+        {
+            let sess = lock
+                .tern_session_name
+                .as_deref()
+                .unwrap_or("")
+                .to_string();
+            let fallback_sess = if sess.is_empty() {
+                format!("hl:{}", bot.slug)
+            } else {
+                sess
+            };
+            was_running = true;
+            crate::tern_headless::close_bg_pane(&tern_exe, bid, &fallback_sess);
+        }
         if let Some(cpid) = lock.child_pid
             && is_pid_alive(cpid)
         {
@@ -1413,7 +1519,13 @@ pub fn run_headless_attach(
         let to_addr = format!("bot:{host_name}/{}", bot.slug);
         if let Ok(mails) = engine
             .db
-            .list_pending_wakes(Some(&to_addr), fresh_chat.thread_key.as_deref(), MAX_WAKE_ATTEMPTS, 5)
+            .list_pending_wakes_for_chat(
+                &to_addr,
+                &fresh_chat.id,
+                chat_match_thread_key(&fresh_chat),
+                MAX_WAKE_ATTEMPTS,
+                5,
+            )
             && !mails.is_empty()
         {
             fallback_prompt = Some(format_wake_envelope(&mails, &format!("{host_name}/{}", bot.slug)));
@@ -1502,6 +1614,17 @@ pub fn run_headless_turn_loop(
     thread_key: &str,
     custom_exec: Option<&HeadlessExecFn>,
 ) -> Result<HeadlessLoopSummary, String> {
+    if custom_exec.is_none()
+        && let Some(tern_exe) = crate::tern_headless::is_tern_daemon_available()
+    {
+        return crate::tern_headless::run_tern_headless_turn_loop(
+            engine,
+            slug,
+            chat_id,
+            thread_key,
+            &tern_exe,
+        );
+    }
     let bot = engine
         .db
         .get_bot_by_slug(slug)?
@@ -1512,6 +1635,8 @@ pub fn run_headless_turn_loop(
     let lock_info = Arc::new(Mutex::new(HeadlessLockInfo {
         pid: std::process::id(),
         child_pid: None,
+        tern_pane_id: None,
+        tern_session_name: None,
         started_at: lock_started,
         agent: bot.agent.clone(),
         thread_key: thread_key.to_string(),
@@ -1561,10 +1686,13 @@ pub fn run_headless_turn_loop(
             break;
         }
 
-        let pending =
-            engine
-                .db
-                .list_pending_wakes(Some(&to_addr), Some(thread_key), MAX_WAKE_ATTEMPTS, 20)?;
+        let pending = engine.db.list_pending_wakes_for_chat(
+            &to_addr,
+            &chat.id,
+            chat_match_thread_key(&chat),
+            MAX_WAKE_ATTEMPTS,
+            20,
+        )?;
         if pending.is_empty() {
             if summary.stopped_reason.is_empty() {
                 summary.stopped_reason = "drained".into();
@@ -1695,6 +1823,9 @@ pub fn run_headless_turn_loop(
                 let _ = engine
                     .db
                     .mark_wakes_delivered(&claimed_ids, &delivery_tag, ack);
+                let _ = engine
+                    .db
+                    .set_mails_to_chat_id_if_null(&claimed_ids, &chat.id);
                 summary.turns += 1;
                 summary.delivered_mail_ids.extend(claimed_ids);
                 if handoff_req {
@@ -1898,6 +2029,7 @@ mod tests {
             .db
             .send_mail(crate::db::mail::NewMailInput {
                 from_addr: "bot:devmain/kk".into(),
+                from_chat_id: None,
                 to_addr: "bot:TT-PC-2/coder".into(),
                 to_chat_id: Some(chat.id.clone()),
                 run_id: None,
@@ -1937,6 +2069,7 @@ mod tests {
                     let db2 = crate::db::Db::open(&eng_db_path).unwrap();
                     let _ = db2.send_mail(crate::db::mail::NewMailInput {
                         from_addr: "bot:devmain/kk".into(),
+                        from_chat_id: None,
                         to_addr: "bot:TT-PC-2/coder".into(),
                         to_chat_id: None,
                         run_id: None,
@@ -2059,6 +2192,8 @@ mod tests {
             &HeadlessLockInfo {
                 pid: std::process::id(),
                 child_pid: None,
+                tern_pane_id: None,
+                tern_session_name: None,
                 started_at: now_unix_ms(),
                 agent: "agy".into(),
                 thread_key: "item:9".into(),
@@ -2084,6 +2219,8 @@ mod tests {
             &HeadlessLockInfo {
                 pid: 999_999_999,
                 child_pid: None,
+                tern_pane_id: None,
+                tern_session_name: None,
                 started_at: now_unix_ms(),
                 agent: "agy".into(),
                 thread_key: "item:9".into(),
@@ -2124,6 +2261,7 @@ mod tests {
             .unwrap();
         let _ = eng.db.send_mail(crate::db::mail::NewMailInput {
             from_addr: "owner".into(),
+            from_chat_id: None,
             to_addr: "bot:TT-PC-2/streamer".into(),
             to_chat_id: Some(chat.id.clone()),
             run_id: None,
@@ -2148,6 +2286,7 @@ mod tests {
             let db2 = Db::open(&db_path).unwrap();
             let _ = db2.send_mail(crate::db::mail::NewMailInput {
                 from_addr: "owner".into(),
+                from_chat_id: None,
                 to_addr: "bot:TT-PC-2/streamer".into(),
                 to_chat_id: None,
                 run_id: None,
@@ -2222,6 +2361,41 @@ mod tests {
             &HeadlessLockInfo {
                 pid: std::process::id(),
                 child_pid: None,
+                tern_pane_id: Some(42),
+                tern_session_name: Some("hl:promoter".into()),
+                started_at: now_unix_ms(),
+                agent: "agy".into(),
+                thread_key: "item:42".into(),
+            },
+        )
+        .unwrap();
+        let prep_tern = eng.prepare_promote_headless("promoter", &chat.id, true).unwrap();
+        assert!(has_handoff_marker(&bot_home, &chat.id));
+        match prep_tern.op {
+            UiCommandOp::PromoteHeadlessPane {
+                source_pane_id,
+                source_session_name,
+                target_session_name,
+                tab_title,
+                ..
+            } => {
+                assert_eq!(source_pane_id, 42);
+                assert_eq!(source_session_name, "hl:promoter");
+                assert_eq!(target_session_name, "bot:promoter");
+                assert_eq!(tab_title.as_deref(), Some("Item #42"));
+            }
+            _ => panic!("expected PromoteHeadlessPane"),
+        }
+
+        // 2. Live lock without tern_pane_id (print-mode fallback) -> headless-attach op.
+        clear_handoff_marker(&bot_home, &chat.id);
+        write_lock_info(
+            &lp,
+            &HeadlessLockInfo {
+                pid: std::process::id(),
+                child_pid: None,
+                tern_pane_id: None,
+                tern_session_name: None,
                 started_at: now_unix_ms(),
                 agent: "agy".into(),
                 thread_key: "item:42".into(),
@@ -2239,7 +2413,7 @@ mod tests {
             _ => panic!("expected OpenBotChat"),
         }
 
-        // 2. No lock -> direct interactive resume prioritizing chat.agent ("agy") + tab_title.
+        // 3. No lock -> direct interactive resume prioritizing chat.agent ("agy") + tab_title.
         let _ = fs::remove_file(&lp);
         clear_handoff_marker(&bot_home, &chat.id);
         let prep_idle = eng.prepare_promote_headless("promoter", &chat.id, true).unwrap();
@@ -2284,6 +2458,8 @@ mod tests {
             &HeadlessLockInfo {
                 pid: std::process::id(),
                 child_pid: None,
+                tern_pane_id: None,
+                tern_session_name: None,
                 started_at: now_unix_ms(),
                 agent: "agy".into(),
                 thread_key: "item:7".into(),
@@ -2334,6 +2510,8 @@ mod tests {
             &HeadlessLockInfo {
                 pid: 999_999_998,
                 child_pid: None,
+                tern_pane_id: None,
+                tern_session_name: None,
                 started_at: now_unix_ms(),
                 agent: "omp".into(),
                 thread_key: "item:12".into(),
@@ -2349,6 +2527,167 @@ mod tests {
         let saved = eng.db.get_chat(&chat.id).unwrap().unwrap();
         assert_eq!(saved.status, "open");
         assert_eq!(saved.headless_state.as_deref(), Some("stopped"));
+        let _ = fs::remove_dir_all(&eng.paths.root);
+    }
+
+    #[test]
+    fn headless_lock_info_round_trips_and_remains_backward_compatible() {
+        let legacy = r#"{"pid":123,"started_at":456,"agent":"omp","thread_key":"home"}"#;
+        let parsed_legacy: HeadlessLockInfo = serde_json::from_str(legacy).unwrap();
+        assert_eq!(parsed_legacy.pid, 123);
+        assert!(parsed_legacy.tern_pane_id.is_none());
+        assert!(parsed_legacy.tern_session_name.is_none());
+
+        let modern = HeadlessLockInfo {
+            pid: 321,
+            child_pid: None,
+            tern_pane_id: Some(987654321),
+            tern_session_name: Some("hl:kkworkspace".into()),
+            started_at: 999,
+            agent: "omp".into(),
+            thread_key: "daily-check-client".into(),
+        };
+        let encoded = serde_json::to_string(&modern).unwrap();
+        let decoded: HeadlessLockInfo = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.tern_pane_id, Some(987654321));
+        assert_eq!(decoded.tern_session_name.as_deref(), Some("hl:kkworkspace"));
+    }
+
+    #[test]
+    fn pointer_envelope_never_truncates_mail_id_or_reply_cmd() {
+        let mut long_body = String::from("Chi tiết rất dài với tiếng Việt\n");
+        while long_body.len() < 600 {
+            long_body.push_str("dòng nội dung dài $VAR 'a' \"b\"\n");
+        }
+        // Exact real-world case from TTKK1/studio-dao-duc-kinh.
+        let mail = MailMessageSummary {
+            id: "msg_a1e6f6f8ee55".into(),
+            from_addr: "bot:TTKK1/studio-dao-duc-kinh".into(),
+            to_addr: "bot:TTKK1/studio-dao-duc-kinh".into(),
+            msg_type: "note".into(),
+            subject: "Tập 1: yêu cầu chỗ ngồi và tay cầm".into(),
+            body: long_body.clone(),
+            thread_key: Some("dm:ttkk1/studio-dao-duc-kinh".into()),
+            ..Default::default()
+        };
+        let env = format_wake_envelope(&[mail], "TTKK1/studio-dao-duc-kinh");
+        assert!(env.len() <= MAX_POINTER_BYTES, "len={} > {MAX_POINTER_BYTES}: {env}", env.len());
+        assert!(env.is_ascii(), "not ASCII: {env}");
+        assert!(!env.contains('\n') && !env.contains('\r'), "multiline: {env}");
+        assert!(env.contains("msg_a1e6f6f8ee55"), "missing full mail id: {env}");
+        assert!(
+            env.contains("runtime/mail/msg_a1e6f6f8ee55.md"),
+            "missing mail file path: {env}"
+        );
+        assert!(
+            env.contains("Reply: tern-bot mail reply msg_a1e6f6f8ee55 --nudge --body-file -"),
+            "reply command truncated: {env}"
+        );
+
+        // Even with extraordinarily long from_addr and thread_key, mail ID & reply cmd stay intact.
+        let huge_mail = MailMessageSummary {
+            id: "msg_deadbeef1234".into(),
+            from_addr: "bot:very-long-production-host-name/extremely-long-studio-bot-slug-identifier".into(),
+            to_addr: "bot:very-long-production-host-name/target-bot".into(),
+            msg_type: "note".into(),
+            subject: "Extremely long subject line that should be dropped first".into(),
+            body: long_body,
+            thread_key: Some("dm:very-long-production-host-name/extremely-long-studio-bot-slug-identifier-thread".into()),
+            ..Default::default()
+        };
+        let huge_env = format_wake_envelope(&[huge_mail], "target");
+        assert!(huge_env.len() <= MAX_POINTER_BYTES, "len={} > {MAX_POINTER_BYTES}: {huge_env}", huge_env.len());
+        assert!(huge_env.is_ascii(), "not ASCII: {huge_env}");
+        assert!(!huge_env.contains('\n') && !huge_env.contains('\r'), "multiline: {huge_env}");
+        assert!(
+            huge_env.contains("Read runtime/mail/msg_deadbeef1234.md"),
+            "missing mail file path: {huge_env}"
+        );
+        assert!(
+            huge_env.contains("Reply: tern-bot mail reply msg_deadbeef1234 --nudge --body-file -"),
+            "reply command truncated: {huge_env}"
+        );
+    }
+
+    #[test]
+    fn headless_loop_drains_to_chat_pinned_reply_with_different_thread_key() {
+        let eng = temp_engine("pinned_chat");
+        let bot = eng
+            .create_bot(CreateBotInput {
+                host: "TT-PC-2".into(),
+                name: "BotA".into(),
+                slug: Some("bota".into()),
+                purpose: "test".into(),
+                template: None,
+                agent: Some("agy".into()),
+                model: None,
+                effort: None,
+                role: Some(BotRole::WorkerBot),
+                default_cwd: None,
+                working_dirs: Vec::new(),
+            })
+            .unwrap();
+        let task_chat = eng
+            .db
+            .create_thread_chat(&bot.id, "task", "Task Chat", "agy", Some("bot:bota".into()), None, None)
+            .unwrap();
+        let pinned = eng
+            .db
+            .send_mail(crate::db::mail::NewMailInput {
+                from_addr: "bot:TT-PC-2/botb".into(),
+                from_chat_id: None,
+                to_addr: "bot:TT-PC-2/bota".into(),
+                to_chat_id: Some(task_chat.id.clone()),
+                run_id: None,
+                dispatch_id: None,
+                item_id: None,
+                msg_type: "reply".into(),
+                subject: "Re: ep01".into(),
+                body: "Pinned reply for task_chat".into(),
+                payload_json: None,
+                reply_to_id: None,
+                thread_key: Some("ep01-khach-duong".into()),
+                wake_state: Some("pending".into()),
+                wake_mode: Some("headless".into()),
+            })
+            .unwrap();
+        let unrelated = eng
+            .db
+            .send_mail(crate::db::mail::NewMailInput {
+                from_addr: "bot:TT-PC-2/botc".into(),
+                from_chat_id: None,
+                to_addr: "bot:TT-PC-2/bota".into(),
+                to_chat_id: None,
+                run_id: None,
+                dispatch_id: None,
+                item_id: None,
+                msg_type: "note".into(),
+                subject: "Unrelated".into(),
+                body: "Should stay pending".into(),
+                payload_json: None,
+                reply_to_id: None,
+                thread_key: Some("ep01-khach-duong".into()),
+                wake_state: Some("pending".into()),
+                wake_mode: Some("headless".into()),
+            })
+            .unwrap();
+
+        let exec: HeadlessExecFn = Arc::new(move |_spec, _timeout| {
+            Ok(HeadlessExecOutput {
+                status: 0,
+                stdout: r#"{"conversation_id":"conv-pinned-12345","response":"Received"}"#.into(),
+                stderr: String::new(),
+            })
+        });
+        let summary =
+            run_headless_turn_loop(&eng, "bota", &task_chat.id, "ep01-khach-duong", Some(&exec))
+                .unwrap();
+        assert_eq!(summary.turns, 1);
+        assert_eq!(summary.delivered_mail_ids, vec![pinned.id.clone()]);
+        assert!(eng.db.is_mail_acked(&pinned.id).unwrap());
+        let still_pending = eng.db.get_mail(&unrelated.id).unwrap().unwrap();
+        assert_eq!(still_pending.wake_state.as_deref(), Some("pending"));
+        assert!(still_pending.acked_at.is_none());
         let _ = fs::remove_dir_all(&eng.paths.root);
     }
 }

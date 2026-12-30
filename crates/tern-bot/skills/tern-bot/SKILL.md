@@ -24,7 +24,7 @@ tern-bot host ls --json             # remote hosts (enabled, online, transport)
 ## Wake & Event-Driven Coordination
 
 - **Wake another bot immediately:** `tern-bot mail send --to bot:<host>/<slug> --from <me> [--item <id>|--thread <key>] [--wake-mode auto|gui|headless] --body-file - --nudge --json` — DB-backed wake queue (survives restarts/pane closes). Each `item:<id>`, `group:<id>`, and explicit `--thread <key>` gets its own isolated resumable chat (`provider_session_id`); closed bots default to `headless-first` (`--wake-mode gui` forces unfocused GUI open). Always check `delivery.status` in the JSON response.
-- **Avoid shell quoting corruption:** For multi-line Markdown, code blocks, quotes, or `$vars`, pass `--body-file -` (or `--text-file -` for `group post`) via stdin. Long/multi-line mails arrive as a 1-line ASCII pointer to `runtime/mail/<id>.md` — read full text with `tern-bot mail read <id>` and reply with `tern-bot mail reply <id> --nudge --body-file -` (inherits `thread_key` and routes cross-host).
+- **Avoid shell quoting corruption:** For multi-line Markdown, code blocks, quotes, or `$vars`, pass `--body-file -` (or `--text-file -` for `group post`) via stdin. Long/multi-line mails arrive as a 1-line ASCII pointer to `runtime/mail/<id>.md` — read full text with `tern-bot mail read <id>` and reply with `tern-bot mail reply <id> --nudge --body-file -` (`mail send` records the sender's chat session and `mail reply` automatically routes back to that exact session, inherits `thread_key`, and routes cross-host; pass `--to-chat <chat-id>` on `mail send` to target a specific chat).
 - **Wait without polling loops:** `tern-bot mail ask ... --timeout-ms 600000` and `tern-bot mail check --to <addr> --wait --timeout-ms 30000 --json` use in-daemon Condvar long-poll (1 TCP connection, ~20 ms wakeup, zero polling churn). **Never** write `while`/`sleep` polling loops around `mail check`.
 - **Group `@mention` handoffs:** `tern-bot group post` automatically wakes mentioned bots in their dedicated `group:<id>` thread (idle → push, busy → DB queue & coalesce, closed → headless-first with resume, `paused` → skipped) and auto-acks delivered mentions; capped at 4 bot-to-bot handoff hops. Only `@name` in a final reply when you need that member to act.
 - **Worker completion:** always finish worker tasks with `tern-bot mail done --dispatch-id <id> --outcome succeeded|failed --body '...'` — this settles the dispatch and automatically wakes an open orchestrator pane (or queues if busy).
@@ -55,7 +55,7 @@ tern-bot auto add --bot <bot> --name '<name>' --in <duration> --item <id> --prom
 
 ```sh
 tern-bot mail check --to <bot|dispatch:id> --wait --timeout-ms 30000 --json  # event-driven Condvar long-poll
-tern-bot mail send --to <bot:<host>/<slug>|dispatch:id> --from <from> (--body '...' | --body-file -|<path>) [--subject '...'] [--item <id>|--thread <key>] [--wake-mode auto|gui|headless] [--nudge]
+tern-bot mail send --to <bot:<host>/<slug>|dispatch:id> --from <from> (--body '...' | --body-file -|<path>) [--subject '...'] [--item <id>|--thread <key>] [--to-chat <chat-id>] [--wake-mode auto|gui|headless] [--nudge]
 tern-bot mail read <mail-id> [--host <host>] [--json]                        # read exact UTF-8 body of pointer mail
 tern-bot mail ask --to <bot> --question '...' [--options 'a,b'] [--thread <key>] [--nudge] [--timeout-ms 600000]
 tern-bot mail reply <mail-id> (--body '...' | --body-file -|<path>) [--nudge] [--wake-mode auto|gui|headless]
@@ -78,7 +78,7 @@ Only an `@name` in a bot's final reply hands work to that member (auto-wakes idl
 
 ```sh
 tern-bot auto list --bot <bot> --json
-tern-bot auto add --bot <bot> --name '<name>' (--cron '<expr>' | --every '<dur>' | --in '<dur>' | --event <evt>) --prompt '...' --chat <chat|new> [--item <id>]
+tern-bot auto add --bot <bot> --name '<name>' [--description '<short summary>'] (--cron '<expr>' | --every '<dur>' | --in '<dur>' | --event <evt>) --prompt '...' --chat <chat|new> [--item <id>]
 tern-bot auto edit <id> ...          # alias: update
 tern-bot auto enable <id> / disable <id> / delete <id> / run-now <id>
 tern-bot auto history <id> --json
@@ -137,4 +137,4 @@ tern-bot worker release <dispatch-id> [--delete-branch]
 - Don't close an item with `--force` unless explicitly told; prefer `waiting` with a linked `auto add`; when you need owner input, ask directly in chat.
 - Never write `while`/`sleep` polling loops around `mail check`; use `--wait` or `mail ask`.
 - Never store secrets/tokens in skills or `MEMORY.md`.
-- When a bot adopts or retires a managed project/working directory, update its working dirs with `tern-bot set <bot> --add-work-dir '<abs_dir>' --json` (or `--rm-work-dir`) and record the path in `SOUL.md`; when creating a bot with known project folders, pass `--work-dir '<abs_dir>'`.
+- When a bot adopts or retires a managed project/working directory, update its working dirs with `tern-bot set <bot> --add-work-dir '<abs_dir>' --json` (or `--rm-work-dir`) and record the path in `SOUL.md`; when creating a bot with known project folders, pass `--work-dir '<abs_dir>'`. Register main project/repo roots only (subfolders are omitted).

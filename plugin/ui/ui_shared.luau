@@ -216,6 +216,93 @@ function M.trim(s: string?): string
 	return (string.gsub(s, "^%s*(.-)%s*$", "%1"))
 end
 
+local function sanitize_utf8_prefix(s: string, max_chars: number): (string, boolean)
+	local n = #s
+	if max_chars <= 0 then
+		return "", n > 0
+	end
+	local out: { string } = {}
+	local count = 0
+	local i = 1
+	while i <= n do
+		if count >= max_chars then
+			return table.concat(out), true
+		end
+		local b1 = string.byte(s, i)
+		local seq_len = 0
+		if b1 < 0x80 then
+			seq_len = 1
+		elseif b1 >= 0xC2 and b1 <= 0xDF then
+			if i + 1 <= n then
+				local b2 = string.byte(s, i + 1)
+				if b2 >= 0x80 and b2 <= 0xBF then
+					seq_len = 2
+				end
+			end
+		elseif b1 >= 0xE0 and b1 <= 0xEF then
+			if i + 2 <= n then
+				local b2 = string.byte(s, i + 1)
+				local b3 = string.byte(s, i + 2)
+				local b2_ok = if b1 == 0xE0
+					then (b2 >= 0xA0 and b2 <= 0xBF)
+					elseif b1 == 0xED then (b2 >= 0x80 and b2 <= 0x9F)
+					else (b2 >= 0x80 and b2 <= 0xBF)
+				if b2_ok and b3 >= 0x80 and b3 <= 0xBF then
+					seq_len = 3
+				end
+			end
+		elseif b1 >= 0xF0 and b1 <= 0xF4 then
+			if i + 3 <= n then
+				local b2 = string.byte(s, i + 1)
+				local b3 = string.byte(s, i + 2)
+				local b4 = string.byte(s, i + 3)
+				local b2_ok = if b1 == 0xF0
+					then (b2 >= 0x90 and b2 <= 0xBF)
+					elseif b1 == 0xF4 then (b2 >= 0x80 and b2 <= 0x8F)
+					else (b2 >= 0x80 and b2 <= 0xBF)
+				if b2_ok and b3 >= 0x80 and b3 <= 0xBF and b4 >= 0x80 and b4 <= 0xBF then
+					seq_len = 4
+				end
+			end
+		end
+		if seq_len > 0 then
+			table.insert(out, string.sub(s, i, i + seq_len - 1))
+			i += seq_len
+		else
+			table.insert(out, "\239\191\189")
+			i += 1
+		end
+		count += 1
+	end
+	return table.concat(out), false
+end
+
+function M.truncate_utf8(s: string?, max_chars: number, ellipsis: string?): string
+	if type(s) ~= "string" or s == "" then
+		return ""
+	end
+	local limit = math.floor(tonumber(max_chars) or 0)
+	if limit <= 0 then
+		return ""
+	end
+	local ell = if type(ellipsis) == "string" then ellipsis else "…"
+	local ok_len, char_len = pcall(utf8.len, s)
+	if ok_len and type(char_len) == "number" then
+		if char_len <= limit then
+			return s
+		end
+		local ok_off, cut = pcall(utf8.offset, s, limit + 1)
+		if ok_off and type(cut) == "number" and cut > 1 then
+			return string.sub(s, 1, cut - 1) .. ell
+		end
+	end
+	local clean, truncated = sanitize_utf8_prefix(s, limit)
+	if truncated then
+		return clean .. ell
+	end
+	return clean
+end
+
 local function contains_ci(hay: any, needle: string): boolean
 	if type(hay) ~= "string" or hay == "" then
 		return false
@@ -707,6 +794,94 @@ function M.render_bot_dir_buttons(
 		kit.el(acts, "dir_sep", "span", { class = "sb-acts-sep" })
 	end
 	return true
+end
+
+local function collapse_ws(s: string?): string
+	if type(s) ~= "string" or s == "" then
+		return ""
+	end
+	local norm = string.gsub(s, "[\r\n\t]+", " ")
+	norm = string.gsub(norm, "%s+", " ")
+	return M.trim(norm)
+end
+
+local function first_nonempty_line(s: string?): string
+	if type(s) ~= "string" or s == "" then
+		return ""
+	end
+	for line in string.gmatch(s, "[^\r\n]+") do
+		local t = M.trim(line)
+		if t ~= "" then
+			t = string.gsub(t, "^#+%s+", "")
+			t = string.gsub(t, "^[%-%*]%s+", "")
+			t = M.trim(t)
+			if t ~= "" then
+				return t
+			end
+		end
+	end
+	return ""
+end
+
+local function utf8_len_safe(s: string): number
+	local ok, n = pcall(utf8.len, s)
+	if ok and type(n) == "number" then
+		return n
+	end
+	return #s
+end
+
+function M.automation_short_desc(a: any, max_chars: number?): string
+	local limit = math.floor(tonumber(max_chars) or 115)
+	if limit <= 0 or type(a) ~= "table" then
+		return ""
+	end
+	local explicit = collapse_ws(a.description)
+	if explicit ~= "" then
+		return M.truncate_utf8(explicit, limit)
+	end
+	local line = collapse_ws(first_nonempty_line(a.prompt))
+	if line == "" then
+		return ""
+	end
+	local search_from = 1
+	while true do
+		local dot_pos, next_pos = string.find(line, "%.%s+", search_from)
+		if not dot_pos or not next_pos then
+			break
+		end
+		local cand = string.sub(line, 1, dot_pos)
+		local clen = utf8_len_safe(cand)
+		if clen >= 24 and clen <= limit then
+			return cand
+		end
+		if clen > limit then
+			break
+		end
+		search_from = next_pos
+	end
+	return M.truncate_utf8(line, limit)
+end
+
+function M.distinct_auto_summary(a: any): string?
+	if type(a) ~= "table" then
+		return nil
+	end
+	local raw_sum = M.trim(a.last_summary)
+	if raw_sum == "" then
+		return nil
+	end
+	local norm_sum = collapse_ws(raw_sum)
+	local norm_prompt = collapse_ws(a.prompt)
+	if norm_prompt ~= "" then
+		if norm_sum == norm_prompt then
+			return nil
+		end
+		if #norm_sum >= 60 and string.sub(norm_prompt, 1, #norm_sum) == norm_sum then
+			return nil
+		end
+	end
+	return raw_sum
 end
 
 return M

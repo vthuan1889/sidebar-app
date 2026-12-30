@@ -242,32 +242,105 @@ function M.is_exact_agy_agent_title(s: string?): boolean
 		or M.starts_with(lower, "antigravity: ")
 end
 
+local function sanitize_utf8_prefix(s: string, max_chars: number): (string, boolean)
+	local n = #s
+	if max_chars <= 0 then
+		return "", n > 0
+	end
+	local out: { string } = {}
+	local count = 0
+	local i = 1
+	while i <= n do
+		if count >= max_chars then
+			return table.concat(out), true
+		end
+		local b1 = string.byte(s, i)
+		local seq_len = 0
+		if b1 < 0x80 then
+			seq_len = 1
+		elseif b1 >= 0xC2 and b1 <= 0xDF then
+			if i + 1 <= n then
+				local b2 = string.byte(s, i + 1)
+				if b2 >= 0x80 and b2 <= 0xBF then
+					seq_len = 2
+				end
+			end
+		elseif b1 >= 0xE0 and b1 <= 0xEF then
+			if i + 2 <= n then
+				local b2 = string.byte(s, i + 1)
+				local b3 = string.byte(s, i + 2)
+				local b2_ok = if b1 == 0xE0
+					then (b2 >= 0xA0 and b2 <= 0xBF)
+					elseif b1 == 0xED then (b2 >= 0x80 and b2 <= 0x9F)
+					else (b2 >= 0x80 and b2 <= 0xBF)
+				if b2_ok and b3 >= 0x80 and b3 <= 0xBF then
+					seq_len = 3
+				end
+			end
+		elseif b1 >= 0xF0 and b1 <= 0xF4 then
+			if i + 3 <= n then
+				local b2 = string.byte(s, i + 1)
+				local b3 = string.byte(s, i + 2)
+				local b4 = string.byte(s, i + 3)
+				local b2_ok = if b1 == 0xF0
+					then (b2 >= 0x90 and b2 <= 0xBF)
+					elseif b1 == 0xF4 then (b2 >= 0x80 and b2 <= 0x8F)
+					else (b2 >= 0x80 and b2 <= 0xBF)
+				if b2_ok and b3 >= 0x80 and b3 <= 0xBF and b4 >= 0x80 and b4 <= 0xBF then
+					seq_len = 4
+				end
+			end
+		end
+		if seq_len > 0 then
+			table.insert(out, string.sub(s, i, i + seq_len - 1))
+			i += seq_len
+		else
+			table.insert(out, "\239\191\189")
+			i += 1
+		end
+		count += 1
+	end
+	return table.concat(out), false
+end
+
 function M.short_text(s: string?, max_len: number): string
 	if not s or s == "" then
 		return ""
 	end
 	local clean = string.gsub(s, "[\r\n\t]+", " ")
-	if #clean <= max_len then
-		return clean
-	end
-	return string.sub(clean, 1, max_len - 1) .. "…"
+	return M.short_utf8(clean, max_len)
 end
 
 function M.short_utf8(s: string, max_chars: number): string
+	if s == "" then
+		return ""
+	end
+	local limit = math.floor(tonumber(max_chars) or 0)
+	if limit <= 0 then
+		return ""
+	end
 	local ok_len, char_len = pcall(utf8.len, s)
 	if ok_len and type(char_len) == "number" then
-		if char_len <= max_chars then
+		if char_len <= limit then
 			return s
 		end
-		local ok_off, cut = pcall(utf8.offset, s, max_chars)
+		if limit == 1 then
+			return "…"
+		end
+		local ok_off, cut = pcall(utf8.offset, s, limit)
 		if ok_off and type(cut) == "number" and cut > 1 then
 			return string.sub(s, 1, cut - 1) .. "…"
 		end
 	end
-	if #s <= max_chars then
-		return s
+	local clean, truncated = sanitize_utf8_prefix(s, limit)
+	if not truncated then
+		return clean
 	end
-	return string.sub(s, 1, max_chars - 1) .. "…"
+	if limit == 1 then
+		return "…"
+	end
+	local prefix, _ = sanitize_utf8_prefix(s, limit - 1)
+	return prefix .. "…"
 end
 
 function M.resolve_pane_icon(

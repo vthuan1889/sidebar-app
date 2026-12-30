@@ -477,6 +477,7 @@ pub fn handle_local_group_mention(hub: &Arc<Hub>, params: &Value) -> Result<Valu
     );
     let mail = hub.engine.db.send_mail(NewMailInput {
         from_addr: format!("group:{group_id}"),
+        from_chat_id: None,
         to_addr: format!("bot:{}/{}", hub.engine.local_host_name(), rec.slug),
         to_chat_id: None,
         run_id: None,

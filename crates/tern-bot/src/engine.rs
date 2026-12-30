@@ -167,16 +167,15 @@ impl LocalEngine {
             }
             let bot_home = self.paths.bot_home(&b.slug);
             b.home_dir = Some(bot_home.to_string_lossy().to_string());
+            let mut next_dirs = b.working_dirs.clone();
             if let Some(added) = crate::home::diff_new_working_dirs_from_soul(&bot_home) {
-                let mut merged = b.working_dirs.clone();
-                merged.extend(added);
-                let normalized = crate::paths::normalize_working_dirs(&merged, &bot_home);
-                if normalized != b.working_dirs {
-                    let _ = self.db.set_bot_working_dirs(&b.slug, normalized.clone());
-                    b.working_dirs = normalized;
-                }
+                next_dirs.extend(added);
             }
-            b.working_dirs = crate::paths::normalize_working_dirs(&b.working_dirs, &bot_home);
+            let normalized = crate::paths::normalize_working_dirs(&next_dirs, &bot_home);
+            if normalized != b.working_dirs {
+                let _ = self.db.set_bot_working_dirs(&b.slug, normalized.clone());
+                b.working_dirs = normalized;
+            }
             for c in &mut b.chats {
                 if c.tern_pane_id.is_none() {
                     crate::headless::inspect_and_heal_headless_chat(&self.db, &bot_home, c);
@@ -558,13 +557,36 @@ impl LocalEngine {
             && crate::headless::is_pid_alive(lock.pid)
         {
             let _ = crate::headless::write_handoff_marker(&home_dir, chat_id);
+            let target_session_name = chat
+                .tern_session_name
+                .clone()
+                .unwrap_or_else(|| format!("bot:{}", rec.slug));
+            let host = self.resolved_host(&rec);
+            if let Some(source_pane_id) = lock.tern_pane_id {
+                let source_session_name = lock
+                    .tern_session_name
+                    .unwrap_or_else(|| format!("hl:{}", rec.slug));
+                return Ok(OpenChatPrepared {
+                    op: UiCommandOp::PromoteHeadlessPane {
+                        host,
+                        bot_slug: rec.slug.clone(),
+                        chat_id: chat.id.clone(),
+                        source_pane_id,
+                        source_session_name,
+                        target_session_name,
+                        focus,
+                        tab_title: Some(chat.title.clone()),
+                    },
+                    chat,
+                });
+            }
             let exe = crate::headless::resolve_tern_bot_exe()
                 .map(|p| p.to_string_lossy().to_string())
                 .unwrap_or_else(|| "tern-bot".to_string());
             let mut env = std::collections::HashMap::new();
             env.insert("TERN_BOT_ID".into(), rec.id.clone());
             env.insert("TERN_BOT_SLUG".into(), rec.slug.clone());
-            env.insert("TERN_BOT_HOST".into(), self.resolved_host(&rec));
+            env.insert("TERN_BOT_HOST".into(), host.clone());
             env.insert(
                 "TERN_BOT_HOME".into(),
                 home_dir.to_string_lossy().to_string(),
@@ -574,17 +596,12 @@ impl LocalEngine {
                 "TERN_BOT_DATA_DIR".into(),
                 self.paths.root.to_string_lossy().to_string(),
             );
-            let session_name = chat
-                .tern_session_name
-                .clone()
-                .unwrap_or_else(|| format!("bot:{}", rec.slug));
-            let host = self.resolved_host(&rec);
             return Ok(OpenChatPrepared {
                 op: UiCommandOp::OpenBotChat {
                     host,
                     bot_slug: rec.slug.clone(),
                     chat_id: chat.id.clone(),
-                    session_name,
+                    session_name: target_session_name,
                     cwd: home_dir.to_string_lossy().to_string(),
                     program: exe,
                     args: vec![
@@ -889,6 +906,52 @@ impl LocalEngine {
         } else {
             rec.host_name.clone()
         }
+    }
+
+    pub(crate) fn resolve_sender_chat_id(
+        &self,
+        from_addr: &str,
+        explicit_chat_id: Option<&str>,
+        pane_id: Option<u64>,
+    ) -> Option<String> {
+        let clean_explicit = explicit_chat_id.map(str::trim).filter(|s| !s.is_empty());
+        let rest = from_addr.strip_prefix("bot:")?;
+        let (f_host, f_slug) = rest.split_once('/').unwrap_or(("local", rest));
+        if f_host.eq_ignore_ascii_case("local")
+            || f_host.eq_ignore_ascii_case(&self.local_host_name())
+        {
+            let bot = self.db.get_bot_by_slug(f_slug).ok().flatten()?;
+            if let Some(cid) = clean_explicit
+                && let Ok(Some(chat)) = self.db.get_chat(cid)
+                && chat.bot_id == bot.id
+            {
+                return Some(chat.id);
+            }
+            if let Some(pid) = pane_id
+                && let Ok(Some(chat)) = self.db.get_chat_by_pane_for_bot(&bot.id, pid)
+            {
+                return Some(chat.id);
+            }
+            return None;
+        }
+        clean_explicit.map(ToString::to_string)
+    }
+
+    pub(crate) fn resolve_local_bot_chat_for_reply_addr(
+        &self,
+        expected_to_addr: &str,
+        pane_id: u64,
+    ) -> Option<(String, String)> {
+        let rest = expected_to_addr.strip_prefix("bot:")?;
+        let (t_host, t_slug) = rest.split_once('/').unwrap_or(("local", rest));
+        if !t_host.eq_ignore_ascii_case("local")
+            && !t_host.eq_ignore_ascii_case(&self.local_host_name())
+        {
+            return None;
+        }
+        let bot = self.db.get_bot_by_slug(t_slug).ok().flatten()?;
+        let chat = self.db.get_chat_by_pane_for_bot(&bot.id, pane_id).ok().flatten()?;
+        Some((format!("bot:{}/{}", self.local_host_name(), bot.slug), chat.id))
     }
 
     fn resolve_origin_chat_id(
@@ -1454,15 +1517,14 @@ impl LocalEngine {
                     .map(|d| crate::paths::dir_compare_key(d))
                     .collect();
                 let mut merged = prev_norm;
-                let mut added_count = 0usize;
                 for d in &discovered {
-                    let k = crate::paths::dir_compare_key(d);
-                    if !prev_keys.contains(&k) {
-                        added_count += 1;
-                    }
                     merged.push(d.clone());
                 }
                 let normalized = crate::paths::normalize_working_dirs(&merged, &bot_home);
+                let added_count = normalized
+                    .iter()
+                    .filter(|d| !prev_keys.contains(&crate::paths::dir_compare_key(d)))
+                    .count();
                 if apply && (normalized != rec.working_dirs || added_count > 0) {
                     self.db.set_bot_working_dirs(slug, normalized)?;
                 }
@@ -1950,6 +2012,7 @@ impl LocalEngine {
                     );
                     let mail = self.db.send_mail(NewMailInput {
                         from_addr: format!("item:{item_id}"),
+                        from_chat_id: None,
                         to_addr: format!("bot:{}/{}", rec.host_name, rec.slug),
                         to_chat_id: rec.home_chat_id.clone(),
                         run_id: None,
@@ -2265,6 +2328,7 @@ impl LocalEngine {
                 };
                 let mail = self.db.send_mail(NewMailInput {
                     from_addr: format!("dispatch:{dispatch_id}"),
+                    from_chat_id: None,
                     to_addr,
                     to_chat_id: None,
                     run_id: Some(res.dispatch.run_id.clone()),
@@ -2344,21 +2408,76 @@ impl LocalEngine {
                     parent_thread.as_deref(),
                     reply_to_id.as_deref(),
                 );
-                let wake_state = params
+                let from_chat_param = params.get("from_chat_id").and_then(Value::as_str);
+                let from_pane_id = params.get("from_pane_id").and_then(Value::as_u64);
+                let from_chat_id =
+                    self.resolve_sender_chat_id(&from, from_chat_param, from_pane_id);
+                let mut to_chat_id = params
+                    .get("to_chat_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                if to_chat_id.is_none()
+                    && from.starts_with("bot:")
+                    && to.starts_with("bot:")
+                    && reply_to_id.is_none()
+                {
+                    let explicit_tk = params
+                        .get("thread_key")
+                        .and_then(Value::as_str)
+                        .and_then(crate::headless::sanitize_thread_key)
+                        .or_else(|| item_id.map(|id| format!("item:{id}")));
+                    let sender_chat = from_chat_id
+                        .as_deref()
+                        .and_then(|cid| self.db.get_chat(cid).ok().flatten());
+                    let sender_is_home = sender_chat
+                        .as_ref()
+                        .is_some_and(|c| c.kind == "home" || c.thread_key.as_deref() == Some("home"));
+                    let sender_tk = sender_chat.as_ref().and_then(|c| c.thread_key.as_deref());
+                    to_chat_id = self
+                        .db
+                        .infer_reply_target_chat(
+                            &from,
+                            &to,
+                            from_chat_id.as_deref(),
+                            sender_is_home,
+                            sender_tk,
+                            explicit_tk.as_deref(),
+                        )
+                        .ok()
+                        .flatten();
+                }
+                let mut wake_state = params
                     .get("wake_state")
                     .and_then(Value::as_str)
                     .map(ToString::to_string);
-                let wake_mode = params
+                let mut wake_mode = params
                     .get("wake_mode")
                     .and_then(Value::as_str)
                     .map(ToString::to_string);
+                let nudge_flag = params.get("nudge").and_then(Value::as_bool) == Some(true);
+                let is_remote_bot_target = to
+                    .strip_prefix("bot:")
+                    .and_then(|rest| rest.split_once('/').map(|(h, _)| h))
+                    .is_some_and(|t_host| {
+                        !t_host.eq_ignore_ascii_case("local")
+                            && !t_host.eq_ignore_ascii_case(&self.local_host_name())
+                    });
+                if wake_state.is_none() && (nudge_flag || is_remote_bot_target) && to.starts_with("bot:")
+                {
+                    wake_state = Some("pending".into());
+                    if wake_mode.is_none() {
+                        wake_mode = Some(
+                            if nudge_flag { "auto" } else { "relay_only" }.to_string(),
+                        );
+                    }
+                }
                 let mail = self.db.send_mail(NewMailInput {
                     from_addr: from.clone(),
+                    from_chat_id,
                     to_addr: to.clone(),
-                    to_chat_id: params
-                        .get("to_chat_id")
-                        .and_then(Value::as_str)
-                        .map(ToString::to_string),
+                    to_chat_id,
                     run_id,
                     dispatch_id,
                     item_id,
@@ -2399,14 +2518,23 @@ impl LocalEngine {
                             .map(|slug| format!("bot:{}/{slug}", self.local_host_name()))
                     });
                 let thread_key = params.get("thread_key").and_then(Value::as_str);
+                let chat_id = params
+                    .get("chat_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
                 let max_attempts = params
                     .get("max_attempts")
                     .and_then(Value::as_u64)
                     .unwrap_or(crate::headless::MAX_WAKE_ATTEMPTS as u64) as u32;
                 let limit = params.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize;
-                let messages = self
-                    .db
-                    .list_pending_wakes(to_addr.as_deref(), thread_key, max_attempts, limit)?;
+                let messages = if let (Some(to), Some(cid)) = (to_addr.as_deref(), chat_id) {
+                    self.db
+                        .list_pending_wakes_for_chat(to, cid, thread_key, max_attempts, limit)?
+                } else {
+                    self.db
+                        .list_pending_wakes(to_addr.as_deref(), thread_key, max_attempts, limit)?
+                };
                 Ok(json!({ "messages": messages }))
             }
             "mail.claim_wakes" => {
@@ -2437,6 +2565,14 @@ impl LocalEngine {
                 let delivery_tag = req_str(&params, "delivery_tag")?;
                 let ack = params.get("ack").and_then(Value::as_bool).unwrap_or(true);
                 let updated = self.db.mark_wakes_delivered(&ids, delivery_tag, ack)?;
+                if let Some(cid) = params
+                    .get("chat_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let _ = self.db.set_mails_to_chat_id_if_null(&ids, cid);
+                }
                 Ok(json!({ "ok": true, "updated": updated }))
             }
             "mail.requeue_wakes" => {
@@ -2485,12 +2621,74 @@ impl LocalEngine {
             }
             "mail.reply" => {
                 let id = req_str(&params, "id")?;
-                let from = params
+                let body = req_str(&params, "body")?;
+                let raw_from = params
                     .get("from")
                     .and_then(Value::as_str)
                     .unwrap_or("coordinator");
-                let body = req_str(&params, "body")?;
-                let reply = self.db.reply_to_mail(id, from, body)?;
+                let from_was_default = params
+                    .get("from_was_default")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let from_chat_param = params.get("from_chat_id").and_then(Value::as_str);
+                let from_pane_id = params.get("from_pane_id").and_then(Value::as_u64);
+                let nudge = params.get("nudge").and_then(Value::as_bool).unwrap_or(false);
+                let wake_mode = params
+                    .get("wake_mode")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("auto");
+                let orig = self
+                    .db
+                    .get_mail(id)?
+                    .ok_or_else(|| format!("message_not_found: '{id}'"))?;
+                let (effective_from, resolved_from_chat_id) = if from_was_default
+                    && raw_from == "coordinator"
+                    && let Some(pid) = from_pane_id
+                    && let Some((bot_addr, cid)) =
+                        self.resolve_local_bot_chat_for_reply_addr(&orig.to_addr, pid)
+                {
+                    (bot_addr, Some(cid))
+                } else {
+                    let norm = self.normalize_from_addr(raw_from);
+                    let cid = self.resolve_sender_chat_id(&norm, from_chat_param, from_pane_id);
+                    (norm, cid)
+                };
+                let mut reply = self.db.reply_to_mail_with_chat(
+                    id,
+                    &effective_from,
+                    resolved_from_chat_id.as_deref(),
+                    body,
+                )?;
+                let is_remote_reply_target = reply
+                    .to_addr
+                    .strip_prefix("bot:")
+                    .and_then(|rest| rest.split_once('/').map(|(h, _)| h))
+                    .is_some_and(|t_host| {
+                        !t_host.eq_ignore_ascii_case("local")
+                            && !t_host.eq_ignore_ascii_case(&self.local_host_name())
+                    });
+                if (nudge || is_remote_reply_target)
+                    && reply.wake_state.is_none()
+                    && reply.to_addr.starts_with("bot:")
+                {
+                    let eff_mode = if nudge { wake_mode } else { "relay_only" };
+                    let _ = self
+                        .db
+                        .set_mail_wake_state(&reply.id, "pending", Some(eff_mode), None);
+                    reply.wake_state = Some("pending".into());
+                    reply.wake_mode = Some(eff_mode.to_string());
+                }
+                if let Some(rest) = reply.to_addr.strip_prefix("bot:") {
+                    let (t_host, t_slug) = rest.split_once('/').unwrap_or(("local", rest));
+                    if (t_host.eq_ignore_ascii_case("local")
+                        || t_host.eq_ignore_ascii_case(&self.local_host_name()))
+                        && self.db.get_bot_by_slug(t_slug).ok().flatten().is_some()
+                    {
+                        let _ = crate::headless::write_mail_file(&self.paths.bot_home(t_slug), &reply);
+                    }
+                }
                 Ok(json!({ "mail": reply }))
             }
             "mail.find_reply" => {
@@ -2503,11 +2701,42 @@ impl LocalEngine {
                 let delivery_tag = req_str(&params, "delivery_tag")?;
                 let ack = params.get("ack").and_then(Value::as_bool).unwrap_or(true);
                 let updated = self.db.mark_mail_delivered(mail_id, delivery_tag, ack)?;
+                if let Some(cid) = params
+                    .get("chat_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let _ = self
+                        .db
+                        .set_mails_to_chat_id_if_null(&[mail_id.to_string()], cid);
+                }
+                Ok(json!({ "ok": true, "updated": updated }))
+            }
+            "mail.set_to_chat_id" => {
+                let ids: Vec<String> = params
+                    .get("mail_ids")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(ToString::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let chat_id = req_str(&params, "chat_id")?;
+                let updated = self.db.set_mails_to_chat_id_if_null(&ids, chat_id)?;
                 Ok(json!({ "ok": true, "updated": updated }))
             }
             "auto.create" => {
                 let slug = req_str(&params, "slug")?;
                 let name = req_str(&params, "name")?;
+                let description = params
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
                 let trigger_kind = req_str(&params, "trigger_kind")?;
                 let prompt = params
                     .get("prompt")
@@ -2552,6 +2781,7 @@ impl LocalEngine {
                 let mut automation = self.db.create_automation(NewAutomationInput {
                     bot_id: rec.id,
                     name: name.to_string(),
+                    description,
                     trigger_kind: trigger_kind.to_string(),
                     trigger_spec,
                     target_chat_mode,
@@ -2579,6 +2809,10 @@ impl LocalEngine {
                         .ok_or_else(|| "invalid_params: 'name' cannot be empty".to_string())?
                         .to_string(),
                     None => existing.name.clone(),
+                };
+                let description = match params.get("description") {
+                    Some(v) => v.as_str().unwrap_or("").trim().to_string(),
+                    None => existing.description.clone(),
                 };
                 let trigger_kind = match params.get("trigger_kind") {
                     Some(v) => v
@@ -2658,6 +2892,7 @@ impl LocalEngine {
                 let mut automation = self.db.update_automation(UpdateAutomationInput {
                     id: id.to_string(),
                     name,
+                    description,
                     trigger_kind,
                     trigger_spec,
                     target_chat_mode,
@@ -2726,6 +2961,29 @@ impl LocalEngine {
                 let limit = params.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
                 let runs = self.db.list_automation_runs(id, limit)?;
                 Ok(json!({ "runs": runs }))
+            }
+            "auto.run_now" => {
+                let id = req_str(&params, "id")?;
+                if crate::daemon::read_daemon_endpoint(&self.paths).is_some() {
+                    return crate::daemon::call_daemon_rpc(
+                        &self.paths,
+                        "hub.auto_run_now",
+                        json!({ "id": id }),
+                    );
+                }
+                let eng = std::sync::Arc::new(LocalEngine::open(self.paths.clone())?);
+                let hub = std::sync::Arc::new(crate::hub::Hub::new(eng));
+                let auto = hub
+                    .engine
+                    .db
+                    .get_automation(id)?
+                    .ok_or_else(|| format!("automation_not_found: '{id}'"))?;
+                let summary = crate::scheduler::execute_automation_now(
+                    &hub,
+                    &hub.scheduler_state,
+                    &auto,
+                )?;
+                Ok(json!({ "ok": true, "summary": summary }))
             }
             "groups.create" => {
                 let name = req_str(&params, "name")?;
@@ -2869,6 +3127,7 @@ impl LocalEngine {
                     .to_string();
                 let mail = self.db.send_mail(NewMailInput {
                     from_addr: format!("group:{group_id}"),
+                    from_chat_id: None,
                     to_addr: format!("bot:{}/{}", self.local_host_name(), rec.slug),
                     to_chat_id: None,
                     run_id: None,

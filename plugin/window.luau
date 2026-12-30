@@ -691,14 +691,10 @@ on_ui_event = function(ev: { key: string, ev: string, value: string, [string]: a
 		if type(p.bot_ref) == "string" then
 			local wdirs_arr: any = nil
 			if type(p.working_dirs) == "table" then
+				local cleaned = state.sanitize_working_dirs(p.working_dirs)
 				wdirs_arr = tern.json.array({})
-				for _, d in ipairs(p.working_dirs) do
-					if type(d) == "string" then
-						local trimmed = string.gsub(d, "^%s*(.-)%s*$", "%1")
-						if trimmed ~= "" then
-							table.insert(wdirs_arr, trimmed)
-						end
-					end
+				for _, d in ipairs(cleaned) do
+					table.insert(wdirs_arr, d)
 				end
 			end
 			bot_bridge.send({
@@ -733,17 +729,23 @@ on_ui_event = function(ev: { key: string, ev: string, value: string, [string]: a
 				if trimmed == "" then
 					return
 				end
-				local wdirs_arr = tern.json.array({})
+				local raw_wdirs: { string } = {}
+				local bot_home_dir: string? = nil
 				local snap = bot_bridge.get_last_snapshot()
 				if type(snap) == "table" and type(snap.bots) == "table" then
 					local want_low = string.lower(bref)
 					for _, b in ipairs(snap.bots) do
 						if type(b) == "table" then
 							local ref = string.lower(tostring(b.host_name or "local") .. "/" .. tostring(b.slug or ""))
-							if ref == want_low and type(b.working_dirs) == "table" then
-								for _, d in ipairs(b.working_dirs) do
-									if type(d) == "string" and d ~= "" then
-										table.insert(wdirs_arr, d)
+							if ref == want_low then
+								if type(b.home_dir) == "string" and b.home_dir ~= "" then
+									bot_home_dir = b.home_dir
+								end
+								if type(b.working_dirs) == "table" then
+									for _, d in ipairs(b.working_dirs) do
+										if type(d) == "string" and d ~= "" then
+											table.insert(raw_wdirs, d)
+										end
 									end
 								end
 								break
@@ -751,7 +753,11 @@ on_ui_event = function(ev: { key: string, ev: string, value: string, [string]: a
 						end
 					end
 				end
-				table.insert(wdirs_arr, trimmed)
+				table.insert(raw_wdirs, trimmed)
+				local wdirs_arr = tern.json.array({})
+				for _, d in ipairs(state.sanitize_working_dirs(raw_wdirs, bot_home_dir)) do
+					table.insert(wdirs_arr, d)
+				end
 				bot_bridge.send({
 					type = "bot_update_settings",
 					bot_ref = bref,
@@ -879,12 +885,23 @@ on_ui_event = function(ev: { key: string, ev: string, value: string, [string]: a
 				delete_branch = p.delete_branch == true,
 			})
 		end
+	elseif act == "copy_text" then
+		if type(p.text) == "string" and p.text ~= "" then
+			pcall(function()
+				cx:copy(p.text)
+			end)
+			local lbl = if type(p.label) == "string" and p.label ~= "" then p.label else "Đã sao chép prompt"
+			pcall(function()
+				cx:toast("success", "Đã sao chép", lbl)
+			end)
+		end
 	elseif act == "bot_auto_create" then
 		if type(p.bot_ref) == "string" and type(p.name) == "string" then
 			bot_bridge.send({
 				type = "bot_auto_create",
 				bot_ref = p.bot_ref,
 				name = p.name,
+				description = if type(p.description) == "string" then p.description else nil,
 				trigger_kind = tostring(p.trigger_kind or "cron"),
 				trigger_spec = if type(p.trigger_spec) == "table" then p.trigger_spec else {},
 				prompt = tostring(p.prompt or ""),
@@ -899,6 +916,7 @@ on_ui_event = function(ev: { key: string, ev: string, value: string, [string]: a
 				bot_ref = p.bot_ref,
 				automation_id = p.automation_id,
 				name = tostring(p.name or ""),
+				description = if type(p.description) == "string" then p.description else nil,
 				trigger_kind = tostring(p.trigger_kind or "cron"),
 				trigger_spec = if type(p.trigger_spec) == "table" then p.trigger_spec else {},
 				prompt = tostring(p.prompt or ""),
@@ -1096,6 +1114,17 @@ local function on_popout_ui_event(ev: { key: string, ev: string, value: string, 
 		return
 	elseif act == "close_overview" then
 		-- Keep detached Kanban window open; use dock button or OS X to close.
+		return
+	elseif act == "copy_text" then
+		if type(p.text) == "string" and p.text ~= "" then
+			pcall(function()
+				cx:copy(p.text)
+			end)
+			local lbl = if type(p.label) == "string" and p.label ~= "" then p.label else "Đã sao chép prompt"
+			pcall(function()
+				cx:toast("success", "Đã sao chép", lbl)
+			end)
+		end
 		return
 	end
 	p.close_overview = nil

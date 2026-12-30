@@ -52,7 +52,9 @@ local st: { [string]: any } = {
 	-- Automations & Groups UI state
 	ag_subtab = "automations",
 	ag_bot_filter = "",
+	ag_status_filter = "all",
 	ag_auto_form = nil :: any,
+	auto_prompt_id = nil :: string?,
 	auto_defs_open = false,
 	auto_defs_draft = nil :: any,
 	selected_group_id = nil :: string?,
@@ -124,6 +126,9 @@ draw = function(u: any)
 				if ev.value == "escape" then
 					if st.col_resize then
 						finish_col_resize(uu, true)
+					elseif st.auto_prompt_id then
+						st.auto_prompt_id = nil
+						draw(uu)
 					elseif st.ov_bot_create_open then
 						st.ov_bot_create_open = false
 						draw(uu)
@@ -316,6 +321,10 @@ draw = function(u: any)
 
 			local right_pane = kit.el(sp, "right", "div", { class = "ov-split-right" })
 			load_mod("ov_attention").render(kit, right_pane, model, st, cb, false)
+		end
+
+		if st.auto_prompt_id then
+			load_mod("ov_auto_ui").render_prompt_modal(kit, root, bdata, st, model.now_sec, draw)
 		end
 
 		if st.col_resize then

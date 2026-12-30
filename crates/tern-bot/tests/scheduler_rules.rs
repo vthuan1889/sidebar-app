@@ -202,6 +202,7 @@ fn expired_once_automation_is_disabled_not_retried() {
         .create_automation(NewAutomationInput {
             bot_id,
             name: "late".into(),
+            description: String::new(),
             trigger_kind: "once".into(),
             trigger_spec: json!({ "in": "10s" }),
             target_chat_mode: "home".into(),

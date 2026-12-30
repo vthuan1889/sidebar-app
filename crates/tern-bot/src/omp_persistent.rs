@@ -500,6 +500,7 @@ pub fn handle_event(engine: &LocalEngine, params: &Value) -> Result<Value, Strin
             };
             let _ = engine.db.send_mail(NewMailInput {
                 from_addr: format!("dispatch:{did}"),
+                from_chat_id: None,
                 to_addr,
                 to_chat_id: None,
                 run_id: Some(dispatch.run_id.clone()),

@@ -1237,6 +1237,7 @@ fn automation_new_chat_swarm_worker_inheritance_and_omp_overlay() {
         .create_automation(tern_bot::db::automations::NewAutomationInput {
             bot_id: bot_rec.id.clone(),
             name: "Daily PR Sweep".into(),
+            description: String::new(),
             trigger_kind: "cron".into(),
             trigger_spec: json!({ "expr": "0 9 * * *" }),
             target_chat_mode: "new".into(),
@@ -1293,6 +1294,7 @@ fn automation_new_chat_swarm_worker_inheritance_and_omp_overlay() {
         .create_automation(tern_bot::db::automations::NewAutomationInput {
             bot_id: bot_rec.id.clone(),
             name: "Deep Refactor".into(),
+            description: String::new(),
             trigger_kind: "cron".into(),
             trigger_spec: json!({ "expr": "30 2 * * *" }),
             target_chat_mode: "new".into(),
@@ -1383,4 +1385,145 @@ fn automation_new_chat_swarm_worker_inheritance_and_omp_overlay() {
         }
         other => panic!("unexpected op[2]: {other:?}"),
     }
+}
+
+#[test]
+fn automation_description_summary_and_remote_run_now() {
+    // 1. Legacy JSON without `description` deserializes cleanly with "".
+    let legacy_json = json!({
+        "id": "auto_legacy",
+        "bot_id": "bot_1",
+        "name": "legacy-check",
+        "trigger_kind": "cron",
+        "prompt": "Check everything"
+    });
+    let legacy: tern_bot_proto::AutomationSummary = serde_json::from_value(legacy_json).unwrap();
+    assert_eq!(legacy.description, "");
+
+    // 2. Local create/update/run_now: description persists, update preserves omitted description,
+    // and last_summary is concise (not echoing a long prompt).
+    let local_paths = temp_paths("auto_desc_local");
+    let remote_paths = temp_paths("auto_desc_remote");
+    remote_paths.ensure_base_dirs().unwrap();
+
+    let local_eng = Arc::new(LocalEngine::open(local_paths.clone()).unwrap());
+    local_eng.set_local_host_name("TT-PC-2");
+    let hub = Arc::new(Hub::new(local_eng));
+
+    let bin = env!("CARGO_BIN_EXE_tern-bot");
+    let mut cmd = Command::new(bin);
+    cmd.arg("--data-dir")
+        .arg(&remote_paths.root)
+        .arg("serve-stdio")
+        .env("TERN_BOT_DISABLE_HEADLESS", "1")
+        .env("TERN_BOT_HOST_NAME", "linux-auto");
+    let transport: Arc<dyn HostTransport> =
+        Arc::new(SshStdioTransport::spawn_command("linux-auto".into(), cmd).unwrap());
+    hub.register_transport("linux-auto", transport);
+    hub.engine.db.set_remote_host_enabled("linux-auto", true).unwrap();
+
+    hub.apply_fleet_snapshot(FleetSnapshot {
+        hosts: vec![
+            FleetHost {
+                id: 1,
+                name: "TT-PC-2".into(),
+                kind: "local".into(),
+                address: None,
+                state: "connected".into(),
+                current: true,
+                rtt_ms: None,
+            },
+            FleetHost {
+                id: 2,
+                name: "linux-auto".into(),
+                kind: "remote".into(),
+                address: Some("ops@linux-auto".into()),
+                state: "connected".into(),
+                current: false,
+                rtt_ms: Some(12.0),
+            },
+        ],
+        ..Default::default()
+    });
+
+    hub.route_rpc(
+        "linux-auto",
+        "bots.create",
+        json!({ "host": "linux-auto", "name": "OpsAuto", "slug": "ops-auto", "agent": "omp" }),
+    )
+    .unwrap();
+
+    let long_prompt = "Kiểm tra toàn bộ hệ thống và báo cáo ngắn gọn. ".repeat(15);
+    let created = hub
+        .route_rpc(
+            "linux-auto",
+            "auto.create",
+            json!({
+                "slug": "ops-auto",
+                "name": "daily-fleet-check",
+                "description": "  Quét sức khỏe fleet mỗi sáng  ",
+                "trigger_kind": "cron",
+                "trigger_spec": { "expr": "30 6 * * *" },
+                "target_chat_mode": "home",
+                "prompt": long_prompt,
+            }),
+        )
+        .unwrap();
+    let auto_id = created["automation"]["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        created["automation"]["description"].as_str().unwrap(),
+        "Quét sức khỏe fleet mỗi sáng"
+    );
+
+    // Omitting `description` in auto.update preserves the existing value.
+    let updated_keep = hub
+        .route_rpc(
+            "linux-auto",
+            "auto.update",
+            json!({
+                "id": auto_id,
+                "name": "daily-fleet-check-v2",
+            }),
+        )
+        .unwrap();
+    assert_eq!(
+        updated_keep["automation"]["description"].as_str().unwrap(),
+        "Quét sức khỏe fleet mỗi sáng"
+    );
+
+    // Explicit `description` overwrites it.
+    let updated_new = hub
+        .route_rpc(
+            "linux-auto",
+            "auto.update",
+            json!({
+                "id": auto_id,
+                "description": "Mô tả mới gọn hơn",
+            }),
+        )
+        .unwrap();
+    assert_eq!(
+        updated_new["automation"]["description"].as_str().unwrap(),
+        "Mô tả mới gọn hơn"
+    );
+
+    // Remote auto.run_now over SshStdioTransport succeeds and records concise summary (not prompt).
+    let run_res = hub
+        .route_rpc("linux-auto", "auto.run_now", json!({ "id": auto_id }))
+        .unwrap();
+    assert_eq!(run_res["ok"].as_bool(), Some(true));
+    assert_eq!(run_res["summary"].as_str(), Some("Đã kích hoạt"));
+
+    let list_res = hub
+        .route_rpc("linux-auto", "auto.list", json!({ "slug": "ops-auto" }))
+        .unwrap();
+    let autos = list_res["automations"].as_array().unwrap();
+    assert_eq!(autos.len(), 1);
+    assert_eq!(autos[0]["description"].as_str(), Some("Mô tả mới gọn hơn"));
+    assert_eq!(autos[0]["last_summary"].as_str(), Some("Đã kích hoạt"));
+    assert_ne!(autos[0]["last_summary"].as_str(), Some(long_prompt.as_str()));
+
+    drop(hub);
+    let _ = std::fs::remove_dir_all(&local_paths.root);
+    let _ = std::fs::remove_dir_all(&remote_paths.root);
 }

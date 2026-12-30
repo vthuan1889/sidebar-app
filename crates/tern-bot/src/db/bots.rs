@@ -397,6 +397,7 @@ impl Db {
             updated_at: now,
             headless_state: None,
             headless_pid: None,
+            headless_pane_id: None,
             headless_started_at: None,
             last_headless_at: None,
             last_headless_error: None,
@@ -419,16 +420,68 @@ impl Db {
 
     pub fn get_chat_by_pane(&self, pane_id: u64) -> Result<Option<BotChatSummary>, String> {
         let conn = self.conn();
+        let exact = conn
+            .query_row(
+                "SELECT id, bot_id, kind, title, tern_session_name, tern_pane_id, agent, status,
+                        last_ask, last_answer, updated_at, provider_session_id, thread_key,
+                        last_headless_at, last_headless_status, last_headless_error
+                 FROM bot_chats WHERE tern_pane_id = ?1 ORDER BY updated_at DESC LIMIT 1",
+                [pane_id as i64],
+                row_to_chat_summary,
+            )
+            .optional()
+            .map_err(|e| format!("query chat by pane failed: {e}"))?;
+        if exact.is_some() || pane_id == 0 || pane_id >= 1_048_576 {
+            return Ok(exact);
+        }
         conn.query_row(
             "SELECT id, bot_id, kind, title, tern_session_name, tern_pane_id, agent, status,
                     last_ask, last_answer, updated_at, provider_session_id, thread_key,
                     last_headless_at, last_headless_status, last_headless_error
-             FROM bot_chats WHERE tern_pane_id = ?1 ORDER BY updated_at DESC LIMIT 1",
+             FROM bot_chats
+             WHERE tern_pane_id IS NOT NULL AND (tern_pane_id & 1048575) = ?1
+             ORDER BY updated_at DESC LIMIT 1",
             [pane_id as i64],
             row_to_chat_summary,
         )
         .optional()
-        .map_err(|e| format!("query chat by pane failed: {e}"))
+        .map_err(|e| format!("query chat by pane low20 failed: {e}"))
+    }
+
+    pub fn get_chat_by_pane_for_bot(
+        &self,
+        bot_id: &str,
+        pane_id: u64,
+    ) -> Result<Option<BotChatSummary>, String> {
+        let conn = self.conn();
+        let exact = conn
+            .query_row(
+                "SELECT id, bot_id, kind, title, tern_session_name, tern_pane_id, agent, status,
+                        last_ask, last_answer, updated_at, provider_session_id, thread_key,
+                        last_headless_at, last_headless_status, last_headless_error
+                 FROM bot_chats
+                 WHERE bot_id = ?1 AND tern_pane_id = ?2
+                 ORDER BY updated_at DESC LIMIT 1",
+                params![bot_id, pane_id as i64],
+                row_to_chat_summary,
+            )
+            .optional()
+            .map_err(|e| format!("query chat by pane for bot failed: {e}"))?;
+        if exact.is_some() || pane_id == 0 || pane_id >= 1_048_576 {
+            return Ok(exact);
+        }
+        conn.query_row(
+            "SELECT id, bot_id, kind, title, tern_session_name, tern_pane_id, agent, status,
+                    last_ask, last_answer, updated_at, provider_session_id, thread_key,
+                    last_headless_at, last_headless_status, last_headless_error
+             FROM bot_chats
+             WHERE bot_id = ?1 AND tern_pane_id IS NOT NULL AND (tern_pane_id & 1048575) = ?2
+             ORDER BY updated_at DESC LIMIT 1",
+            params![bot_id, pane_id as i64],
+            row_to_chat_summary,
+        )
+        .optional()
+        .map_err(|e| format!("query chat by pane low20 for bot failed: {e}"))
     }
 
     pub fn find_chat_by_thread(
@@ -1296,6 +1349,7 @@ fn row_to_chat_summary(r: &rusqlite::Row<'_>) -> rusqlite::Result<BotChatSummary
         headless_state: r.get(14)?,
         last_headless_error: r.get(15)?,
         headless_pid: None,
+        headless_pane_id: None,
         headless_started_at: None,
     })
 }

@@ -620,6 +620,7 @@ impl Db {
             );
             self.send_mail(NewMailInput {
                 from_addr: format!("item:{item_id}"),
+                from_chat_id: None,
                 to_addr: format!("bot:{bot_ref}"),
                 to_chat_id: home_chat_id,
                 run_id: None,

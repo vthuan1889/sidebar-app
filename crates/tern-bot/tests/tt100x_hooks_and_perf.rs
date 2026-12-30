@@ -282,6 +282,7 @@ fn busy_pane_queues_and_coalesces_wakes_until_idle() {
         .db
         .send_mail(tern_bot::db::mail::NewMailInput {
             from_addr: "group:g1".into(),
+            from_chat_id: None,
             to_addr: "bot:TT-PC-2/busy-bot".into(),
             to_chat_id: Some(chat_id.clone()),
             run_id: None,
@@ -301,6 +302,7 @@ fn busy_pane_queues_and_coalesces_wakes_until_idle() {
         .db
         .send_mail(tern_bot::db::mail::NewMailInput {
             from_addr: "group:g1".into(),
+            from_chat_id: None,
             to_addr: "bot:TT-PC-2/busy-bot".into(),
             to_chat_id: Some(chat_id.clone()),
             run_id: None,
@@ -1366,6 +1368,7 @@ fn gui_wake_does_not_double_deliver_when_flush_races_during_open() {
         .db
         .send_mail(tern_bot::db::mail::NewMailInput {
             from_addr: "owner".into(),
+            from_chat_id: None,
             to_addr: "bot:TT-PC-2/race-bot".into(),
             to_chat_id: None,
             run_id: None,
@@ -1478,6 +1481,7 @@ fn gui_wake_requeues_claimed_mail_when_open_fails() {
         .db
         .send_mail(tern_bot::db::mail::NewMailInput {
             from_addr: "owner".into(),
+            from_chat_id: None,
             to_addr: "bot:TT-PC-2/fail-bot".into(),
             to_chat_id: None,
             run_id: None,
@@ -1606,6 +1610,7 @@ fn remote_gui_wake_pushed_via_sync_bundle_and_stdio_event() {
         .db
         .send_mail(tern_bot::db::mail::NewMailInput {
             from_addr: "video".into(),
+            from_chat_id: None,
             to_addr: "bot:TTKK1/studio".into(),
             to_chat_id: None,
             run_id: None,
@@ -1647,7 +1652,14 @@ fn remote_gui_wake_pushed_via_sync_bundle_and_stdio_event() {
     assert!(delivered, "expected serve-stdio wake_pending push to trigger unfocused OpenBotChat within 4s");
 
     let verify_eng = LocalEngine::open(remote_paths.clone()).unwrap();
-    let updated_mail = verify_eng.db.get_mail(&mail.id).unwrap().unwrap();
+    let mark_deadline = Instant::now() + Duration::from_secs(2);
+    let mut updated_mail = verify_eng.db.get_mail(&mail.id).unwrap().unwrap();
+    while updated_mail.wake_state.as_deref() != Some("delivered")
+        && Instant::now() < mark_deadline
+    {
+        std::thread::sleep(Duration::from_millis(25));
+        updated_mail = verify_eng.db.get_mail(&mail.id).unwrap().unwrap();
+    }
     assert_eq!(updated_mail.wake_state.as_deref(), Some("delivered"));
     assert_eq!(updated_mail.wake_attempts, 1);
 
@@ -1683,6 +1695,7 @@ fn remote_zombie_pane_self_heals_and_zero_headless_spin() {
     eng.db
         .send_mail(tern_bot::db::mail::NewMailInput {
             from_addr: "owner".into(),
+            from_chat_id: None,
             to_addr: "bot:TTKK1/vid".into(),
             to_chat_id: Some(stale_chat.id.clone()),
             run_id: None,
@@ -1807,6 +1820,7 @@ fn manual_ui_open_chat_drains_pending_wake_once() {
         .db
         .send_mail(tern_bot::db::mail::NewMailInput {
             from_addr: "owner".into(),
+            from_chat_id: None,
             to_addr: "bot:TT-PC-2/studio".into(),
             to_chat_id: None,
             run_id: None,
@@ -2021,4 +2035,682 @@ fn item_add_dispatch_and_cli_fixes() {
     drop(hub);
     let _ = std::fs::remove_dir_all(&local_paths.root);
     let _ = std::fs::remove_dir_all(&remote_paths.root);
+}
+
+#[test]
+fn bot_a_to_bot_b_reply_returns_to_exact_origin_chat_open_busy_and_closed() {
+    let paths = temp_paths("reply_origin_chat");
+    let eng = Arc::new(LocalEngine::open(paths.clone()).unwrap());
+    eng.set_local_host_name("TTKK1");
+    let spawned = Arc::new(Mutex::new(Vec::<(String, String, String)>::new()));
+    let spawned_c = Arc::clone(&spawned);
+    eng.set_headless_spawner(Some(Arc::new(move |slug, chat_id, thread| {
+        spawned_c
+            .lock()
+            .unwrap()
+            .push((slug.into(), chat_id.into(), thread.into()));
+        Ok(7777)
+    })));
+    let hub = Arc::new(Hub::new(Arc::clone(&eng)));
+    let bridge = spawn_mock_bridge(&hub, 8801);
+
+    create_bot(&eng, "TTKK1", "studio-a", "StudioA", BotRole::WorkerBot);
+    create_bot(&eng, "TTKK1", "video-b", "VideoB", BotRole::WorkerBot);
+    let bot_a = eng.db.get_bot_by_slug("studio-a").unwrap().unwrap();
+    let bot_b = eng.db.get_bot_by_slug("video-b").unwrap().unwrap();
+
+    let task_chat_a = eng
+        .db
+        .create_thread_chat(
+            &bot_a.id,
+            "task",
+            "Task Ep01",
+            "agy",
+            Some("bot:studio-a".into()),
+            None,
+            Some("conv-a-origin-1234"),
+        )
+        .unwrap();
+    let chat_b = eng
+        .db
+        .create_thread_chat(
+            &bot_b.id,
+            "task",
+            "Task Video",
+            "agy",
+            Some("bot:video-b".into()),
+            None,
+            Some("conv-b-origin-5678"),
+        )
+        .unwrap();
+
+    // Case 1: GUI Open Idle Task Chat + custom --thread -> reply pushes straight into task_chat_a's pane.
+    let pane_a: u64 = 4855443931267207; // low 20 bits = 7
+    let pane_b: u64 = 4855443931267208;
+    eng.db
+        .update_chat_pane(&task_chat_a.id, Some("bot:studio-a"), Some(pane_a), Some("open"))
+        .unwrap();
+    eng.db
+        .update_chat_pane(&chat_b.id, Some("bot:video-b"), Some(pane_b), Some("open"))
+        .unwrap();
+    hub.apply_fleet_snapshot(make_fleet(
+        "TTKK1",
+        vec![
+            (
+                "bot:studio-a".into(),
+                FleetPane {
+                    id: pane_a,
+                    title: "agy".into(),
+                    is_agent: true,
+                    agent_kind: Some("agy".into()),
+                    agent_state: Some("idle".into()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "bot:video-b".into(),
+                FleetPane {
+                    id: pane_b,
+                    title: "agy".into(),
+                    is_agent: true,
+                    agent_kind: Some("agy".into()),
+                    agent_state: Some("idle".into()),
+                    ..Default::default()
+                },
+            ),
+        ],
+    ));
+    bridge.take_cmds();
+
+    let chats_a_before = eng.db.list_chats(&bot_a.id, false).unwrap().len();
+    let s1 = hub.handle_daemon_rpc(RpcRequest {
+        id: "s1".into(),
+        method: "hub.mail_send".into(),
+        params: json!({
+            "from": "bot:TTKK1/studio-a",
+            "from_chat_id": task_chat_a.id,
+            "to": "bot:TTKK1/video-b",
+            "thread_key": "ep01-khach-duong",
+            "body": "Question from task_chat_a",
+            "nudge": true,
+        }),
+    });
+    assert!(s1.ok, "{:?}", s1.error);
+    let m1 = s1.result.unwrap();
+    let m1_id = m1["mail"]["id"].as_str().unwrap().to_string();
+    assert_eq!(m1["mail"]["from_chat_id"].as_str(), Some(task_chat_a.id.as_str()));
+    bridge.take_cmds();
+
+    let r1 = hub.handle_daemon_rpc(RpcRequest {
+        id: "r1".into(),
+        method: "hub.mail_reply".into(),
+        params: json!({
+            "id": m1_id,
+            "from": "bot:TTKK1/video-b",
+            "from_chat_id": chat_b.id,
+            "body": "Answer from chat_b",
+            "nudge": true,
+        }),
+    });
+    assert!(r1.ok, "{:?}", r1.error);
+    let rv1 = r1.result.unwrap();
+    let r1_id = rv1["mail"]["id"].as_str().unwrap().to_string();
+    assert_eq!(rv1["mail"]["to_chat_id"].as_str(), Some(task_chat_a.id.as_str()));
+    assert_eq!(rv1["mail"]["from_chat_id"].as_str(), Some(chat_b.id.as_str()));
+    assert_eq!(rv1["delivery"]["status"].as_str(), Some("pushed"));
+    assert_eq!(rv1["delivery"]["pane_id"].as_u64(), Some(pane_a));
+    assert_eq!(eng.db.list_chats(&bot_a.id, false).unwrap().len(), chats_a_before);
+    let mail_file_a = tern_bot::headless::mail_file_path(&paths.bot_home("studio-a"), &r1_id);
+    assert!(mail_file_a.is_file(), "expected mail file at {}", mail_file_a.display());
+    let cmds1 = bridge.take_cmds();
+    assert_eq!(cmds1.len(), 1);
+    assert!(matches!(&cmds1[0], UiCommandOp::SendToPane { pane_id, .. } if *pane_id == pane_a));
+
+    // Case 4: Bidirectional follow-up -> Bot A replies to Bot B's reply -> routes back to chat_b!
+    let r2 = hub.handle_daemon_rpc(RpcRequest {
+        id: "r2".into(),
+        method: "hub.mail_reply".into(),
+        params: json!({
+            "id": r1_id,
+            "from": "bot:TTKK1/studio-a",
+            "from_chat_id": task_chat_a.id,
+            "body": "Follow-up back to chat_b",
+            "nudge": true,
+        }),
+    });
+    assert!(r2.ok, "{:?}", r2.error);
+    let rv2 = r2.result.unwrap();
+    assert_eq!(rv2["mail"]["to_chat_id"].as_str(), Some(chat_b.id.as_str()));
+    assert_eq!(rv2["delivery"]["status"].as_str(), Some("pushed"));
+    assert_eq!(rv2["delivery"]["pane_id"].as_u64(), Some(pane_b));
+    bridge.take_cmds();
+
+    // Case 2: GUI Open Working -> Idle -> queued_busy then flush pushes directly to task_chat_a's pane.
+    hub.apply_fleet_snapshot(make_fleet(
+        "TTKK1",
+        vec![(
+            "bot:studio-a".into(),
+            FleetPane {
+                id: pane_a,
+                title: "agy".into(),
+                is_agent: true,
+                agent_kind: Some("agy".into()),
+                agent_state: Some("working".into()),
+                busy: true,
+                ..Default::default()
+            },
+        )],
+    ));
+    let r_busy = hub.handle_daemon_rpc(RpcRequest {
+        id: "rb".into(),
+        method: "hub.mail_reply".into(),
+        params: json!({
+            "id": m1_id,
+            "from": "bot:TTKK1/video-b",
+            "from_chat_id": chat_b.id,
+            "body": "Reply while A is busy",
+            "nudge": true,
+        }),
+    });
+    let r_busy_v = r_busy.result.unwrap();
+    assert_eq!(r_busy_v["delivery"]["status"].as_str(), Some("queued_busy"));
+    assert_eq!(r_busy_v["delivery"]["pane_id"].as_u64(), Some(pane_a));
+    bridge.take_cmds();
+
+    hub.apply_fleet_snapshot(make_fleet(
+        "TTKK1",
+        vec![(
+            "bot:studio-a".into(),
+            FleetPane {
+                id: pane_a,
+                title: "agy".into(),
+                is_agent: true,
+                agent_kind: Some("agy".into()),
+                agent_state: Some("idle".into()),
+                ..Default::default()
+            },
+        )],
+    ));
+    hub.flush_pending_wakes();
+    let cmds_flush = bridge.take_cmds();
+    assert_eq!(cmds_flush.len(), 1);
+    assert!(matches!(&cmds_flush[0], UiCommandOp::SendToPane { pane_id, .. } if *pane_id == pane_a));
+    assert_eq!(eng.db.list_chats(&bot_a.id, false).unwrap().len(), chats_a_before);
+
+    // Case 3: Closed chat -> headless-first resumes task_chat_a (no new chat created).
+    eng.db.clear_closed_pane_id(pane_a).unwrap();
+    hub.apply_fleet_snapshot(make_fleet("TTKK1", vec![]));
+    spawned.lock().unwrap().clear();
+    let r_hl = hub.handle_daemon_rpc(RpcRequest {
+        id: "rhl".into(),
+        method: "hub.mail_reply".into(),
+        params: json!({
+            "id": m1_id,
+            "from": "bot:TTKK1/video-b",
+            "from_chat_id": chat_b.id,
+            "body": "Reply while A is closed",
+            "nudge": true,
+        }),
+    });
+    let r_hl_v = r_hl.result.unwrap();
+    assert_eq!(r_hl_v["delivery"]["status"].as_str(), Some("headless_started"));
+    assert_eq!(r_hl_v["delivery"]["chat_id"].as_str(), Some(task_chat_a.id.as_str()));
+    assert_eq!(spawned.lock().unwrap().len(), 1);
+    assert_eq!(spawned.lock().unwrap()[0].1, task_chat_a.id);
+    assert_eq!(eng.db.list_chats(&bot_a.id, false).unwrap().len(), chats_a_before);
+    let _ = eng.db.mark_wakes_delivered(&[r_hl_v["mail"]["id"].as_str().unwrap().to_string()], "test", true);
+
+    // Case 5: DM reply thread_key flip (dm:<host>/studio-a -> dm:<host>/video-b).
+    let s_dm = hub.handle_daemon_rpc(RpcRequest {
+        id: "sdm".into(),
+        method: "hub.mail_send".into(),
+        params: json!({
+            "from": "bot:TTKK1/studio-a",
+            "from_chat_id": task_chat_a.id,
+            "to": "bot:TTKK1/video-b",
+            "body": "DM without explicit thread",
+        }),
+    });
+    let dm_id = s_dm.result.as_ref().unwrap()["mail"]["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        s_dm.result.as_ref().unwrap()["mail"]["thread_key"].as_str(),
+        Some("dm:ttkk1/studio-a")
+    );
+    let r_dm = hub.handle_daemon_rpc(RpcRequest {
+        id: "rdm".into(),
+        method: "hub.mail_reply".into(),
+        params: json!({
+            "id": dm_id,
+            "from": "bot:TTKK1/video-b",
+            "from_chat_id": chat_b.id,
+            "body": "DM reply",
+        }),
+    });
+    let r_dm_v = r_dm.result.unwrap();
+    assert_eq!(r_dm_v["mail"]["to_chat_id"].as_str(), Some(task_chat_a.id.as_str()));
+    assert_eq!(r_dm_v["mail"]["thread_key"].as_str(), Some("dm:ttkk1/video-b"));
+
+    // Case 8: Bot B uses mail send (without reply_to_id) on same thread -> infers to_chat_id = task_chat_a.
+    spawned.lock().unwrap().clear();
+    let s_inf = hub.handle_daemon_rpc(RpcRequest {
+        id: "sinf".into(),
+        method: "hub.mail_send".into(),
+        params: json!({
+            "from": "bot:TTKK1/video-b",
+            "from_chat_id": chat_b.id,
+            "to": "bot:TTKK1/studio-a",
+            "thread_key": "ep01-khach-duong",
+            "body": "Direct send reply on same thread",
+            "nudge": true,
+        }),
+    });
+    let s_inf_v = s_inf.result.unwrap();
+    assert_eq!(s_inf_v["mail"]["to_chat_id"].as_str(), Some(task_chat_a.id.as_str()));
+    assert_eq!(s_inf_v["delivery"]["chat_id"].as_str(), Some(task_chat_a.id.as_str()));
+    let _ = eng.db.mark_wakes_delivered(&[s_inf_v["mail"]["id"].as_str().unwrap().to_string()], "test", true);
+
+    // Case 9: Low-20-bit TERN_PANE resolution (4855443931267207 & 0xFFFFF == 7).
+    eng.db
+        .update_chat_pane(&task_chat_a.id, Some("bot:studio-a"), Some(pane_a), Some("open"))
+        .unwrap();
+    let s_low = hub.handle_daemon_rpc(RpcRequest {
+        id: "slow".into(),
+        method: "hub.mail_send".into(),
+        params: json!({
+            "from": "bot:TTKK1/studio-a",
+            "from_pane_id": pane_a & 0xF_FFFF,
+            "to": "bot:TTKK1/video-b",
+            "body": "From low20 pane id",
+        }),
+    });
+    assert!(s_low.ok, "{:?}", s_low.error);
+    assert_eq!(
+        s_low.result.unwrap()["mail"]["from_chat_id"].as_str(),
+        Some(task_chat_a.id.as_str())
+    );
+
+    // Case 6: Deleted/Closed target chat falls back cleanly to thread_key resolution.
+    eng.db.set_chat_status(&task_chat_a.id, "closed", None).unwrap();
+    spawned.lock().unwrap().clear();
+    let r_fb = hub.handle_daemon_rpc(RpcRequest {
+        id: "rfb".into(),
+        method: "hub.mail_reply".into(),
+        params: json!({
+            "id": m1_id,
+            "from": "bot:TTKK1/video-b",
+            "body": "Fallback after task_chat_a closed",
+            "nudge": true,
+        }),
+    });
+    assert!(r_fb.ok, "{:?}", r_fb.error);
+    let r_fb_v = r_fb.result.unwrap();
+    assert_eq!(r_fb_v["delivery"]["status"].as_str(), Some("headless_started"));
+    assert_ne!(r_fb_v["delivery"]["chat_id"].as_str(), Some(task_chat_a.id.as_str()));
+    assert_eq!(r_fb_v["delivery"]["thread_key"].as_str(), Some("ep01-khach-duong"));
+
+    // Case 7: Cross-host reply preserves from_chat_id -> to_chat_id.
+    struct CaptureRemote(Arc<Mutex<Vec<(String, serde_json::Value)>>>);
+    impl HostTransport for CaptureRemote {
+        fn transport_kind(&self) -> tern_bot_proto::HostTransportKind {
+            tern_bot_proto::HostTransportKind::Ssh
+        }
+        fn is_online(&self) -> bool {
+            true
+        }
+        fn call(&self, method: &str, params: serde_json::Value, _t: Duration) -> Result<serde_json::Value, String> {
+            self.0.lock().unwrap().push((method.into(), params.clone()));
+            match method {
+                "mail.send" => Ok(json!({
+                    "mail": {
+                        "id": "msg_rem_chat_reply",
+                        "from_addr": params["from"],
+                        "from_chat_id": params["from_chat_id"],
+                        "to_addr": params["to"],
+                        "to_chat_id": params["to_chat_id"],
+                        "msg_type": "reply",
+                        "body": params["body"],
+                        "thread_key": params["thread_key"],
+                    }
+                })),
+                "bots.list_chats" => Ok(json!({
+                    "chats": [{
+                        "id": "chat_remote_a",
+                        "bot_id": "b_rem",
+                        "kind": "task",
+                        "title": "Remote A Task",
+                        "agent": "agy",
+                        "status": "open",
+                    }]
+                })),
+                "bots.run_headless_turn" => Ok(json!({ "ok": true, "started": true, "pid": 9001 })),
+                _ => Ok(json!({ "ok": true })),
+            }
+        }
+    }
+    let rem_calls = Arc::new(Mutex::new(Vec::new()));
+    hub.register_transport("devmain", Arc::new(CaptureRemote(Arc::clone(&rem_calls))));
+    let incoming_rem = eng
+        .handle_rpc(RpcRequest {
+            id: "ir1".into(),
+            method: "mail.send".into(),
+            params: json!({
+                "from": "bot:devmain/alpha",
+                "from_chat_id": "chat_remote_a",
+                "to": "bot:TTKK1/video-b",
+                "thread_key": "cross-topic",
+                "body": "Cross-host question",
+            }),
+        })
+        .result
+        .unwrap();
+    let incoming_rem_id = incoming_rem["mail"]["id"].as_str().unwrap().to_string();
+    assert_eq!(incoming_rem["mail"]["from_chat_id"].as_str(), Some("chat_remote_a"));
+
+    let r_xh = hub.handle_daemon_rpc(RpcRequest {
+        id: "rxh".into(),
+        method: "hub.mail_reply".into(),
+        params: json!({
+            "id": incoming_rem_id,
+            "from": "bot:TTKK1/video-b",
+            "from_chat_id": chat_b.id,
+            "body": "Cross-host reply to chat_remote_a",
+            "nudge": true,
+        }),
+    });
+    assert!(r_xh.ok, "{:?}", r_xh.error);
+    let r_xh_v = r_xh.result.unwrap();
+    assert_eq!(r_xh_v["delivery"]["status"].as_str(), Some("headless_started"));
+    assert_eq!(r_xh_v["delivery"]["chat_id"].as_str(), Some("chat_remote_a"));
+    let calls = rem_calls.lock().unwrap();
+    let fwd_send = calls
+        .iter()
+        .find(|(m, _)| m == "mail.send")
+        .map(|(_, p)| p)
+        .expect("expected forwarded mail.send");
+    assert_eq!(fwd_send["to_chat_id"].as_str(), Some("chat_remote_a"));
+    assert_eq!(fwd_send["from_chat_id"].as_str(), Some(chat_b.id.as_str()));
+    let run_hl = calls
+        .iter()
+        .find(|(m, _)| m == "bots.run_headless_turn")
+        .map(|(_, p)| p)
+        .expect("expected remote bots.run_headless_turn");
+    assert_eq!(run_hl["chat_id"].as_str(), Some("chat_remote_a"));
+    drop(calls);
+
+    drop(hub);
+    let _ = std::fs::remove_dir_all(&paths.root);
+}
+
+#[test]
+fn spoke_ttkk1_and_spoke_ttkk2_communicate_and_reply_to_exact_chat_via_hub_relay() {
+    struct EngineTransport(Arc<LocalEngine>);
+    impl HostTransport for EngineTransport {
+        fn transport_kind(&self) -> tern_bot_proto::HostTransportKind {
+            tern_bot_proto::HostTransportKind::Ssh
+        }
+        fn is_online(&self) -> bool {
+            true
+        }
+        fn call(
+            &self,
+            method: &str,
+            params: serde_json::Value,
+            _t: Duration,
+        ) -> Result<serde_json::Value, String> {
+            let resp = self.0.handle_rpc(RpcRequest {
+                id: "relay".into(),
+                method: method.into(),
+                params,
+            });
+            if resp.ok {
+                Ok(resp.result.unwrap_or(serde_json::Value::Null))
+            } else {
+                let e = resp.error.unwrap();
+                Err(format!("{}: {}", e.code, e.message))
+            }
+        }
+    }
+
+    let p_spoke1 = temp_paths("spoke_ttkk1");
+    let p_spoke2 = temp_paths("spoke_ttkk2");
+    let p_hub = temp_paths("central_hub");
+
+    let eng1 = Arc::new(LocalEngine::open(p_spoke1.clone()).unwrap());
+    eng1.set_local_host_name("TTKK1");
+    create_bot(&eng1, "TTKK1", "studio", "Studio", BotRole::WorkerBot);
+    let bot1 = eng1.db.get_bot_by_slug("studio").unwrap().unwrap();
+    let task_chat_a = eng1
+        .db
+        .create_thread_chat(
+            &bot1.id,
+            "task",
+            "Task Scene 08",
+            "agy",
+            Some("bot:studio".into()),
+            None,
+            Some("conv-spoke1-a-1234"),
+        )
+        .unwrap();
+    let pane_a: u64 = 4855443931267299;
+    eng1.db
+        .update_chat_pane(&task_chat_a.id, Some("bot:studio"), Some(pane_a), Some("open"))
+        .unwrap();
+    let spoke1_hub = Arc::new(Hub::new(Arc::clone(&eng1)));
+
+    let eng2 = Arc::new(LocalEngine::open(p_spoke2.clone()).unwrap());
+    eng2.set_local_host_name("TTKK2");
+    let spoke2_spawned = Arc::new(Mutex::new(Vec::<(String, String, String)>::new()));
+    let s2c = Arc::clone(&spoke2_spawned);
+    eng2.set_headless_spawner(Some(Arc::new(move |slug, chat_id, thread| {
+        s2c.lock()
+            .unwrap()
+            .push((slug.into(), chat_id.into(), thread.into()));
+        Ok(8888)
+    })));
+    create_bot(&eng2, "TTKK2", "render", "Render", BotRole::WorkerBot);
+    let bot2 = eng2.db.get_bot_by_slug("render").unwrap().unwrap();
+    let chat_b = eng2
+        .db
+        .create_thread_chat(
+            &bot2.id,
+            "task",
+            "Render Task",
+            "agy",
+            Some("bot:render".into()),
+            None,
+            Some("conv-spoke2-b-5678"),
+        )
+        .unwrap();
+    let spoke2_hub = Arc::new(Hub::new(Arc::clone(&eng2)));
+
+    let eng_hub = Arc::new(LocalEngine::open(p_hub.clone()).unwrap());
+    eng_hub.set_local_host_name("TT-PC-2");
+    for (hname, hid) in [("TTKK1", 10u64), ("TTKK2", 11u64)] {
+        eng_hub
+            .db
+            .upsert_remote_host(
+                hname,
+                Some("mock"),
+                Some(hid),
+                tern_bot_proto::HostTransportKind::Ssh,
+                "connected",
+            )
+            .unwrap();
+        eng_hub.db.set_remote_host_enabled(hname, true).unwrap();
+    }
+    let central_hub = Arc::new(Hub::new(Arc::clone(&eng_hub)));
+    let bridge = spawn_mock_bridge(&central_hub, 9901);
+    central_hub.register_transport("TTKK1", Arc::new(EngineTransport(Arc::clone(&eng1))));
+    central_hub.register_transport("TTKK2", Arc::new(EngineTransport(Arc::clone(&eng2))));
+    central_hub.apply_fleet_snapshot(FleetSnapshot {
+        hosts: vec![
+            FleetHost {
+                id: 1,
+                name: "TT-PC-2".into(),
+                kind: "local".into(),
+                state: "connected".into(),
+                ..Default::default()
+            },
+            FleetHost {
+                id: 10,
+                name: "TTKK1".into(),
+                kind: "remote".into(),
+                state: "connected".into(),
+                ..Default::default()
+            },
+            FleetHost {
+                id: 11,
+                name: "TTKK2".into(),
+                kind: "remote".into(),
+                state: "connected".into(),
+                ..Default::default()
+            },
+        ],
+        sessions: vec![tern_bot_proto::FleetSession {
+            id: 100,
+            host_id: 10,
+            host_name: "TTKK1".into(),
+            host_kind: "remote".into(),
+            name: "bot:studio".into(),
+            tabs: vec![tern_bot_proto::FleetTab {
+                id: 200,
+                title: "Task Scene 08".into(),
+                panes: vec![FleetPane {
+                    id: pane_a,
+                    title: "agy".into(),
+                    is_agent: true,
+                    agent_kind: Some("agy".into()),
+                    agent_state: Some("idle".into()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    bridge.take_cmds();
+
+    // Step A: TTKK1/studio sends to TTKK2/render (TTKK1 has no route to TTKK2 -> queued_hub_relay).
+    let s1 = spoke1_hub.handle_daemon_rpc(RpcRequest {
+        id: "sp1".into(),
+        method: "hub.mail_send".into(),
+        params: json!({
+            "from": "bot:TTKK1/studio",
+            "from_chat_id": task_chat_a.id,
+            "to": "bot:TTKK2/render",
+            "thread_key": "scene-08",
+            "body": "Render frame 42 please",
+            "nudge": true,
+        }),
+    });
+    assert!(s1.ok, "{:?}", s1.error);
+    let s1_v = s1.result.unwrap();
+    let outbox1_id = s1_v["mail"]["id"].as_str().unwrap().to_string();
+    assert_eq!(s1_v["delivery"]["status"].as_str(), Some("queued_hub_relay"));
+    assert_eq!(s1_v["mail"]["wake_state"].as_str(), Some("pending"));
+
+    // spoke1's own flush MUST leave the outbox mail untouched (0 attempts).
+    spoke1_hub.flush_pending_wakes();
+    let outbox1_after = eng1.db.get_mail(&outbox1_id).unwrap().unwrap();
+    assert_eq!(outbox1_after.wake_state.as_deref(), Some("pending"));
+    assert_eq!(outbox1_after.wake_attempts, 0);
+
+    // Step B: central_hub syncs TTKK1, relays to TTKK2, and starts headless on TTKK2/render.
+    central_hub.sync_remote_host("TTKK1").unwrap();
+    let deadline_b = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline_b {
+        if !spoke2_spawned.lock().unwrap().is_empty()
+            && eng1.db.get_mail(&outbox1_id).unwrap().unwrap().delivery_id.as_deref()
+                == Some("relay:TTKK2")
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let outbox1_relayed = eng1.db.get_mail(&outbox1_id).unwrap().unwrap();
+    assert_eq!(outbox1_relayed.delivery_id.as_deref(), Some("relay:TTKK2"));
+    assert_eq!(spoke2_spawned.lock().unwrap().len(), 1);
+    assert_eq!(spoke2_spawned.lock().unwrap()[0].0, "render");
+
+    let inbox2 = eng2
+        .db
+        .check_inbox("bot:TTKK2/render", &[], None, 10)
+        .unwrap();
+    assert_eq!(inbox2.len(), 1);
+    let msg_on_spoke2 = &inbox2[0];
+    assert_eq!(msg_on_spoke2.from_chat_id.as_deref(), Some(task_chat_a.id.as_str()));
+
+    // Step C: TTKK2/render replies to TTKK1/studio (TTKK2 has no route to TTKK1 -> queued_hub_relay).
+    let chats_a_before = eng1.db.list_chats(&bot1.id, false).unwrap().len();
+    let r2 = spoke2_hub.handle_daemon_rpc(RpcRequest {
+        id: "sp2".into(),
+        method: "hub.mail_reply".into(),
+        params: json!({
+            "id": msg_on_spoke2.id,
+            "from": "bot:TTKK2/render",
+            "from_chat_id": chat_b.id,
+            "body": "Frame 42 rendered ok",
+            "nudge": true,
+        }),
+    });
+    assert!(r2.ok, "{:?}", r2.error);
+    let r2_v = r2.result.unwrap();
+    let outbox2_id = r2_v["mail"]["id"].as_str().unwrap().to_string();
+    assert_eq!(r2_v["delivery"]["status"].as_str(), Some("queued_hub_relay"));
+    assert_eq!(r2_v["mail"]["to_chat_id"].as_str(), Some(task_chat_a.id.as_str()));
+
+    spoke2_hub.flush_pending_wakes();
+    let outbox2_after = eng2.db.get_mail(&outbox2_id).unwrap().unwrap();
+    assert_eq!(outbox2_after.wake_state.as_deref(), Some("pending"));
+    assert_eq!(outbox2_after.wake_attempts, 0);
+
+    // Step D: central_hub syncs TTKK2, relays reply to TTKK1, pushes directly into pane_a!
+    central_hub.sync_remote_host("TTKK2").unwrap();
+    let deadline_d = Instant::now() + Duration::from_secs(3);
+    let mut pushed_to_a = false;
+    while Instant::now() < deadline_d {
+        let cmds = bridge.take_cmds();
+        if cmds
+            .iter()
+            .any(|c| matches!(c, UiCommandOp::SendToPane { pane_id, .. } if *pane_id == pane_a))
+        {
+            pushed_to_a = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(pushed_to_a, "expected central_hub to push TTKK2's reply straight into TTKK1 pane_a");
+    let outbox2_relayed = eng2.db.get_mail(&outbox2_id).unwrap().unwrap();
+    assert_eq!(outbox2_relayed.delivery_id.as_deref(), Some("relay:TTKK1"));
+    assert_eq!(eng1.db.list_chats(&bot1.id, false).unwrap().len(), chats_a_before);
+
+    let reply_on_spoke1 = eng1
+        .db
+        .list_pending_wakes(Some("bot:TTKK1/studio"), None, 5, 10)
+        .unwrap();
+    let _ = reply_on_spoke1;
+    let found_reply = eng1
+        .db
+        .check_inbox("bot:TTKK1/studio", &["reply".into()], None, 10)
+        .unwrap();
+    // Delivered reply is already acked on push, so verify via raw SQLite query.
+    let conn = rusqlite::Connection::open(p_spoke1.db_path()).unwrap();
+    let (to_cid, from_cid): (Option<String>, Option<String>) = conn
+        .query_row(
+            "SELECT to_chat_id, from_chat_id FROM mail_messages WHERE to_addr = 'bot:TTKK1/studio' AND msg_type = 'reply' ORDER BY created_at DESC LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(to_cid.as_deref(), Some(task_chat_a.id.as_str()));
+    assert_eq!(from_cid.as_deref(), Some(chat_b.id.as_str()));
+    let _ = found_reply;
+
+    drop(spoke1_hub);
+    drop(spoke2_hub);
+    drop(central_hub);
+    let _ = std::fs::remove_dir_all(&p_spoke1.root);
+    let _ = std::fs::remove_dir_all(&p_spoke2.root);
+    let _ = std::fs::remove_dir_all(&p_hub.root);
 }

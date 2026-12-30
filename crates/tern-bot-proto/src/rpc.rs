@@ -69,6 +69,18 @@ pub enum UiCommandOp {
         #[serde(default)]
         tab_title: Option<String>,
     },
+    PromoteHeadlessPane {
+        host: String,
+        bot_slug: String,
+        chat_id: String,
+        source_pane_id: u64,
+        source_session_name: String,
+        target_session_name: String,
+        #[serde(default)]
+        focus: bool,
+        #[serde(default)]
+        tab_title: Option<String>,
+    },
     SpawnWorkerPane {
         host: String,
         session_name: String,
@@ -271,6 +283,8 @@ pub enum BridgeToHub {
     BotAutoCreate {
         bot_ref: String,
         name: String,
+        #[serde(default)]
+        description: Option<String>,
         trigger_kind: String,
         #[serde(default)]
         trigger_spec: Value,
@@ -284,6 +298,8 @@ pub enum BridgeToHub {
         bot_ref: String,
         automation_id: String,
         name: String,
+        #[serde(default)]
+        description: Option<String>,
         trigger_kind: String,
         #[serde(default)]
         trigger_spec: Value,

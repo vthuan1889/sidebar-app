@@ -420,6 +420,8 @@ pub struct RunSummary {
 pub struct MailMessageSummary {
     pub id: String,
     pub from_addr: String,
+    #[serde(default)]
+    pub from_chat_id: Option<String>,
     pub to_addr: String,
     #[serde(default)]
     pub to_chat_id: Option<String>,
@@ -479,6 +481,8 @@ pub struct AutomationSummary {
     #[serde(default)]
     pub bot_name: String,
     pub name: String,
+    #[serde(default)]
+    pub description: String,
     #[serde(default)]
     pub enabled: bool,
     pub trigger_kind: String,

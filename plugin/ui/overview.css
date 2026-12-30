@@ -4,6 +4,7 @@
 @scope (.plugin-mount[data-plugin="sidebar-app"][data-ui="overview"], .plugin-mount[data-plugin="sidebar-app"][data-ui="popout"]) {
 
 .ov-shell {
+	position: relative;
 	display: flex;
 	flex-direction: column;
 	width: min(1480px, calc(100vw - 44px));
@@ -1529,6 +1530,344 @@
 	align-items: center;
 	gap: 6px;
 	margin-top: 2px;
+}
+
+/* ---------- Compact Automations Rows & Prompt Viewer Modal */
+.ov-auto-bar {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+	flex-wrap: wrap;
+	padding: 2px 0 4px;
+	border-bottom: 1px solid var(--l1);
+}
+
+.ov-auto-bar-l {
+	display: flex;
+	align-items: center;
+	flex-wrap: wrap;
+	gap: 5px;
+	min-width: 0;
+	flex: 1 1 auto;
+}
+
+.ov-auto-bar-r {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	flex: none;
+}
+
+.ov-bar-sep {
+	width: 1px;
+	height: 16px;
+	background: var(--l2);
+	margin: 0 3px;
+	flex: none;
+}
+
+.ov-auto-sec-h {
+	font-size: 10px;
+	font-weight: 600;
+	letter-spacing: 0.06em;
+	color: var(--t3);
+	padding: 6px 2px 0;
+}
+
+.ov-auto-list {
+	display: flex;
+	flex-direction: column;
+	gap: 5px;
+}
+
+.ov-chip.bad {
+	color: var(--bad-ink, #e05252);
+	background: var(--bad-tint, var(--fill-2));
+}
+
+.ov-chip.bad.on {
+	background: var(--bad-tint, var(--fill-3));
+	color: var(--bad-ink, #e05252);
+	box-shadow: inset 0 0 0 1px var(--bad-border, var(--bad-ink, #e05252));
+}
+
+.ov-arow {
+	display: flex;
+	align-items: center;
+	gap: 10px;
+	padding: 8px 10px;
+	border-radius: 8px;
+	background: var(--fill-1);
+	box-shadow: inset 0 0 0 1px var(--l2);
+	border-left: 3px solid transparent;
+	transition: background-color 0.12s var(--ease, ease-out);
+}
+
+.ov-arow:hover {
+	background: var(--fill-2);
+}
+
+.ov-arow.ok {
+	border-left-color: var(--ok-ink, #3fb950);
+}
+
+.ov-arow.run {
+	border-left-color: var(--accent-ink, #3b82f6);
+}
+
+.ov-arow.err {
+	border-left-color: var(--bad-ink, #e05252);
+	background: color-mix(in srgb, var(--bad-tint, transparent) 55%, var(--fill-1));
+}
+
+.ov-arow.off {
+	opacity: 0.62;
+	border-left-color: var(--l3);
+}
+
+.ov-arow.active {
+	box-shadow: inset 0 0 0 1px var(--accent-ring, var(--accent-ink));
+	background: var(--row-cur, var(--fill-2));
+}
+
+.ov-arow-dot {
+	width: 7px;
+	height: 7px;
+	border-radius: 999px;
+	flex: none;
+	background: var(--t4);
+}
+
+.ov-arow-dot.err {
+	background: var(--bad-ink, #e05252);
+}
+
+.ov-arow-main {
+	flex: 1 1 auto;
+	min-width: 0;
+	display: flex;
+	flex-direction: column;
+	gap: 3px;
+}
+
+.ov-arow-top {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	min-width: 0;
+	overflow: hidden;
+}
+
+.ov-arow-nm {
+	flex: 0 1 auto;
+	min-width: 0;
+	max-width: 46%;
+	font-size: 12.5px;
+	font-weight: 600;
+	color: var(--t1);
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.ov-arow-bot {
+	flex: none;
+	height: 18px;
+	padding: 0 6px;
+	border-radius: 4px;
+	display: inline-flex;
+	align-items: center;
+	font-size: 10.5px;
+	background: var(--fill-3);
+	color: var(--t2);
+	white-space: nowrap;
+}
+
+.ov-arow-sched {
+	flex: none;
+	height: 18px;
+	padding: 0 6px;
+	border-radius: 999px;
+	display: inline-flex;
+	align-items: center;
+	gap: 4px;
+	font-size: 10.5px;
+	font-weight: 500;
+	background: var(--fill-2);
+	color: var(--t2);
+	white-space: nowrap;
+}
+
+.ov-arow-stat {
+	flex: none;
+	font-size: 11px;
+	color: var(--t3);
+	white-space: nowrap;
+}
+
+.ov-arow-stat.off {
+	color: var(--t4);
+}
+
+.ov-arow-desc {
+	font-size: 11.5px;
+	line-height: 1.35;
+	color: var(--t2);
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.ov-arow-desc.muted {
+	color: var(--t4);
+	font-style: italic;
+}
+
+.ov-arow-acts {
+	flex: none;
+	display: flex;
+	align-items: center;
+	gap: 4px;
+}
+
+.ov-ibtn-sm.prompt {
+	color: var(--t2);
+}
+
+.ov-ibtn-sm.prompt:hover,
+.ov-ibtn-sm.prompt.on {
+	background: var(--accent-tint, var(--fill-3));
+	color: var(--accent-ink);
+}
+
+.ov-prompt-backdrop {
+	position: absolute;
+	inset: 0;
+	z-index: 40;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	background: var(--modal-dim, rgb(0 0 0 / 42%));
+}
+
+.ov-prompt-dialog {
+	width: min(680px, calc(100% - 48px));
+	max-height: min(560px, calc(100% - 48px));
+	display: flex;
+	flex-direction: column;
+	gap: 10px;
+	padding: 14px 16px;
+	border-radius: 12px;
+	background: var(--bg-6, var(--bg-3));
+	box-shadow: 0 18px 48px rgb(0 0 0 / 48%), inset 0 0 0 1px var(--l3);
+	overflow: hidden;
+}
+
+.ov-prompt-head {
+	flex: none;
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+}
+
+.ov-prompt-head .ov-head-l {
+	flex: 1 1 auto;
+	min-width: 0;
+}
+
+.ov-prompt-title {
+	font-size: 13.5px;
+	font-weight: 600;
+	color: var(--t1);
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.ov-prompt-desc {
+	flex: none;
+	font-size: 12px;
+	line-height: 1.45;
+	color: var(--t2);
+}
+
+.ov-prompt-meta {
+	flex: none;
+	display: flex;
+	align-items: center;
+	flex-wrap: wrap;
+	gap: 6px;
+}
+
+.ov-prompt-err,
+.ov-prompt-note {
+	flex: none;
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	padding: 7px 10px;
+	border-radius: 7px;
+	font-size: 11.5px;
+	line-height: 1.4;
+	overflow-wrap: anywhere;
+}
+
+.ov-prompt-err {
+	background: var(--bad-tint, var(--fill-2));
+	color: var(--bad-ink, #e05252);
+	box-shadow: inset 0 0 0 1px var(--bad-border, var(--l2));
+}
+
+.ov-prompt-note {
+	background: var(--fill-2);
+	color: var(--t2);
+	box-shadow: inset 0 0 0 1px var(--l1);
+}
+
+.ov-prompt-box {
+	flex: 1 1 auto;
+	min-height: 0;
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+}
+
+.ov-prompt-box-h {
+	flex: none;
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+}
+
+.ov-prompt-pre {
+	flex: 1 1 auto;
+	min-height: 72px;
+	max-height: 320px;
+	overflow-y: auto;
+	scrollbar-width: thin;
+	padding: 10px 12px;
+	border-radius: 8px;
+	background: var(--fill-2);
+	box-shadow: inset 0 0 0 1px var(--l2);
+	font-size: 12px;
+	line-height: 1.5;
+	color: var(--t1);
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
+	word-break: break-word;
+	user-select: text;
+}
+
+.ov-prompt-foot {
+	flex: none;
+	display: flex;
+	align-items: center;
+	justify-content: flex-end;
+	gap: 6px;
+	padding-top: 2px;
 }
 
 }

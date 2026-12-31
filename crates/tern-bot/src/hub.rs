@@ -148,6 +148,12 @@ fn cache_key(host_name: &str) -> String {
     host_name.trim().to_ascii_lowercase()
 }
 
+struct BridgeSubscriber {
+    id: u64,
+    tx: mpsc::Sender<HubToBridge>,
+    can_execute_ui: bool,
+}
+
 pub struct Hub {
     pub engine: Arc<LocalEngine>,
     fleet: RwLock<FleetSnapshot>,
@@ -155,7 +161,8 @@ pub struct Hub {
     remote_cache: RwLock<HashMap<String, RemoteHostCache>>,
     syncing_hosts: Mutex<HashSet<String>>,
     pending_ui: Mutex<HashMap<String, mpsc::Sender<UiCommandAck>>>,
-    subscribers: Mutex<Vec<mpsc::Sender<HubToBridge>>>,
+    subscribers: Mutex<Vec<BridgeSubscriber>>,
+    next_subscriber_id: AtomicU64,
     sync_seq: AtomicU64,
     catalog_cache: RwLock<Vec<AgentCatalogEntry>>,
     mail_notify: Arc<(Mutex<u64>, Condvar)>,
@@ -204,6 +211,7 @@ impl Hub {
             syncing_hosts: Mutex::new(HashSet::new()),
             pending_ui: Mutex::new(HashMap::new()),
             subscribers: Mutex::new(Vec::new()),
+            next_subscriber_id: AtomicU64::new(1),
             sync_seq: AtomicU64::new(0),
             catalog_cache: RwLock::new(crate::catalog::fallback_agent_catalog()),
             mail_notify: Arc::new((Mutex::new(0), Condvar::new())),
@@ -218,19 +226,49 @@ impl Hub {
         }
     }
 
-    pub fn add_subscriber(&self) -> mpsc::Receiver<HubToBridge> {
+    pub fn register_subscriber(&self, can_execute_ui: bool) -> (u64, mpsc::Receiver<HubToBridge>) {
+        let id = self.next_subscriber_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel();
-        self.subscribers.lock().unwrap().push(tx);
-        rx
+        self.subscribers.lock().unwrap().push(BridgeSubscriber {
+            id,
+            tx,
+            can_execute_ui,
+        });
+        (id, rx)
+    }
+
+    pub fn remove_subscriber(&self, id: u64) {
+        self.subscribers.lock().unwrap().retain(|sub| sub.id != id);
+    }
+
+    pub fn promote_subscriber_ui(&self, id: u64) {
+        let mut guard = self.subscribers.lock().unwrap();
+        if let Some(sub) = guard.iter_mut().find(|sub| sub.id == id) {
+            sub.can_execute_ui = true;
+        }
+    }
+
+    pub fn add_subscriber(&self) -> mpsc::Receiver<HubToBridge> {
+        self.register_subscriber(true).1
+    }
+
+    pub fn add_observer_subscriber(&self) -> mpsc::Receiver<HubToBridge> {
+        self.register_subscriber(false).1
     }
 
     pub fn broadcast(&self, msg: HubToBridge) {
+        let ui_only = matches!(msg, HubToBridge::UiCommand(_));
         let mut guard = self.subscribers.lock().unwrap();
-        guard.retain(|tx| tx.send(msg.clone()).is_ok());
+        guard.retain(|sub| {
+            if ui_only && !sub.can_execute_ui {
+                return true;
+            }
+            sub.tx.send(msg.clone()).is_ok()
+        });
     }
 
     pub fn broadcast_snapshot(&self) {
-        if !self.has_bridge_subscriber() {
+        if !self.has_any_subscriber() {
             return;
         }
         let snap = self.build_bots_snapshot_for_bridge();
@@ -310,8 +348,18 @@ impl Hub {
         }
     }
 
-    pub fn has_bridge_subscriber(&self) -> bool {
+    pub fn has_any_subscriber(&self) -> bool {
         !self.subscribers.lock().unwrap().is_empty()
+    }
+
+    /// Returns true only when a UI-capable Tern window bridge is attached.
+    /// Read-only snapshot observers (such as Virtual Office) do not count.
+    pub fn has_bridge_subscriber(&self) -> bool {
+        self.subscribers
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|sub| sub.can_execute_ui)
     }
 
     pub fn refresh_catalog_async(self: &Arc<Self>) {
@@ -1354,14 +1402,15 @@ impl Hub {
                 Err(err) => {
                     headless_err = Some(err);
                     if effective_mode == WakeMode::Headless || !self.has_bridge_subscriber() {
+                        let has_bridge = self.has_bridge_subscriber();
                         return WakeDeliveryReceipt {
-                            status: if self.has_bridge_subscriber() {
+                            status: if has_bridge {
                                 "headless_failed"
                             } else {
                                 "queued_no_bridge"
                             }
                             .into(),
-                            mode: Some("headless".into()),
+                            mode: Some(if has_bridge { "headless" } else { "queued" }.into()),
                             thread_key: Some(thread_key),
                             chat_id: Some(chat.id.clone()),
                             pane_id: None,

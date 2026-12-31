@@ -2714,3 +2714,151 @@ fn spoke_ttkk1_and_spoke_ttkk2_communicate_and_reply_to_exact_chat_via_hub_relay
     let _ = std::fs::remove_dir_all(&p_spoke2.root);
     let _ = std::fs::remove_dir_all(&p_hub.root);
 }
+
+#[test]
+fn observer_subscriber_does_not_masquerade_as_window_bridge() {
+    let paths = temp_paths("obs_no_ui");
+    let eng = Arc::new(LocalEngine::open(paths.clone()).unwrap());
+    eng.set_local_host_name("devmain");
+    create_bot(&eng, "devmain", "studio-hub", "Studio Hub", BotRole::WorkerBot);
+    create_bot(&eng, "devmain", "core-config", "Core Config", BotRole::WorkerBot);
+    let studio = eng.db.get_bot_by_slug("studio-hub").unwrap().unwrap();
+    let studio_chat = eng
+        .db
+        .create_thread_chat(
+            &studio.id,
+            "thread",
+            "Studio Hard Cutover",
+            "agy",
+            Some("bot:studio-hub".into()),
+            Some("tailscale-acl-baseline-20261231"),
+            None,
+        )
+        .unwrap();
+    let pane_id = 4_925_812_246_577_200u64;
+    eng.db
+        .update_chat_pane(&studio_chat.id, Some("bot:studio-hub"), Some(pane_id), Some("open"))
+        .unwrap();
+
+    let spawn_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let sh_bg = Arc::clone(&spawn_hits);
+    eng.set_headless_spawner(Some(Arc::new(move |_s, _c, _t| {
+        sh_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(5555)
+    })));
+    let hub = Arc::new(Hub::new(Arc::clone(&eng)));
+
+    let obs_rx = hub.add_observer_subscriber();
+    assert!(hub.has_any_subscriber());
+    assert!(!hub.has_bridge_subscriber());
+
+    hub.broadcast_snapshot();
+    match obs_rx.recv_timeout(Duration::from_secs(1)) {
+        Ok(HubToBridge::BotsSnapshot { .. }) => {}
+        other => panic!("expected BotsSnapshot for observer, got {other:?}"),
+    }
+
+    let ui_err = hub
+        .execute_ui_command(
+            UiCommandOp::ClosePane { pane_id },
+            Duration::from_secs(1),
+        )
+        .unwrap_err();
+    assert!(
+        ui_err.starts_with("no_window_bridge"),
+        "expected no_window_bridge, got {ui_err}"
+    );
+    assert!(
+        obs_rx.try_recv().is_err(),
+        "observer must not receive UiCommand messages"
+    );
+
+    let orig_mail = eng
+        .db
+        .send_mail(tern_bot::db::mail::NewMailInput {
+            from_addr: "bot:devmain/studio-hub".into(),
+            from_chat_id: Some(studio_chat.id.clone()),
+            to_addr: "bot:devmain/core-config".into(),
+            to_chat_id: None,
+            run_id: None,
+            dispatch_id: None,
+            item_id: None,
+            msg_type: "note".into(),
+            subject: "Tailscale ACL baseline".into(),
+            body: "Handover".into(),
+            payload_json: None,
+            reply_to_id: None,
+            thread_key: Some("tailscale-acl-baseline-20261231".into()),
+            wake_state: None,
+            wake_mode: None,
+        })
+        .unwrap();
+
+    for mode in ["auto", "headless"] {
+        let t0 = Instant::now();
+        let resp = hub.handle_daemon_rpc(RpcRequest {
+            id: format!("rep_{mode}"),
+            method: "hub.mail_reply".into(),
+            params: json!({
+                "id": orig_mail.id,
+                "from": "bot:devmain/core-config",
+                "body": format!("Ack ({mode})"),
+                "nudge": true,
+                "wake_mode": mode,
+            }),
+        });
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "mail_reply ({mode}) took too long: {:?}",
+            t0.elapsed()
+        );
+        assert!(resp.ok, "mail_reply ({mode}) failed: {:?}", resp.error);
+        let val = resp.result.unwrap();
+        assert_eq!(
+            val["delivery"]["status"].as_str(),
+            Some("queued_no_bridge"),
+            "unexpected delivery status for {mode}: {val}"
+        );
+        assert_eq!(
+            val["delivery"]["mode"].as_str(),
+            Some("queued"),
+            "unexpected delivery mode for {mode}: {val}"
+        );
+        let reply_id = val["mail"]["id"].as_str().unwrap();
+        let stored = eng.db.get_mail(reply_id).unwrap().unwrap();
+        assert_eq!(stored.wake_state.as_deref(), Some("pending"));
+        assert_eq!(stored.wake_attempts, 0);
+    }
+
+    while let Ok(msg) = obs_rx.try_recv() {
+        assert!(
+            !matches!(msg, HubToBridge::UiCommand(_)),
+            "observer received unexpected UiCommand: {msg:?}"
+        );
+    }
+
+    let auto_r = eng.handle_rpc(RpcRequest {
+        id: "mk_auto".into(),
+        method: "auto.create".into(),
+        params: json!({
+            "slug": "core-config",
+            "name": "daily-fleet-config-check",
+            "trigger_kind": "once",
+            "trigger_spec": { "in": "1h" },
+            "target_chat_mode": "new",
+            "prompt": "Check fleet",
+        }),
+    });
+    assert!(auto_r.ok);
+    let auto: tern_bot_proto::AutomationSummary =
+        serde_json::from_value(auto_r.result.unwrap()["automation"].clone()).unwrap();
+    tern_bot::scheduler::execute_automation_now(&hub, &hub.scheduler_state, &auto).unwrap();
+    assert_eq!(
+        spawn_hits.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "new-chat automation with observer attached must run headless"
+    );
+
+    drop(hub);
+    let _ = std::fs::remove_dir_all(&paths.root);
+}

@@ -98,6 +98,7 @@ pub fn run_bridge_stdio(paths: &Paths) -> Result<(), String> {
     let hello = serde_json::to_string(&json!({
         "token": ep.token,
         "role": "bridge",
+        "can_execute_ui": true,
     }))
     .unwrap();
     writeln!(stream, "{hello}").map_err(|e| format!("bridge auth write failed: {e}"))?;

@@ -352,6 +352,7 @@ fn run_body(
                 thread_key: auto.linked_item_id.map(|id| format!("item:{id}")),
                 wake_state: None,
                 wake_mode: None,
+                urgency: tern_bot_proto::MailUrgency::Normal,
             })?;
             let _ = crate::headless::write_mail_file(
                 &hub.engine.paths.bot_home(&rec.slug),
@@ -384,6 +385,7 @@ fn run_body(
                 thread_key: auto.linked_item_id.map(|id| format!("item:{id}")),
                 wake_state: None,
                 wake_mode: None,
+                urgency: tern_bot_proto::MailUrgency::Normal,
             })?;
             let _ = crate::headless::write_mail_file(
                 &hub.engine.paths.bot_home(&rec.slug),
@@ -608,6 +610,7 @@ fn dispatch_automation_execution(
             body: initial_prompt,
             policy: WakePolicy::AutoOpen,
             wake_mode: WakeMode::Auto,
+            urgency: tern_bot_proto::MailUrgency::Normal,
             ack_on_push: true,
             hop_count: 0,
             timeout: Duration::from_secs(6),
@@ -651,6 +654,7 @@ fn dispatch_automation_execution(
         body: body.to_string(),
         policy: WakePolicy::AutoOpen,
         wake_mode: WakeMode::Auto,
+        urgency: tern_bot_proto::MailUrgency::Normal,
         ack_on_push: true,
         hop_count: 0,
         timeout: Duration::from_secs(6),
@@ -678,6 +682,7 @@ fn nudge_home_pane(hub: &Arc<Hub>, rec: &BotRecord, _new_chat: bool, _title: &st
         body: body.to_string(),
         policy: WakePolicy::NudgeIfOpen,
         wake_mode: crate::hub::WakeMode::NudgeIfOpen,
+        urgency: tern_bot_proto::MailUrgency::Normal,
         ack_on_push: true,
         hop_count: 0,
         timeout: Duration::from_secs(6),

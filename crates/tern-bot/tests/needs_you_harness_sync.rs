@@ -199,6 +199,7 @@ fn waiting_panes_do_not_change_bot_status_and_wake_always_queues() {
         body: "Please check when ready".into(),
         policy: WakePolicy::AutoOpen,
         wake_mode: WakeMode::Auto,
+        urgency: tern_bot_proto::MailUrgency::Normal,
         ack_on_push: false,
         hop_count: 0,
         timeout: Duration::from_secs(5),
@@ -273,8 +274,12 @@ fn omp_persistent_extension_is_opt_in_only() {
     match default_op {
         UiCommandOp::OpenBotChat { args, .. } => {
             assert!(
-                !args.iter().any(|a| a == "--extension"),
-                "default omp chat must not attach --extension, got {args:?}"
+                !args.iter().any(|a| a.contains("omp-persistent")),
+                "default omp chat must not attach omp-persistent extension, got {args:?}"
+            );
+            assert!(
+                args.iter().any(|a| a.contains("omp-mail-bridge")),
+                "default interactive omp chat should attach omp-mail-bridge, got {args:?}"
             );
         }
         other => panic!("expected OpenBotChat, got {other:?}"),

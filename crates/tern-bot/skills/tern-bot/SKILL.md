@@ -23,7 +23,12 @@ tern-bot host ls --json             # remote hosts (enabled, online, transport)
 
 ## Wake & Event-Driven Coordination
 
-- **Wake another bot immediately (default):** `tern-bot mail send --to bot:<host>/<slug> --from <me> [--item <id>|--thread <key>] [--wake-mode auto|gui|headless] --body-file - --json` — DB-backed wake queue (survives restarts/pane closes). Waking is **on by default** for `mail send`/`reply`/`ask` (`--nudge` is kept as a compatibility alias). Pass `--no-wake` only for passive FYI notes (stored with `delivery.status = "stored_passive_no_wake"` and piggybacked automatically on the recipient's next turn). Invalid targets, unknown local bots, and `mail reply` to `auto:*`/`group:*`/`item:*` fail closed at send time. Each `item:<id>`, `group:<id>`, and explicit `--thread <key>` gets its own isolated resumable chat (`provider_session_id`); closed bots default to `headless-first` (`--wake-mode gui` forces unfocused GUI open). Always check `delivery.status` in the JSON response.
+- **Mail urgency (4-tier mid-turn wake):**
+  - Blocker / voice or asset ready for active task / spec correction -> `--urgent` (alias `--wake-now`, `--urgency immediate`): wakes/steers immediately even while the recipient is `Working` (`omp` via direct local-daemon extension `deliverAs: "steer"`, `agy`/others via `try_ask` working-bypass; `waiting_input` dialogs are always protected).
+  - Routine update / new work -> default (`normal`): wakes idle/closed immediately, queues if busy.
+  - Thanks / acknowledgement / closing note -> `--no-wake` (`passive`): 0 extra tokens, piggybacked on next turn, prevents ping-pong loops.
+  - Emergency stop-work -> `--interrupt` (`interrupt`): interrupts current turn before delivering.
+  - Replies to `msg_type=question` and `worker_done` default to `immediate`; bot-to-bot `immediate` bursts (>=3 in 120s on one thread) auto-downgrade to `normal`.
 - **Avoid shell quoting corruption:** For multi-line Markdown, code blocks, quotes, or `$vars`, pass `--body-file -` (or `--text-file -` for `group post`) via stdin. Long/multi-line mails arrive as a 1-line ASCII pointer to `runtime/mail/<id>.md` — read full text with `tern-bot mail read <id>` and reply with `tern-bot mail reply <id> --body-file -` (`mail send` records the sender's chat session and `mail reply` automatically routes back to that exact session, inherits `thread_key`, and routes cross-host; pass `--to-chat <chat-id>` on `mail send` to target a specific chat).
 - **Wait without polling loops:** `tern-bot mail ask ... --timeout-ms 600000` and `tern-bot mail check --to <addr> --wait --timeout-ms 30000 --json` use in-daemon Condvar long-poll (1 TCP connection, ~20 ms wakeup, zero polling churn). **Never** write `while`/`sleep` polling loops around `mail check`.
 - **Group `@mention` handoffs:** `tern-bot group post` automatically wakes mentioned bots in their dedicated `group:<id>` thread (idle → push, busy → DB queue & coalesce, closed → headless-first with resume, `paused` → skipped) and auto-acks delivered mentions; capped at 4 bot-to-bot handoff hops. Only `@name` in a final reply when you need that member to act.
@@ -55,10 +60,10 @@ tern-bot auto add --bot <bot> --name '<name>' --in <duration> --item <id> --prom
 
 ```sh
 tern-bot mail check --to <bot|dispatch:id> --wait --timeout-ms 30000 --json  # event-driven Condvar long-poll
-tern-bot mail send --to <bot:<host>/<slug>|dispatch:id> --from <from> (--body '...' | --body-file -|<path>) [--subject '...'] [--item <id>|--thread <key>] [--to-chat <chat-id>] [--wake-mode auto|gui|headless] [--no-wake]
+tern-bot mail send --to <bot:<host>/<slug>|dispatch:id> --from <from> (--body '...' | --body-file -|<path>) [--subject '...'] [--item <id>|--thread <key>] [--to-chat <chat-id>] [--wake-mode auto|gui|headless] [--urgent|--interrupt|--no-wake|--urgency passive|normal|immediate|interrupt]
 tern-bot mail read <mail-id> [--host <host>] [--json]                        # read exact UTF-8 body of pointer mail
-tern-bot mail ask --to <bot> --question '...' [--options 'a,b'] [--thread <key>] [--no-wake] [--timeout-ms 600000]
-tern-bot mail reply <mail-id> (--body '...' | --body-file -|<path>) [--no-wake] [--wake-mode auto|gui|headless]
+tern-bot mail ask --to <bot> --question '...' [--options 'a,b'] [--thread <key>] [--urgent|--no-wake] [--timeout-ms 600000]
+tern-bot mail reply <mail-id> (--body '...' | --body-file -|<path>) [--urgent|--interrupt|--no-wake|--urgency passive|normal|immediate|interrupt] [--wake-mode auto|gui|headless]
 tern-bot mail done --dispatch-id <id> --body '...' [--outcome succeeded|failed] [--files '...']  # settles & wakes open orchestrator
 ```
 

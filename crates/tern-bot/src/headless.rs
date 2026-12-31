@@ -263,46 +263,74 @@ fn fit_ascii_bytes(s: &str, max_bytes: usize) -> String {
     out
 }
 
+fn wake_prefix_tag(urgency: tern_bot_proto::MailUrgency) -> &'static str {
+    match urgency {
+        tern_bot_proto::MailUrgency::Interrupt => "INTERRUPT Mail",
+        tern_bot_proto::MailUrgency::Immediate => "URGENT Mail",
+        tern_bot_proto::MailUrgency::Normal | tern_bot_proto::MailUrgency::Passive => "Mail",
+    }
+}
+
 fn fit_pointer_line(
     mail_id: &str,
     from_addr: &str,
     thread: &str,
     subj: &str,
     reply: &str,
+    urgency: tern_bot_proto::MailUrgency,
 ) -> String {
+    let tag = wake_prefix_tag(urgency);
+    let ack_cue = if urgency.wakes_when_working() && !reply.is_empty() {
+        " (--no-wake if ack only)"
+    } else {
+        ""
+    };
     let reply_part = if reply.is_empty() {
         String::new()
     } else {
         format!(" Reply: {reply}")
     };
+    let full_suffix_cue = format!(
+        "Read runtime/mail/{mail_id}.md (or: tern-bot mail read {mail_id}).{reply_part}{ack_cue}"
+    );
     let full_suffix = format!(
         "Read runtime/mail/{mail_id}.md (or: tern-bot mail read {mail_id}).{reply_part}"
     );
     let short_suffix = format!("Read runtime/mail/{mail_id}.md.{reply_part}");
 
-    // Tier 1: full line with subject.
+    // Tier 1: full line with subject and optional ack cue.
     if !subj.is_empty() {
+        let t1c = format!(
+            "[{tag} {mail_id} from {from_addr} | thread={thread} | s='{subj}'] {full_suffix_cue}"
+        );
+        if t1c.len() <= MAX_POINTER_BYTES {
+            return t1c;
+        }
         let t1 = format!(
-            "[Mail {mail_id} from {from_addr} | thread={thread} | s='{subj}'] {full_suffix}"
+            "[{tag} {mail_id} from {from_addr} | thread={thread} | s='{subj}'] {full_suffix}"
         );
         if t1.len() <= MAX_POINTER_BYTES {
             return t1;
         }
     }
     // Tier 2: drop subject.
-    let t2 = format!("[Mail {mail_id} from {from_addr} | thread={thread}] {full_suffix}");
+    let t2c = format!("[{tag} {mail_id} from {from_addr} | thread={thread}] {full_suffix_cue}");
+    if t2c.len() <= MAX_POINTER_BYTES {
+        return t2c;
+    }
+    let t2 = format!("[{tag} {mail_id} from {from_addr} | thread={thread}] {full_suffix}");
     if t2.len() <= MAX_POINTER_BYTES {
         return t2;
     }
     // Tier 3: drop redundant "(or: tern-bot mail read <id>)".
-    let t3 = format!("[Mail {mail_id} from {from_addr} | thread={thread}] {short_suffix}");
+    let t3 = format!("[{tag} {mail_id} from {from_addr} | thread={thread}] {short_suffix}");
     if t3.len() <= MAX_POINTER_BYTES {
         return t3;
     }
     // Tier 4: shorten thread then from in header while keeping full mail ID, file path, and reply cmd.
     let from_ascii = fit_ascii_bytes(from_addr, from_addr.len());
     let thread_ascii = fit_ascii_bytes(thread, thread.len());
-    let fixed_len = format!("[Mail {mail_id} from  | thread=] {short_suffix}").len();
+    let fixed_len = format!("[{tag} {mail_id} from  | thread=] {short_suffix}").len();
     if fixed_len <= MAX_POINTER_BYTES {
         let budget = MAX_POINTER_BYTES - fixed_len;
         let (f_keep, th_keep) = if from_ascii.len() <= budget {
@@ -312,15 +340,15 @@ fn fit_pointer_line(
         };
         let f_cut = fit_ascii_bytes(&from_ascii, f_keep);
         let th_cut = fit_ascii_bytes(&thread_ascii, th_keep);
-        let t4 = format!("[Mail {mail_id} from {f_cut} | thread={th_cut}] {short_suffix}");
+        let t4 = format!("[{tag} {mail_id} from {f_cut} | thread={th_cut}] {short_suffix}");
         if t4.len() <= MAX_POINTER_BYTES {
             return t4;
         }
     }
-    let min_fixed_len = format!("[Mail {mail_id} from ] {short_suffix}").len();
+    let min_fixed_len = format!("[{tag} {mail_id} from ] {short_suffix}").len();
     if min_fixed_len <= MAX_POINTER_BYTES {
         let f_cut = fit_ascii_bytes(&from_ascii, MAX_POINTER_BYTES - min_fixed_len);
-        let t4b = format!("[Mail {mail_id} from {f_cut}] {short_suffix}");
+        let t4b = format!("[{tag} {mail_id} from {f_cut}] {short_suffix}");
         if t4b.len() <= MAX_POINTER_BYTES {
             return t4b;
         }
@@ -342,6 +370,8 @@ pub fn format_wake_envelope(mails: &[MailMessageSummary], bot_ref: &str) -> Stri
     }
     if mails.len() == 1 {
         let m = &mails[0];
+        let urgency = m.parsed_urgency();
+        let tag = wake_prefix_tag(urgency);
         let thread = m.thread_key.as_deref().unwrap_or("home");
         let subj = sanitize_ascii_single_line(&m.subject, 28);
         let reply = mail_reply_hint(m, bot_ref);
@@ -353,16 +383,37 @@ pub fn format_wake_envelope(mails: &[MailMessageSummary], bot_ref: &str) -> Stri
             };
             let reply_part = if reply.is_empty() {
                 String::new()
+            } else if urgency.wakes_when_working() {
+                format!(" (Reply: {reply}; --no-wake if ack only)")
             } else {
                 format!(" (Reply: {reply})")
             };
             return format!(
-                "[Mail {} from {} | thread={thread}{subj_part}] {}{reply_part}",
+                "[{tag} {} from {} | thread={thread}{subj_part}] {}{reply_part}",
                 m.id, m.from_addr, m.body
             );
         }
-        return fit_pointer_line(&m.id, &m.from_addr, thread, &subj, &reply);
+        return fit_pointer_line(&m.id, &m.from_addr, thread, &subj, &reply, urgency);
     }
+
+    let max_urgency = if mails
+        .iter()
+        .any(|m| m.parsed_urgency() == tern_bot_proto::MailUrgency::Interrupt)
+    {
+        tern_bot_proto::MailUrgency::Interrupt
+    } else if mails
+        .iter()
+        .any(|m| m.parsed_urgency() == tern_bot_proto::MailUrgency::Immediate)
+    {
+        tern_bot_proto::MailUrgency::Immediate
+    } else {
+        tern_bot_proto::MailUrgency::Normal
+    };
+    let coal_tag = match max_urgency {
+        tern_bot_proto::MailUrgency::Interrupt => "INTERRUPT Coalesced",
+        tern_bot_proto::MailUrgency::Immediate => "URGENT Coalesced",
+        _ => "Coalesced",
+    };
 
     let all_single = mails
         .iter()
@@ -387,11 +438,13 @@ pub fn format_wake_envelope(mails: &[MailMessageSummary], bot_ref: &str) -> Stri
         let reply = mail_reply_hint(&mails[mails.len() - 1], bot_ref);
         let reply_part = if reply.is_empty() {
             String::new()
+        } else if max_urgency.wakes_when_working() {
+            format!(" (Reply: {reply}; --no-wake if ack only)")
         } else {
             format!(" (Reply: {reply})")
         };
         return format!(
-            "[Coalesced {} mails | thread={thread}] {}{reply_part}",
+            "[{coal_tag} {} mails | thread={thread}] {}{reply_part}",
             mails.len(),
             parts.join(" | ")
         );
@@ -406,7 +459,7 @@ pub fn format_wake_envelope(mails: &[MailMessageSummary], bot_ref: &str) -> Stri
     let suffix_more = if mails.len() > 3 { ",.." } else { "" };
     let first_id = &mails[0].id;
     let line = format!(
-        "[Coalesced {} mails | thread={thread} | ids={id_preview}{suffix_more}] Read runtime/mail/{first_id}.md (or: tern-bot mail read {first_id})",
+        "[{coal_tag} {} mails | thread={thread} | ids={id_preview}{suffix_more}] Read runtime/mail/{first_id}.md (or: tern-bot mail read {first_id})",
         mails.len()
     );
     if line.len() <= MAX_POINTER_BYTES {
@@ -418,6 +471,11 @@ pub fn format_wake_envelope(mails: &[MailMessageSummary], bot_ref: &str) -> Stri
         }
         cut
     }
+}
+
+/// Formats urgent (`immediate` / `interrupt`) wakes for mid-turn injection without passive notes.
+pub fn format_immediate_wake_envelope(mails: &[MailMessageSummary], bot_ref: &str) -> String {
+    format_wake_envelope(mails, bot_ref)
 }
 
 /// Appends a compact single-line ASCII-safe digest of unacked passive FYI notes
@@ -2218,6 +2276,7 @@ mod tests {
                 thread_key: Some("item:30".into()),
                 wake_state: Some("pending".into()),
                 wake_mode: Some("headless".into()),
+                urgency: tern_bot_proto::MailUrgency::Normal,
             })
             .unwrap();
 
@@ -2258,6 +2317,7 @@ mod tests {
                         thread_key: Some("item:30".into()),
                         wake_state: Some("pending".into()),
                         wake_mode: Some("headless".into()),
+                        urgency: tern_bot_proto::MailUrgency::Normal,
                     });
                 }
                 return Ok(HeadlessExecOutput {
@@ -2450,6 +2510,7 @@ mod tests {
             thread_key: Some("item:11".into()),
             wake_state: Some("pending".into()),
             wake_mode: Some("headless".into()),
+            urgency: tern_bot_proto::MailUrgency::Normal,
         });
 
         let bot_home_c = bot_home.clone();
@@ -2475,6 +2536,7 @@ mod tests {
                 thread_key: Some("item:11".into()),
                 wake_state: Some("pending".into()),
                 wake_mode: Some("headless".into()),
+                urgency: tern_bot_proto::MailUrgency::Normal,
             });
             Ok(HeadlessExecOutput {
                 status: 0,
@@ -2824,6 +2886,7 @@ mod tests {
                 thread_key: Some("ep01-khach-duong".into()),
                 wake_state: Some("pending".into()),
                 wake_mode: Some("headless".into()),
+                urgency: tern_bot_proto::MailUrgency::Normal,
             })
             .unwrap();
         let unrelated = eng
@@ -2844,6 +2907,7 @@ mod tests {
                 thread_key: Some("ep01-khach-duong".into()),
                 wake_state: Some("pending".into()),
                 wake_mode: Some("headless".into()),
+                urgency: tern_bot_proto::MailUrgency::Normal,
             })
             .unwrap();
 
@@ -2948,6 +3012,7 @@ mod tests {
                 thread_key: Some("item:2".into()),
                 wake_state: Some("pending".into()),
                 wake_mode: Some("headless".into()),
+                urgency: tern_bot_proto::MailUrgency::Normal,
             })
             .unwrap();
         let m_active = eng
@@ -2968,6 +3033,7 @@ mod tests {
                 thread_key: Some("item:1".into()),
                 wake_state: Some("pending".into()),
                 wake_mode: Some("headless".into()),
+                urgency: tern_bot_proto::MailUrgency::Normal,
             })
             .unwrap();
         let m_stale = eng
@@ -2988,6 +3054,7 @@ mod tests {
                 thread_key: Some("item:2".into()),
                 wake_state: Some("pending".into()),
                 wake_mode: Some("headless".into()),
+                urgency: tern_bot_proto::MailUrgency::Normal,
             })
             .unwrap();
         let m_null_chat = eng
@@ -3008,6 +3075,7 @@ mod tests {
                 thread_key: Some("home".into()),
                 wake_state: Some("pending".into()),
                 wake_mode: Some("headless".into()),
+                urgency: tern_bot_proto::MailUrgency::Normal,
             })
             .unwrap();
 

@@ -406,6 +406,7 @@ pub fn post_group_message_with_mode(
                         body,
                         policy: WakePolicy::AutoOpen,
                         wake_mode,
+                        urgency: tern_bot_proto::MailUrgency::Normal,
                         ack_on_push: true,
                         hop_count: next_depth,
                         timeout: Duration::from_secs(5),
@@ -491,6 +492,7 @@ pub fn handle_local_group_mention(hub: &Arc<Hub>, params: &Value) -> Result<Valu
         thread_key: Some(thread_key.clone()),
         wake_state: Some("pending".into()),
         wake_mode: Some(wake_mode.as_str().into()),
+        urgency: tern_bot_proto::MailUrgency::Normal,
     })?;
     let _ = write_mail_file(&hub.engine.paths.bot_home(&rec.slug), &mail);
     hub.notify_mail_change();
@@ -508,6 +510,7 @@ pub fn handle_local_group_mention(hub: &Arc<Hub>, params: &Value) -> Result<Valu
         body,
         policy: WakePolicy::AutoOpen,
         wake_mode,
+        urgency: tern_bot_proto::MailUrgency::Normal,
         ack_on_push: true,
         hop_count: next_depth as u32,
         timeout: Duration::from_secs(5),

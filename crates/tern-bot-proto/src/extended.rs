@@ -416,6 +416,59 @@ pub struct RunSummary {
     pub dispatches: Vec<DispatchSummary>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MailUrgency {
+    Passive,
+    #[default]
+    Normal,
+    Immediate,
+    Interrupt,
+}
+
+impl MailUrgency {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Passive => "passive",
+            Self::Normal => "normal",
+            Self::Immediate => "immediate",
+            Self::Interrupt => "interrupt",
+        }
+    }
+
+    pub fn from_str_strict(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "passive" => Ok(Self::Passive),
+            "normal" => Ok(Self::Normal),
+            "immediate" | "urgent" | "wake_now" | "now" | "steer" | "high" => Ok(Self::Immediate),
+            "interrupt" => Ok(Self::Interrupt),
+            other => Err(format!(
+                "invalid_params: unknown urgency '{other}' (expected passive|normal|immediate|interrupt)"
+            )),
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        Self::from_str_strict(s).unwrap_or(Self::Normal)
+    }
+
+    pub fn is_passive(self) -> bool {
+        matches!(self, Self::Passive)
+    }
+
+    pub fn wakes_when_working(self) -> bool {
+        matches!(self, Self::Immediate | Self::Interrupt)
+    }
+
+    pub fn interrupts_turn(self) -> bool {
+        matches!(self, Self::Interrupt)
+    }
+}
+
+fn default_mail_urgency() -> String {
+    "normal".into()
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct MailMessageSummary {
     pub id: String,
@@ -443,6 +496,8 @@ pub struct MailMessageSummary {
     pub wake_state: Option<String>,
     #[serde(default)]
     pub wake_mode: Option<String>,
+    #[serde(default = "default_mail_urgency")]
+    pub urgency: String,
     #[serde(default)]
     pub wake_attempts: u32,
     #[serde(default)]
@@ -453,6 +508,12 @@ pub struct MailMessageSummary {
     pub acked_at: Option<i64>,
     #[serde(default)]
     pub created_at: i64,
+}
+
+impl MailMessageSummary {
+    pub fn parsed_urgency(&self) -> MailUrgency {
+        MailUrgency::from_str_lossy(&self.urgency)
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

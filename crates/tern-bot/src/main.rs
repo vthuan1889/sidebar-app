@@ -544,6 +544,15 @@ enum MailCommands {
         /// Store passively without waking the target bot (piggybacked on its next turn)
         #[arg(long)]
         no_wake: bool,
+        /// Wake/steer the target bot immediately even while it is Working
+        #[arg(long, alias = "wake-now", conflicts_with = "no_wake")]
+        urgent: bool,
+        /// Interrupt the target bot's current turn before delivering this mail
+        #[arg(long, conflicts_with = "no_wake")]
+        interrupt: bool,
+        /// Mail urgency: passive | normal | immediate | interrupt
+        #[arg(long)]
+        urgency: Option<String>,
         /// Deprecated alias: waking bot targets is now the default
         #[arg(long, hide = true, conflicts_with = "no_wake")]
         nudge: bool,
@@ -575,6 +584,15 @@ enum MailCommands {
         /// Store passively without waking the target bot (piggybacked on its next turn)
         #[arg(long)]
         no_wake: bool,
+        /// Wake/steer the target bot immediately even while it is Working
+        #[arg(long, alias = "wake-now", conflicts_with = "no_wake")]
+        urgent: bool,
+        /// Interrupt the target bot's current turn before delivering this mail
+        #[arg(long, conflicts_with = "no_wake")]
+        interrupt: bool,
+        /// Mail urgency: passive | normal | immediate | interrupt
+        #[arg(long)]
+        urgency: Option<String>,
         /// Deprecated alias: waking bot targets is now the default
         #[arg(long, hide = true, conflicts_with = "no_wake")]
         nudge: bool,
@@ -604,6 +622,15 @@ enum MailCommands {
         /// Store passively without waking the target bot (piggybacked on its next turn)
         #[arg(long)]
         no_wake: bool,
+        /// Wake/steer the target bot immediately even while it is Working
+        #[arg(long, alias = "wake-now", conflicts_with = "no_wake")]
+        urgent: bool,
+        /// Interrupt the target bot's current turn before delivering this mail
+        #[arg(long, conflicts_with = "no_wake")]
+        interrupt: bool,
+        /// Mail urgency: passive | normal | immediate | interrupt
+        #[arg(long)]
+        urgency: Option<String>,
         /// Deprecated alias: waking bot targets is now the default
         #[arg(long, hide = true, conflicts_with = "no_wake")]
         nudge: bool,
@@ -2370,14 +2397,17 @@ fn run(cli: Cli) -> Result<(), String> {
                 item,
                 to_chat,
                 no_wake,
+                urgent,
+                interrupt,
+                urgency,
                 nudge: _,
                 wake_mode,
             } => {
                 let body_text = resolve_text_input(body, body_file, "--body", "--body-file")?;
                 let resolved_from = resolve_cli_from_addr(from, "owner");
                 let (from_chat_id, from_pane_id) = resolve_cli_from_chat_and_pane(&resolved_from);
-                let eff_nudge = !no_wake;
-                let eff_wake_mode = if no_wake {
+                let eff_nudge = !no_wake && urgency.as_deref().is_none_or(|u| !u.trim().eq_ignore_ascii_case("passive"));
+                let eff_wake_mode = if !eff_nudge {
                     "passive".to_string()
                 } else {
                     wake_mode
@@ -2394,6 +2424,9 @@ fn run(cli: Cli) -> Result<(), String> {
                     "thread_key": thread,
                     "item_id": item,
                     "no_wake": no_wake,
+                    "urgent": urgent,
+                    "interrupt": interrupt,
+                    "urgency": urgency,
                     "nudge": eff_nudge,
                     "wake_mode": eff_wake_mode,
                 });
@@ -2409,17 +2442,26 @@ fn run(cli: Cli) -> Result<(), String> {
                     out["delivery"] = dlv.clone();
                 }
                 print_val(&out, cli.json, || {
+                    let urg = out["mail"]["urgency"].as_str().unwrap_or("normal");
+                    let urg_tag = if urg != "normal" && !urg.is_empty() {
+                        format!(" [{urg}]")
+                    } else {
+                        String::new()
+                    };
                     let st = out
                         .get("delivery")
                         .and_then(|d| d.get("status"))
                         .and_then(Value::as_str);
                     if let Some(s) = st {
                         format!(
-                            "Mail {} -> {to} ({s})",
+                            "Mail {}{urg_tag} -> {to} ({s})",
                             out["mail"]["id"].as_str().unwrap_or("")
                         )
                     } else {
-                        format!("Mail {} -> {to}", out["mail"]["id"].as_str().unwrap_or(""))
+                        format!(
+                            "Mail {}{urg_tag} -> {to}",
+                            out["mail"]["id"].as_str().unwrap_or("")
+                        )
                     }
                 });
                 Ok(())
@@ -2446,6 +2488,9 @@ fn run(cli: Cli) -> Result<(), String> {
                 resume,
                 thread,
                 no_wake,
+                urgent,
+                interrupt,
+                urgency,
                 nudge: _,
                 wake_mode,
             } => {
@@ -2466,8 +2511,8 @@ fn run(cli: Cli) -> Result<(), String> {
                                 .collect()
                         })
                         .unwrap_or_default();
-                    let eff_nudge = !no_wake;
-                    let eff_wake_mode = if no_wake {
+                    let eff_nudge = !no_wake && urgency.as_deref().is_none_or(|u| !u.trim().eq_ignore_ascii_case("passive"));
+                    let eff_wake_mode = if !eff_nudge {
                         "passive".to_string()
                     } else {
                         wake_mode
@@ -2484,6 +2529,9 @@ fn run(cli: Cli) -> Result<(), String> {
                         "options": opt_vec,
                         "thread_key": thread,
                         "no_wake": no_wake,
+                        "urgent": urgent,
+                        "interrupt": interrupt,
+                        "urgency": urgency,
                         "nudge": eff_nudge,
                         "wake_mode": eff_wake_mode,
                     });
@@ -2646,6 +2694,9 @@ fn run(cli: Cli) -> Result<(), String> {
                 body_file,
                 from,
                 no_wake,
+                urgent,
+                interrupt,
+                urgency,
                 nudge: _,
                 wake_mode,
             } => {
@@ -2659,8 +2710,8 @@ fn run(cli: Cli) -> Result<(), String> {
                 } else {
                     (None, None)
                 };
-                let eff_nudge = !no_wake;
-                let eff_wake_mode = if no_wake {
+                let eff_nudge = !no_wake && urgency.as_deref().is_none_or(|u| !u.trim().eq_ignore_ascii_case("passive"));
+                let eff_wake_mode = if !eff_nudge {
                     "passive".to_string()
                 } else {
                     wake_mode
@@ -2673,6 +2724,9 @@ fn run(cli: Cli) -> Result<(), String> {
                     "from_pane_id": from_pane_id,
                     "from_was_default": from_was_default,
                     "no_wake": no_wake,
+                    "urgent": urgent,
+                    "interrupt": interrupt,
+                    "urgency": urgency,
                     "nudge": eff_nudge,
                     "wake_mode": eff_wake_mode,
                 });
@@ -2688,14 +2742,20 @@ fn run(cli: Cli) -> Result<(), String> {
                     out["delivery"] = dlv.clone();
                 }
                 print_val(&out, cli.json, || {
+                    let urg = out["mail"]["urgency"].as_str().unwrap_or("normal");
+                    let urg_tag = if urg != "normal" && !urg.is_empty() {
+                        format!(" [{urg}]")
+                    } else {
+                        String::new()
+                    };
                     let st = out
                         .get("delivery")
                         .and_then(|d| d.get("status"))
                         .and_then(Value::as_str);
                     if let Some(s) = st {
-                        format!("Replied to {id} ({s})")
+                        format!("Replied{urg_tag} to {id} ({s})")
                     } else {
-                        format!("Replied to {id}")
+                        format!("Replied{urg_tag} to {id}")
                     }
                 });
                 Ok(())

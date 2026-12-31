@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use rusqlite::{OptionalExtension, params};
-use tern_bot_proto::MailMessageSummary;
+use tern_bot_proto::{MailMessageSummary, MailUrgency};
 
 use crate::paths::now_unix_ms;
 
@@ -9,9 +9,9 @@ use super::Db;
 
 const MAIL_SELECT_COLS: &str = "id, from_addr, to_addr, to_chat_id, run_id, dispatch_id, item_id, \
     msg_type, subject, body, reply_to_id, thread_key, wake_state, wake_mode, wake_attempts, \
-    wake_error, delivery_id, acked_at, created_at, from_chat_id";
+    wake_error, delivery_id, acked_at, created_at, from_chat_id, urgency";
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct NewMailInput {
     pub from_addr: String,
     pub from_chat_id: Option<String>,
@@ -28,6 +28,7 @@ pub struct NewMailInput {
     pub thread_key: Option<String>,
     pub wake_state: Option<String>,
     pub wake_mode: Option<String>,
+    pub urgency: MailUrgency,
 }
 
 impl Db {
@@ -40,8 +41,8 @@ impl Db {
                 "INSERT INTO mail_messages (
                     id, from_addr, to_addr, to_chat_id, run_id, dispatch_id, item_id,
                     msg_type, subject, body, payload_json, reply_to_id,
-                    thread_key, wake_state, wake_mode, wake_attempts, created_at, from_chat_id
-                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,0,?16,?17)",
+                    thread_key, wake_state, wake_mode, wake_attempts, created_at, from_chat_id, urgency
+                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,0,?16,?17,?18)",
                 params![
                     id,
                     input.from_addr,
@@ -59,7 +60,8 @@ impl Db {
                     input.wake_state,
                     input.wake_mode,
                     now,
-                    input.from_chat_id
+                    input.from_chat_id,
+                    input.urgency.as_str()
                 ],
             )
             .map_err(|e| format!("insert mail failed: {e}"))?;
@@ -141,6 +143,116 @@ impl Db {
         )
         .map_err(|e| format!("set mail wake state failed: {e}"))?;
         Ok(())
+    }
+
+    /// Monotonic pending guard: only sets `wake_state = 'pending'` when the mail has not
+    /// already been claimed (`in_flight`), delivered, failed, or acked.
+    pub fn ensure_mail_pending_if_unclaimed(
+        &self,
+        mail_id: &str,
+        mode: Option<&str>,
+    ) -> Result<bool, String> {
+        let conn = self.conn();
+        let n = conn
+            .execute(
+                "UPDATE mail_messages
+                 SET wake_state = 'pending',
+                     wake_mode = COALESCE(?1, wake_mode),
+                     wake_error = NULL
+                 WHERE id = ?2
+                   AND acked_at IS NULL
+                   AND (wake_state IS NULL OR wake_state = 'pending')",
+                params![mode, mail_id],
+            )
+            .map_err(|e| format!("ensure mail pending if unclaimed failed: {e}"))?;
+        Ok(n > 0)
+    }
+
+    pub fn set_mail_urgency(&self, mail_id: &str, urgency: MailUrgency) -> Result<(), String> {
+        let conn = self.conn();
+        conn.execute(
+            "UPDATE mail_messages SET urgency = ?1 WHERE id = ?2",
+            params![urgency.as_str(), mail_id],
+        )
+        .map_err(|e| format!("set mail urgency failed: {e}"))?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn list_pending_immediate_wakes_for_chat(
+        &self,
+        to_addr: &str,
+        local_alias_addr: &str,
+        chat_id: &str,
+        chat_thread_key: Option<&str>,
+        is_home_chat: bool,
+        max_attempts: u32,
+        limit: usize,
+    ) -> Result<Vec<MailMessageSummary>, String> {
+        let conn = self.conn();
+        let sql = format!(
+            "SELECT {MAIL_SELECT_COLS} FROM mail_messages \
+             WHERE wake_state = 'pending' \
+               AND acked_at IS NULL \
+               AND wake_attempts < ?1 \
+               AND urgency IN ('immediate', 'interrupt') \
+               AND LOWER(to_addr) IN (LOWER(?2), LOWER(?3)) \
+               AND ( \
+                   to_chat_id = ?4 \
+                   OR ( \
+                       (to_chat_id IS NULL OR TRIM(to_chat_id) = '') \
+                       AND ( \
+                           (?5 IS NOT NULL AND COALESCE(thread_key, 'home') = ?5) \
+                           OR (?6 = 1 AND COALESCE(thread_key, 'home') = 'home') \
+                       ) \
+                   ) \
+               ) \
+             ORDER BY CASE urgency WHEN 'interrupt' THEN 0 ELSE 1 END, created_at ASC \
+             LIMIT ?7"
+        );
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| format!("prepare immediate wakes for chat failed: {e}"))?;
+        let rows = stmt
+            .query_map(
+                params![
+                    max_attempts as i64,
+                    to_addr,
+                    local_alias_addr,
+                    chat_id,
+                    chat_thread_key,
+                    if is_home_chat { 1i64 } else { 0i64 },
+                    limit.clamp(1, 50) as i64
+                ],
+                row_to_mail,
+            )
+            .map_err(|e| format!("query immediate wakes for chat failed: {e}"))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| format!("read immediate wake row failed: {e}"))?);
+        }
+        Ok(out)
+    }
+
+    pub fn count_recent_immediate_mails_in_thread(
+        &self,
+        thread_key: &str,
+        since_ms: i64,
+    ) -> Result<usize, String> {
+        let conn = self.conn();
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM mail_messages \
+                 WHERE urgency IN ('immediate', 'interrupt') \
+                   AND LOWER(from_addr) LIKE 'bot:%' \
+                   AND LOWER(to_addr) LIKE 'bot:%' \
+                   AND COALESCE(thread_key, 'home') = ?1 \
+                   AND created_at >= ?2",
+                params![thread_key, since_ms],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("count recent immediate mails failed: {e}"))?;
+        Ok(count.max(0) as usize)
     }
 
     pub fn list_pending_wakes(
@@ -714,6 +826,7 @@ impl Db {
             thread_key: reply_thread_key,
             wake_state: None,
             wake_mode: None,
+            urgency: MailUrgency::Normal,
         })
     }
 
@@ -890,6 +1003,7 @@ impl Db {
 
 fn row_to_mail(r: &rusqlite::Row<'_>) -> rusqlite::Result<MailMessageSummary> {
     let attempts_i: Option<i64> = r.get(14)?;
+    let urgency_s: Option<String> = r.get(20)?;
     Ok(MailMessageSummary {
         id: r.get(0)?,
         from_addr: r.get(1)?,
@@ -906,6 +1020,9 @@ fn row_to_mail(r: &rusqlite::Row<'_>) -> rusqlite::Result<MailMessageSummary> {
         thread_key: r.get(11)?,
         wake_state: r.get(12)?,
         wake_mode: r.get(13)?,
+        urgency: urgency_s
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "normal".into()),
         wake_attempts: attempts_i.unwrap_or(0).max(0) as u32,
         wake_error: r.get(15)?,
         delivery_id: r.get(16)?,

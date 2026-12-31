@@ -1230,18 +1230,54 @@ local function serve_bot_ui_command(cx: WindowCx, cmd: { [string]: any })
 			return
 		end
 		local sent = false
+		local ask_output: string? = nil
+		local ask_block_reason: string? = nil
 		if op.use_agent_ask == true then
-			sent = pcall(function()
-				cx.agents:ask(pid, text)
-			end)
+			local agents_any = cx.agents :: any
+			if type(agents_any.try_ask) == "function" then
+				local ok_ta, res_ta = pcall(function()
+					return cx.agents:try_ask(pid, text)
+				end)
+				if ok_ta and type(res_ta) == "table" then
+					local st = tostring(res_ta.status or "")
+					if st == "accepted" or st == "queued" then
+						ack_bot_ui(cmd_id, true, pid, nil, "ask:" .. st, nil)
+						return
+					elseif st == "exited" then
+						ack_bot_ui(cmd_id, false, pid, nil, nil, "agent_exited")
+						return
+					elseif st == "busy" then
+						if op.allow_when_working == true then
+							ack_bot_ui(cmd_id, false, pid, nil, nil, "agent_ask_busy")
+							return
+						end
+						ask_block_reason = "agent_ask_busy"
+					end
+				end
+			end
+			if not sent and ask_block_reason == nil then
+				sent = pcall(function()
+					cx.agents:ask(pid, text)
+				end)
+				if sent then
+					ask_output = "ask:ok"
+				end
+			end
 		end
-		if not sent then
+		if not sent and ask_block_reason == nil then
 			local flat = agy.trim_text(string.gsub(text, "[\r\n]+", " "))
 			sent = pcall(function()
 				cx:run(pid, flat .. "\r")
 			end)
 		end
-		ack_bot_ui(cmd_id, sent, pid, nil, nil, if sent then nil else "send failed")
+		ack_bot_ui(
+			cmd_id,
+			sent,
+			pid,
+			nil,
+			ask_output,
+			if sent then nil else (ask_block_reason or "send failed")
+		)
 	elseif kind == "read_pane" then
 		local pid = tonumber(op.pane_id)
 		if not pid then

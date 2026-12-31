@@ -103,6 +103,8 @@ pub enum UiCommandOp {
         text: String,
         #[serde(default)]
         use_agent_ask: bool,
+        #[serde(default)]
+        allow_when_working: bool,
     },
     ReadPane {
         pane_id: u64,

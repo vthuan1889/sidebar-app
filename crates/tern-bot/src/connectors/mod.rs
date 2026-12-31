@@ -94,6 +94,7 @@ pub fn handle_incoming_external_message(
         thread_key: Some(format!("ext:{source}:{external_user_id}").to_ascii_lowercase()),
         wake_state: None,
         wake_mode: None,
+        urgency: tern_bot_proto::MailUrgency::Normal,
     })?;
 
     hub.notify_mail_change();
@@ -115,6 +116,7 @@ pub fn handle_incoming_external_message(
             body: safe_body,
             policy: WakePolicy::NudgeIfOpen,
             wake_mode: crate::hub::WakeMode::NudgeIfOpen,
+            urgency: tern_bot_proto::MailUrgency::Normal,
             ack_on_push: true,
             hop_count: 0,
             timeout: Duration::from_secs(5),

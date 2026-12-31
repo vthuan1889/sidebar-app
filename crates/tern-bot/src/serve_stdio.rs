@@ -47,29 +47,43 @@ pub fn run_serve_stdio(engine: &LocalEngine) -> Result<(), String> {
                     let dv: Option<i64> = conn.query_row("PRAGMA data_version", [], |r| r.get(0)).ok();
                     let changed = dv.is_some() && dv != last_dv;
                     if changed {
-                        let has_pending: bool = conn
+                        let has_immediate: bool = conn
                             .query_row(
-                                "SELECT EXISTS(SELECT 1 FROM mail_messages WHERE wake_state = 'pending' AND acked_at IS NULL AND wake_attempts < ?1)",
+                                "SELECT EXISTS(SELECT 1 FROM mail_messages WHERE wake_state = 'pending' AND acked_at IS NULL AND wake_attempts < ?1 AND urgency IN ('immediate', 'interrupt'))",
                                 [crate::headless::MAX_WAKE_ATTEMPTS as i64],
                                 |r| r.get::<_, i64>(0),
                             )
                             .map(|v| v != 0)
                             .unwrap_or(false);
+                        let has_pending: bool = if has_immediate {
+                            true
+                        } else {
+                            conn.query_row(
+                                "SELECT EXISTS(SELECT 1 FROM mail_messages WHERE wake_state = 'pending' AND acked_at IS NULL AND wake_attempts < ?1)",
+                                [crate::headless::MAX_WAKE_ATTEMPTS as i64],
+                                |r| r.get::<_, i64>(0),
+                            )
+                            .map(|v| v != 0)
+                            .unwrap_or(false)
+                        };
                         last_dv = dv;
-                        if has_pending
-                            && last_emit.is_none_or(|t| t.elapsed() >= Duration::from_millis(1000))
-                        {
+                        let throttle = if has_immediate {
+                            Duration::from_millis(200)
+                        } else {
+                            Duration::from_millis(1000)
+                        };
+                        if has_pending && last_emit.is_none_or(|t| t.elapsed() >= throttle) {
                             if write_line(&out_bg, r#"{"event":"wake_pending"}"#).is_err() {
                                 break;
                             }
                             last_emit = Some(Instant::now());
                         }
                     }
-                    for _ in 0..5 {
+                    for _ in 0..2 {
                         if stop_bg.load(Ordering::Relaxed) {
                             break;
                         }
-                        std::thread::sleep(Duration::from_millis(150));
+                        std::thread::sleep(Duration::from_millis(100));
                     }
                 }
             })

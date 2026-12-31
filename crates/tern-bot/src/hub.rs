@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use tern_bot_proto::{
     AgentCatalogEntry, AutomationExecConfig, AutomationSummary, BotAgent, BotChatSummary,
     BotRunStatus, BotSummary, BotsSnapshot, BridgeToHub, FleetHost, FleetPane, FleetSnapshot,
-    HostBotStatus, HostTransportKind, HubToBridge, MailMessageSummary,
+    HostBotStatus, HostTransportKind, HubToBridge, MailMessageSummary, MailUrgency,
     RemoteInstallState, RpcRequest, RpcResponse, UiCommand, UiCommandAck, UiCommandOp,
     WakeDeliveryReceipt, WorkItemSummary,
 };
@@ -23,7 +23,8 @@ use crate::engine::{BotHomeFilesPayload, LocalEngine, OpenChatPrepared, WorkerSt
 use crate::groups::{handle_local_group_mention, post_group_message};
 use crate::headless::{
     MAX_WAKE_ATTEMPTS, STALE_IN_FLIGHT_MS, append_passive_fyi_digest, derive_thread_key,
-    format_wake_envelope, is_strict_isolated_thread, sanitize_thread_key, thread_chat_title,
+    format_immediate_wake_envelope, format_wake_envelope, is_strict_isolated_thread,
+    sanitize_thread_key, thread_chat_title,
 };
 use crate::paths::now_unix_ms;
 use crate::remote_install::{RemoteInstallCoordinator, spawn_provision_or_update};
@@ -106,6 +107,7 @@ pub struct WakeRequest {
     pub body: String,
     pub policy: WakePolicy,
     pub wake_mode: WakeMode,
+    pub urgency: MailUrgency,
     pub ack_on_push: bool,
     pub hop_count: u32,
     pub timeout: Duration,
@@ -134,6 +136,24 @@ struct FlushGuard<'a> {
 impl<'a> Drop for FlushGuard<'a> {
     fn drop(&mut self) {
         self.set.lock().unwrap().remove(&self.key);
+    }
+}
+
+struct OmpMailListenerGuard<'a> {
+    map: &'a Mutex<HashMap<(String, String), (usize, Instant)>>,
+    key: (String, String),
+}
+
+impl<'a> Drop for OmpMailListenerGuard<'a> {
+    fn drop(&mut self) {
+        let mut guard = self.map.lock().unwrap();
+        if let Some((count, _)) = guard.get_mut(&self.key) {
+            if *count <= 1 {
+                guard.remove(&self.key);
+            } else {
+                *count -= 1;
+            }
+        }
     }
 }
 
@@ -172,6 +192,7 @@ pub struct Hub {
     mail_notify: Arc<(Mutex<u64>, Condvar)>,
     dirty_wake_targets: Mutex<HashSet<(String, String)>>,
     flushing_threads: Mutex<HashSet<(String, String, String)>>,
+    active_omp_mail_listeners: Mutex<HashMap<(String, String), (usize, Instant)>>,
     last_persisted_chat_sessions: Mutex<HashMap<u64, String>>,
     last_persisted_remotes: Mutex<HashMap<String, RemoteHostPersistKey>>,
     last_broadcast_fp: Mutex<Option<u64>>,
@@ -234,6 +255,7 @@ impl Hub {
             mail_notify: Arc::new((Mutex::new(0), Condvar::new())),
             dirty_wake_targets: Mutex::new(HashSet::new()),
             flushing_threads: Mutex::new(HashSet::new()),
+            active_omp_mail_listeners: Mutex::new(HashMap::new()),
             last_persisted_chat_sessions: Mutex::new(HashMap::new()),
             last_persisted_remotes: Mutex::new(HashMap::new()),
             last_broadcast_fp: Mutex::new(None),
@@ -448,6 +470,17 @@ impl Hub {
 
     /// Types a turn into a bot chat's open pane, first naming SOUL.md/MEMORY.md/memory/ changes
     /// the local chat has not read yet.
+    pub fn has_fresh_omp_mail_listener(&self, bot_slug: &str, chat_id: &str) -> bool {
+        let key = (
+            bot_slug.trim().to_ascii_lowercase(),
+            chat_id.trim().to_ascii_lowercase(),
+        );
+        let guard = self.active_omp_mail_listeners.lock().unwrap();
+        guard
+            .get(&key)
+            .is_some_and(|(count, ts)| *count > 0 && ts.elapsed() < Duration::from_secs(35))
+    }
+
     pub fn push_bot_turn(
         &self,
         bot_slug: &str,
@@ -456,6 +489,20 @@ impl Hub {
         body: &str,
         is_local: bool,
         timeout: Duration,
+    ) -> Result<(), String> {
+        self.push_bot_turn_with_opts(bot_slug, chat_id, pane_id, body, is_local, timeout, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_bot_turn_with_opts(
+        &self,
+        bot_slug: &str,
+        chat_id: &str,
+        pane_id: u64,
+        body: &str,
+        is_local: bool,
+        timeout: Duration,
+        allow_when_working: bool,
     ) -> Result<(), String> {
         let text = if is_local {
             let home = self.engine.paths.bot_home(bot_slug);
@@ -471,6 +518,7 @@ impl Hub {
                 pane_id,
                 text,
                 use_agent_ask: true,
+                allow_when_working,
             },
             timeout,
         )
@@ -892,7 +940,7 @@ impl Hub {
             let _ = self
                 .engine
                 .db
-                .set_mail_wake_state(mid, "pending", Some(mode.as_str()), None);
+                .ensure_mail_pending_if_unclaimed(mid, Some(mode.as_str()));
         } else {
             let _ = self.route_rpc(
                 host,
@@ -901,6 +949,7 @@ impl Hub {
                     "mail_id": mid,
                     "state": "pending",
                     "mode": mode.as_str(),
+                    "only_if_unclaimed": true,
                 }),
             );
             self.dirty_wake_targets
@@ -1314,16 +1363,129 @@ impl Hub {
                         req.mail_id.as_deref(),
                         effective_mode,
                     );
-                    self.mark_bot_dirty_if_remote(&canonical_host, &req.bot_slug);
-                    return WakeDeliveryReceipt {
-                        status: "queued_busy".into(),
-                        mode: Some("queued".into()),
-                        thread_key: Some(thread_key),
-                        chat_id,
-                        pane_id: Some(pid),
-                        provider_session_id: provider_sid,
-                        error: None,
+                    if !req.urgency.wakes_when_working() {
+                        self.mark_bot_dirty_if_remote(&canonical_host, &req.bot_slug);
+                        return WakeDeliveryReceipt {
+                            status: "queued_busy".into(),
+                            mode: Some("queued".into()),
+                            thread_key: Some(thread_key),
+                            chat_id,
+                            pane_id: Some(pid),
+                            provider_session_id: provider_sid,
+                            error: None,
+                        };
+                    }
+                    self.notify_mail_change();
+                    let is_local = self.is_local_target(&canonical_host);
+                    if is_local
+                        && let Some(mid) = req.mail_id.as_deref()
+                        && let Some(cid) = chat_id.as_deref()
+                        && self.has_fresh_omp_mail_listener(&req.bot_slug, cid)
+                    {
+                        let deadline = Instant::now() + Duration::from_millis(400);
+                        while Instant::now() < deadline {
+                            if !self.is_pending_wake_mail(&canonical_host, mid, None)
+                                || self.is_wake_mail_acked(&canonical_host, mid)
+                            {
+                                return WakeDeliveryReceipt {
+                                    status: "pushed_direct_omp".into(),
+                                    mode: Some("omp_extension".into()),
+                                    thread_key: Some(thread_key),
+                                    chat_id,
+                                    pane_id: Some(pid),
+                                    provider_session_id: provider_sid,
+                                    error: None,
+                                };
+                            }
+                            std::thread::sleep(Duration::from_millis(25));
+                        }
+                    }
+                    if !self.has_bridge_subscriber() {
+                        self.mark_bot_dirty_if_remote(&canonical_host, &req.bot_slug);
+                        return WakeDeliveryReceipt {
+                            status: "queued_no_bridge".into(),
+                            mode: Some("queued".into()),
+                            thread_key: Some(thread_key),
+                            chat_id,
+                            pane_id: Some(pid),
+                            provider_session_id: provider_sid,
+                            error: None,
+                        };
+                    }
+                    let claimed_for_push = if needs_claim
+                        && let Some(mid) = req.mail_id.as_deref()
+                    {
+                        match self.claim_pending_wake_mail(&canonical_host, mid) {
+                            Ok(true) => true,
+                            Ok(false) => {
+                                return WakeDeliveryReceipt {
+                                    status: "already_in_flight".into(),
+                                    mode: Some("deduped".into()),
+                                    thread_key: Some(thread_key),
+                                    chat_id,
+                                    pane_id: Some(pid),
+                                    provider_session_id: provider_sid,
+                                    error: None,
+                                };
+                            }
+                            Err(_) => false,
+                        }
+                    } else {
+                        false
                     };
+                    if req.urgency.interrupts_turn() {
+                        let _ = self.execute_ui_command(
+                            UiCommandOp::InterruptPane { pane_id: pid },
+                            Duration::from_secs(3),
+                        );
+                        std::thread::sleep(Duration::from_millis(150));
+                    }
+                    let chat_ref = chat_id.as_deref().unwrap_or("");
+                    match self.push_bot_turn_with_opts(
+                        &req.bot_slug,
+                        chat_ref,
+                        pid,
+                        &wake_text,
+                        is_local,
+                        req.timeout,
+                        true,
+                    ) {
+                        Ok(()) => {
+                            self.mark_wake_delivered(
+                                &canonical_host,
+                                req.mail_id.as_deref(),
+                                pid,
+                                req.ack_on_push,
+                                chat_id.as_deref(),
+                            );
+                            return WakeDeliveryReceipt {
+                                status: "pushed_while_working".into(),
+                                mode: Some("pane_immediate".into()),
+                                thread_key: Some(thread_key),
+                                chat_id,
+                                pane_id: Some(pid),
+                                provider_session_id: provider_sid,
+                                error: None,
+                            };
+                        }
+                        Err(err) => {
+                            if claimed_for_push
+                                && let Some(mid) = req.mail_id.as_deref()
+                            {
+                                self.requeue_wake_mail(&canonical_host, mid, &err);
+                            }
+                            self.mark_bot_dirty_if_remote(&canonical_host, &req.bot_slug);
+                            return WakeDeliveryReceipt {
+                                status: "queued_busy_retry".into(),
+                                mode: Some("queued".into()),
+                                thread_key: Some(thread_key),
+                                chat_id,
+                                pane_id: Some(pid),
+                                provider_session_id: provider_sid,
+                                error: Some(err),
+                            };
+                        }
+                    }
                 }
                 LivePaneState::Waiting => {
                     self.ensure_mail_pending_in_db(
@@ -1442,10 +1604,14 @@ impl Hub {
                         };
                     }
                     if claimed_for_push {
-                        self.ensure_mail_pending_in_db(
+                        // This branch owns the `in_flight` claim from the failed Idle pane push
+                        // and intentionally releases it back to `pending` before headless fallback.
+                        self.mark_wake_state_in_db(
                             &canonical_host,
                             req.mail_id.as_deref(),
-                            effective_mode,
+                            "pending",
+                            Some(effective_mode.as_str()),
+                            None,
                         );
                     }
                 }
@@ -1454,6 +1620,74 @@ impl Hub {
             return WakeDeliveryReceipt {
                 status: "no_open_pane".into(),
                 mode: None,
+                thread_key: Some(thread_key),
+                chat_id,
+                pane_id: None,
+                provider_session_id: provider_sid,
+                error: None,
+            };
+        }
+
+        // Direct OMP listener protection (even when GUI bridge is detached / pane_id unbound):
+        // never spawn a duplicate headless `omp -p` over an actively listening interactive OMP chat,
+        // and never steal an immediate mail already claimed by `hub.mail_wait_immediate`.
+        if self.is_local_target(&canonical_host) && req.urgency.wakes_when_working() {
+            if let Some(mid) = req.mail_id.as_deref()
+                && (!self.is_pending_wake_mail(&canonical_host, mid, None)
+                    || self.is_wake_mail_acked(&canonical_host, mid))
+            {
+                return WakeDeliveryReceipt {
+                    status: "already_in_flight".into(),
+                    mode: Some("omp_extension".into()),
+                    thread_key: Some(thread_key),
+                    chat_id,
+                    pane_id: None,
+                    provider_session_id: provider_sid,
+                    error: None,
+                };
+            }
+            if let Some(cid) = chat_id.as_deref()
+                && self.has_fresh_omp_mail_listener(&req.bot_slug, cid)
+            {
+                self.notify_mail_change();
+                if let Some(mid) = req.mail_id.as_deref() {
+                    let deadline = Instant::now() + Duration::from_millis(400);
+                    while Instant::now() < deadline {
+                        if !self.is_pending_wake_mail(&canonical_host, mid, None)
+                            || self.is_wake_mail_acked(&canonical_host, mid)
+                        {
+                            return WakeDeliveryReceipt {
+                                status: "pushed_direct_omp".into(),
+                                mode: Some("omp_extension".into()),
+                                thread_key: Some(thread_key),
+                                chat_id,
+                                pane_id: None,
+                                provider_session_id: provider_sid,
+                                error: None,
+                            };
+                        }
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                }
+                return WakeDeliveryReceipt {
+                    status: "queued_busy_retry".into(),
+                    mode: Some("omp_extension".into()),
+                    thread_key: Some(thread_key),
+                    chat_id,
+                    pane_id: None,
+                    provider_session_id: provider_sid,
+                    error: None,
+                };
+            }
+        }
+        if self.is_local_target(&canonical_host)
+            && let Some(cid) = chat_id.as_deref()
+            && self.has_fresh_omp_mail_listener(&req.bot_slug, cid)
+        {
+            self.ensure_mail_pending_in_db(&canonical_host, req.mail_id.as_deref(), effective_mode);
+            return WakeDeliveryReceipt {
+                status: "queued_busy".into(),
+                mode: Some("omp_extension".into()),
                 thread_key: Some(thread_key),
                 chat_id,
                 pane_id: None,
@@ -1784,6 +2018,7 @@ impl Hub {
                             "reply_to_id": m.reply_to_id,
                             "thread_key": m.thread_key,
                             "item_id": m.item_id,
+                            "urgency": m.parsed_urgency().as_str(),
                             "wake_state": if relay_only { Value::Null } else { json!("pending") },
                             "wake_mode": if relay_only {
                                 Value::Null
@@ -1891,6 +2126,7 @@ impl Hub {
                                     "reply_to_id": m.reply_to_id,
                                     "thread_key": m.thread_key,
                                     "item_id": m.item_id,
+                                    "urgency": m.parsed_urgency().as_str(),
                                     "wake_state": if relay_only { Value::Null } else { json!("pending") },
                                     "wake_mode": if relay_only {
                                         Value::Null
@@ -2015,9 +2251,113 @@ impl Hub {
             let is_local = self.is_local_target(&host);
 
             match live_pane {
-                Some((_, LivePaneState::Working | LivePaneState::Waiting)) => {
-                    // Keep pending in SQLite until this thread's pane turns Idle or closes.
+                Some((_, LivePaneState::Waiting)) => {
+                    // NEVER hijack waiting_input dialogs regardless of urgency.
                     continue;
+                }
+                Some((pid, LivePaneState::Working)) => {
+                    let urgent: Vec<MailMessageSummary> = mails
+                        .iter()
+                        .filter(|m| m.parsed_urgency().wakes_when_working())
+                        .cloned()
+                        .collect();
+                    if urgent.is_empty() {
+                        continue;
+                    }
+                    let chat_ref = chat_opt.as_ref().map(|c| c.id.as_str()).unwrap_or("");
+                    if is_local
+                        && !chat_ref.is_empty()
+                        && self.has_fresh_omp_mail_listener(&bot_slug, chat_ref)
+                    {
+                        self.notify_mail_change();
+                        continue;
+                    }
+                    if !self.has_bridge_subscriber() {
+                        continue;
+                    }
+                    let urgent_ids: Vec<String> = urgent.iter().map(|m| m.id.clone()).collect();
+                    let claimed = if is_local {
+                        self.engine
+                            .db
+                            .claim_pending_wakes(&urgent_ids)
+                            .unwrap_or_default()
+                    } else {
+                        self.route_rpc(&host, "mail.claim_wakes", json!({ "mail_ids": urgent_ids }))
+                            .ok()
+                            .and_then(|v| {
+                                serde_json::from_value::<Vec<MailMessageSummary>>(
+                                    v.get("messages")?.clone(),
+                                )
+                                .ok()
+                            })
+                            .unwrap_or_default()
+                    };
+                    if claimed.is_empty() {
+                        continue;
+                    }
+                    if claimed.iter().any(|m| m.parsed_urgency().interrupts_turn()) {
+                        let _ = self.execute_ui_command(
+                            UiCommandOp::InterruptPane { pane_id: pid },
+                            Duration::from_secs(3),
+                        );
+                        std::thread::sleep(Duration::from_millis(150));
+                    }
+                    let claimed_ids: Vec<String> = claimed.iter().map(|m| m.id.clone()).collect();
+                    let body = format_immediate_wake_envelope(&claimed, &bot_ref);
+                    let ack = claimed.iter().all(|m| m.msg_type != "worker_done");
+                    if self
+                        .push_bot_turn_with_opts(
+                            &bot_slug,
+                            chat_ref,
+                            pid,
+                            &body,
+                            is_local,
+                            Duration::from_secs(6),
+                            true,
+                        )
+                        .is_ok()
+                    {
+                        let tag = format!("pane:{pid}");
+                        if is_local {
+                            let _ = self
+                                .engine
+                                .db
+                                .mark_wakes_delivered(&claimed_ids, &tag, ack);
+                            if !chat_ref.is_empty() {
+                                let _ = self
+                                    .engine
+                                    .db
+                                    .set_mails_to_chat_id_if_null(&claimed_ids, chat_ref);
+                            }
+                        } else {
+                            let _ = self.route_rpc(
+                                &host,
+                                "mail.mark_wakes_delivered",
+                                json!({
+                                    "mail_ids": claimed_ids,
+                                    "delivery_tag": tag,
+                                    "ack": ack,
+                                    "chat_id": (!chat_ref.is_empty()).then_some(chat_ref),
+                                }),
+                            );
+                        }
+                    } else if is_local {
+                        let _ = self.engine.db.requeue_or_fail_wakes(
+                            &claimed_ids,
+                            "push_while_working_failed",
+                            MAX_WAKE_ATTEMPTS,
+                        );
+                    } else {
+                        let _ = self.route_rpc(
+                            &host,
+                            "mail.requeue_wakes",
+                            json!({
+                                "mail_ids": claimed_ids,
+                                "error": "push_while_working_failed",
+                                "max_attempts": MAX_WAKE_ATTEMPTS,
+                            }),
+                        );
+                    }
                 }
                 Some((pid, LivePaneState::Idle)) => {
                     if !self.has_bridge_subscriber() {
@@ -2106,6 +2446,17 @@ impl Hub {
                     }
                 }
                 None => {
+                    // Never spawn headless over an actively connected interactive OMP mail listener.
+                    let chat_ref = chat_opt.as_ref().map(|c| c.id.as_str()).unwrap_or("");
+                    if is_local
+                        && !chat_ref.is_empty()
+                        && self.has_fresh_omp_mail_listener(&bot_slug, chat_ref)
+                    {
+                        if mails.iter().any(|m| m.parsed_urgency().wakes_when_working()) {
+                            self.notify_mail_change();
+                        }
+                        continue;
+                    }
                     // Pane closed while wakes were queued! Recover instead of stranding forever.
                     if wake_mode == WakeMode::NudgeIfOpen {
                         continue;
@@ -4310,6 +4661,7 @@ impl Hub {
                                     body: mail.body.clone(),
                                     policy: WakePolicy::AutoOpen,
                                     wake_mode: wm,
+                                    urgency: mail.parsed_urgency(),
                                     ack_on_push: true,
                                     hop_count: 0,
                                     timeout: Duration::from_secs(6),
@@ -4837,6 +5189,7 @@ impl Hub {
                             pane_id: reuse_pid,
                             text: prep.initial_prompt.clone(),
                             use_agent_ask: true,
+                            allow_when_working: false,
                         },
                         Duration::from_secs(10),
                     ) {
@@ -5232,6 +5585,7 @@ impl Hub {
                 body: wake_body,
                 policy: WakePolicy::NudgeIfOpen,
                 wake_mode: WakeMode::NudgeIfOpen,
+                urgency: MailUrgency::Immediate,
                 ack_on_push: false,
                 hop_count: 0,
                 timeout: Duration::from_secs(6),
@@ -5800,6 +6154,7 @@ impl Hub {
                 body,
                 policy: WakePolicy::AutoOpen,
                 wake_mode,
+                urgency: MailUrgency::Normal,
                 ack_on_push: true,
                 hop_count: 0,
                 timeout: Duration::from_secs(6),
@@ -6003,6 +6358,203 @@ impl Hub {
                     Err(e) => RpcResponse::err(id, "mail_wait_failed", e),
                 }
             }
+            "hub.mail_wait_immediate" => {
+                let bot_slug = req
+                    .params
+                    .get("bot_slug")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                let chat_id = req
+                    .params
+                    .get("chat_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if bot_slug.is_empty() || chat_id.is_empty() {
+                    return RpcResponse::err(
+                        id,
+                        "invalid_params",
+                        "missing 'bot_slug' or 'chat_id'",
+                    );
+                }
+                let bot = match self.engine.db.get_bot_by_slug(bot_slug) {
+                    Ok(Some(b)) => b,
+                    Ok(None) => {
+                        return RpcResponse::err(id, "bot_not_found", format!("'{bot_slug}'"));
+                    }
+                    Err(e) => return RpcResponse::err(id, "db_error", e),
+                };
+                let chat = self.engine.db.get_chat(chat_id).ok().flatten();
+                let is_home_chat = chat.as_ref().is_some_and(|c| {
+                    c.kind == "home" || c.thread_key.as_deref() == Some("home")
+                }) || bot.home_chat_id.as_deref() == Some(chat_id);
+                let req_tk = req
+                    .params
+                    .get("thread_key")
+                    .and_then(Value::as_str)
+                    .and_then(sanitize_thread_key);
+                let chat_tk = req_tk
+                    .as_deref()
+                    .or_else(|| chat.as_ref().and_then(|c| c.thread_key.as_deref()))
+                    .or(is_home_chat.then_some("home"));
+                let timeout_ms = req
+                    .params
+                    .get("timeout_ms")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(25_000)
+                    .clamp(200, 60_000);
+                let local_host = self.engine.local_host_name();
+                let to_addr = format!("bot:{local_host}/{}", bot.slug);
+                let alias_addr = format!("bot:local/{}", bot.slug);
+                let bot_ref = format!("{local_host}/{}", bot.slug);
+
+                let key = (
+                    bot.slug.to_ascii_lowercase(),
+                    chat_id.to_ascii_lowercase(),
+                );
+                {
+                    let mut map = self.active_omp_mail_listeners.lock().unwrap();
+                    let entry = map.entry(key.clone()).or_insert((0, Instant::now()));
+                    entry.0 += 1;
+                    entry.1 = Instant::now();
+                }
+                let _listener_guard = OmpMailListenerGuard {
+                    map: &self.active_omp_mail_listeners,
+                    key: key.clone(),
+                };
+
+                let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+                loop {
+                    {
+                        let mut map = self.active_omp_mail_listeners.lock().unwrap();
+                        if let Some(entry) = map.get_mut(&key) {
+                            entry.1 = Instant::now();
+                        }
+                    }
+                    let seq = *self.mail_notify.0.lock().unwrap();
+                    let candidates = match self.engine.db.list_pending_immediate_wakes_for_chat(
+                        &to_addr,
+                        &alias_addr,
+                        chat_id,
+                        chat_tk,
+                        is_home_chat,
+                        MAX_WAKE_ATTEMPTS,
+                        10,
+                    ) {
+                        Ok(v) => v,
+                        Err(e) => return RpcResponse::err(id, "db_error", e),
+                    };
+                    if !candidates.is_empty() {
+                        let ids: Vec<String> = candidates.iter().map(|m| m.id.clone()).collect();
+                        let claimed = match self.engine.db.claim_pending_wakes(&ids) {
+                            Ok(c) => c,
+                            Err(e) => return RpcResponse::err(id, "db_error", e),
+                        };
+                        if !claimed.is_empty() {
+                            let claimed_ids: Vec<String> =
+                                claimed.iter().map(|m| m.id.clone()).collect();
+                            let envelope = format_immediate_wake_envelope(&claimed, &bot_ref);
+                            let urgency = if claimed
+                                .iter()
+                                .any(|m| m.parsed_urgency().interrupts_turn())
+                            {
+                                "interrupt"
+                            } else {
+                                "immediate"
+                            };
+                            return RpcResponse::ok(
+                                id,
+                                json!({
+                                    "claimed": claimed,
+                                    "mail_ids": claimed_ids,
+                                    "envelope": envelope,
+                                    "urgency": urgency,
+                                }),
+                            );
+                        }
+                    }
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return RpcResponse::ok(
+                            id,
+                            json!({
+                                "claimed": [],
+                                "mail_ids": [],
+                                "envelope": "",
+                                "urgency": "none",
+                            }),
+                        );
+                    }
+                    // 250ms cap catches cross-process SQLite writes (serve-stdio / gateway).
+                    let rem = (deadline - now).min(Duration::from_millis(250));
+                    let guard = self.mail_notify.0.lock().unwrap();
+                    if *guard == seq {
+                        let _ = self.mail_notify.1.wait_timeout(guard, rem);
+                    }
+                }
+            }
+            "hub.mail_confirm_direct_delivery" => {
+                let mail_ids: Vec<String> = req
+                    .params
+                    .get("mail_ids")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(ToString::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let chat_id = req
+                    .params
+                    .get("chat_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                let ok = req
+                    .params
+                    .get("ok")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let ack = req
+                    .params
+                    .get("ack")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                if mail_ids.is_empty() {
+                    return RpcResponse::ok(id, json!({ "ok": true, "updated": 0 }));
+                }
+                if ok {
+                    let tag = format!("omp_ext:{chat_id}");
+                    let updated = self
+                        .engine
+                        .db
+                        .mark_wakes_delivered(&mail_ids, &tag, ack)
+                        .unwrap_or(0);
+                    if !chat_id.is_empty() {
+                        let _ = self
+                            .engine
+                            .db
+                            .set_mails_to_chat_id_if_null(&mail_ids, chat_id);
+                    }
+                    self.broadcast_snapshot();
+                    RpcResponse::ok(id, json!({ "ok": true, "updated": updated }))
+                } else {
+                    let err = req
+                        .params
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("omp_ext_inject_failed");
+                    let updated = self
+                        .engine
+                        .db
+                        .requeue_or_fail_wakes(&mail_ids, err, MAX_WAKE_ATTEMPTS)
+                        .unwrap_or(0);
+                    self.notify_mail_change();
+                    RpcResponse::ok(id, json!({ "ok": true, "requeued": updated }))
+                }
+            }
             "hub.open_chat" => {
                 let host = req.params.get("host").and_then(Value::as_str).unwrap_or("local");
                 let slug = req.params.get("slug").and_then(Value::as_str).unwrap_or("");
@@ -6198,7 +6750,18 @@ impl Hub {
                         return RpcResponse::err(id, c.trim(), m.trim());
                     }
                 };
-                let nudge = LocalEngine::resolve_mail_wake_requested(&req.params, true);
+                let raw_urgency = match LocalEngine::resolve_mail_urgency(
+                    &req.params,
+                    true,
+                    MailUrgency::Normal,
+                ) {
+                    Ok(u) => u,
+                    Err(err) => {
+                        let (c, m) = err.split_once(':').unwrap_or(("invalid_params", &err));
+                        return RpcResponse::err(id, c.trim(), m.trim());
+                    }
+                };
+                let nudge = !raw_urgency.is_passive();
                 let wake_mode = WakeMode::from_str_lossy(
                     req.params
                         .get("wake_mode")
@@ -6210,6 +6773,7 @@ impl Hub {
                     .and_then(|rest| rest.split_once('/'))
                     .map(|(h, _)| h)
                     .unwrap_or("local");
+                let mut urgency = raw_urgency;
                 let mut send_params = req.params.clone();
                 if let Some(obj) = send_params.as_object_mut() {
                     obj.insert("to".into(), json!(to));
@@ -6219,6 +6783,25 @@ impl Hub {
                         .and_then(Value::as_str)
                         .unwrap_or("owner");
                     let norm_from = self.engine.normalize_from_addr(from_raw);
+                    let eff_tk = req
+                        .params
+                        .get("thread_key")
+                        .and_then(Value::as_str)
+                        .and_then(sanitize_thread_key)
+                        .or_else(|| {
+                            req.params
+                                .get("item_id")
+                                .and_then(Value::as_i64)
+                                .map(|iid| format!("item:{iid}"))
+                        })
+                        .unwrap_or_else(|| "home".into());
+                    if self.is_local_target(target_host) {
+                        let (guarded, _) = self.engine.apply_immediate_loop_guard(
+                            &norm_from, &to, &eff_tk, urgency,
+                        );
+                        urgency = guarded;
+                    }
+                    obj.insert("urgency".into(), json!(urgency.as_str()));
                     let from_chat_param = req.params.get("from_chat_id").and_then(Value::as_str);
                     let from_pane_id = req.params.get("from_pane_id").and_then(Value::as_u64);
                     let resolved_from_chat_id =
@@ -6307,12 +6890,13 @@ impl Hub {
                                 && let Some(pid) = d.tern_pane_id
                                 && self.has_bridge_subscriber()
                             {
-                                let ok = self
+                                    let ok = self
                                     .execute_ui_command(
                                         UiCommandOp::SendToPane {
                                             pane_id: pid,
                                             text: body.to_string(),
                                             use_agent_ask: false,
+                                            allow_when_working: urgency.wakes_when_working(),
                                         },
                                         Duration::from_secs(6),
                                     )
@@ -6372,6 +6956,10 @@ impl Hub {
                                         .as_ref()
                                         .and_then(|m| m.thread_key.clone())
                                 });
+                            let req_urgency = mail_summary
+                                .as_ref()
+                                .map(|m| m.parsed_urgency())
+                                .unwrap_or(urgency);
                             let receipt = self.deliver_bot_wake(WakeRequest {
                                 host: b_host.to_string(),
                                 bot_slug: b_slug.to_string(),
@@ -6384,6 +6972,7 @@ impl Hub {
                                 body: body.to_string(),
                                 policy: WakePolicy::AutoOpen,
                                 wake_mode,
+                                urgency: req_urgency,
                                 ack_on_push: true,
                                 hop_count: 0,
                                 timeout: Duration::from_secs(6),
@@ -6421,6 +7010,7 @@ impl Hub {
                         && !self.is_remote_host_explicitly_disabled(target_host)
                     {
                         if let Some(obj) = outbox_params.as_object_mut() {
+                            obj.insert("urgency".into(), json!(urgency.as_str()));
                             obj.insert("wake_state".into(), json!("pending"));
                             obj.insert(
                                 "wake_mode".into(),
@@ -6484,7 +7074,6 @@ impl Hub {
                     .unwrap_or(false);
                 let from_chat_param = req.params.get("from_chat_id").and_then(Value::as_str);
                 let from_pane_id = req.params.get("from_pane_id").and_then(Value::as_u64);
-                let nudge = LocalEngine::resolve_mail_wake_requested(&req.params, true);
                 let wake_mode = WakeMode::from_str_lossy(
                     req.params
                         .get("wake_mode")
@@ -6500,6 +7089,23 @@ impl Hub {
                     let (c, m) = err.split_once(':').unwrap_or(("invalid_reply_target", &err));
                     return RpcResponse::err(id, c.trim(), m.trim());
                 }
+                let default_active_urgency = if orig.msg_type == "question" {
+                    MailUrgency::Immediate
+                } else {
+                    MailUrgency::Normal
+                };
+                let raw_urgency = match LocalEngine::resolve_mail_urgency(
+                    &req.params,
+                    true,
+                    default_active_urgency,
+                ) {
+                    Ok(u) => u,
+                    Err(err) => {
+                        let (c, m) = err.split_once(':').unwrap_or(("invalid_params", &err));
+                        return RpcResponse::err(id, c.trim(), m.trim());
+                    }
+                };
+                let nudge = !raw_urgency.is_passive();
                 let (effective_from, reply_from_chat_id) = if from_was_default
                     && from_raw == "coordinator"
                     && let Some(pid) = from_pane_id
@@ -6524,6 +7130,15 @@ impl Hub {
                         return RpcResponse::err(id, c.trim(), m.trim());
                     }
                 };
+                let reply_tk = local_reply.thread_key.as_deref().unwrap_or("home").to_string();
+                let (urgency, _) = self.engine.apply_immediate_loop_guard(
+                    &effective_from,
+                    &local_reply.to_addr,
+                    &reply_tk,
+                    raw_urgency,
+                );
+                let _ = self.engine.db.set_mail_urgency(&local_reply.id, urgency);
+                local_reply.urgency = urgency.as_str().to_string();
                 self.notify_mail_change();
                 let mut delivery_val = Value::Null;
                 if let Some(rest) = orig.from_addr.strip_prefix("bot:") {
@@ -6543,6 +7158,7 @@ impl Hub {
                             "reply_to_id": orig_id,
                             "thread_key": local_reply.thread_key,
                             "item_id": local_reply.item_id,
+                            "urgency": urgency.as_str(),
                             "wake_state": if nudge { Some("pending") } else { None::<&str> },
                             "wake_mode": if nudge { Some(wake_mode.as_str()) } else { None::<&str> },
                         });
@@ -6609,6 +7225,7 @@ impl Hub {
                     }
                     if nudge && (is_local_target || remote_mail.is_some()) {
                         let wake_mail = remote_mail.unwrap_or_else(|| local_reply.clone());
+                        let eff_urgency = wake_mail.parsed_urgency();
                         let receipt = self.deliver_bot_wake(WakeRequest {
                             host: target_host,
                             bot_slug: b_slug.to_string(),
@@ -6621,6 +7238,7 @@ impl Hub {
                             body: body.to_string(),
                             policy: WakePolicy::AutoOpen,
                             wake_mode,
+                            urgency: eff_urgency,
                             ack_on_push: true,
                             hop_count: 0,
                             timeout: Duration::from_secs(6),
@@ -6674,7 +7292,7 @@ impl Hub {
                 let text = req.params.get("text").and_then(Value::as_str).unwrap_or("");
                 let use_agent_ask = req.params.get("use_agent_ask").and_then(Value::as_bool).unwrap_or(false);
                 match self.execute_ui_command(
-                    UiCommandOp::SendToPane { pane_id, text: text.to_string(), use_agent_ask },
+                    UiCommandOp::SendToPane { pane_id, text: text.to_string(), use_agent_ask, allow_when_working: false },
                     Duration::from_secs(8),
                 ) {
                     Ok(_) => RpcResponse::ok(id, json!({ "ok": true, "pane_id": pane_id })),
@@ -6934,6 +7552,7 @@ impl Hub {
                                 body: body.to_string(),
                                 policy: WakePolicy::NudgeIfOpen,
                                 wake_mode: WakeMode::NudgeIfOpen,
+                                urgency: MailUrgency::Normal,
                                 ack_on_push: true,
                                 hop_count: 0,
                                 timeout: Duration::from_secs(5),

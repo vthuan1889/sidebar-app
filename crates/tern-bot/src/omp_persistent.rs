@@ -514,6 +514,7 @@ pub fn handle_event(engine: &LocalEngine, params: &Value) -> Result<Value, Strin
                 thread_key: preferred_item.map(|id| format!("item:{id}")),
                 wake_state: None,
                 wake_mode: None,
+                urgency: tern_bot_proto::MailUrgency::Normal,
             });
             comment_user_item(engine, preferred_item, &context);
         } else if ev.event == "resumed" {

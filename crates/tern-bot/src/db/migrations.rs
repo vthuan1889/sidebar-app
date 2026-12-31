@@ -602,5 +602,33 @@ pub fn apply_all(conn: &Connection) -> rusqlite::Result<()> {
             [now_unix_ms()],
         )?;
     }
+    if current < 13 {
+        ensure_column_if_table_exists(
+            conn,
+            "mail_messages",
+            "urgency",
+            "TEXT NOT NULL DEFAULT 'normal'",
+        )?;
+        let has_mail: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='mail_messages'",
+            [],
+            |r| r.get(0),
+        )?;
+        if has_mail > 0 {
+            conn.execute_batch(
+                "UPDATE mail_messages SET urgency = 'passive' WHERE wake_mode = 'passive' AND wake_state IS NULL;",
+            )?;
+        }
+        ensure_index_if_table_exists(
+            conn,
+            "idx_mail_wake_urgency",
+            "mail_messages",
+            "wake_state, urgency, to_addr, created_at ASC",
+        )?;
+        conn.execute(
+            "INSERT INTO schema_migrations(version, applied_at) VALUES (13, ?1)",
+            [now_unix_ms()],
+        )?;
+    }
     Ok(())
 }

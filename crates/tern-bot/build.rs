@@ -26,6 +26,8 @@ fn main() {
     collect_single(&omp_ext_dir.join("LICENSE"), "crates/tern-bot/omp-persistent/LICENSE", &mut files);
     collect_ext_dir(&omp_ext_dir, "crates/tern-bot/omp-persistent", "ts", &mut files);
     // [omp-persistent:end]
+    let omp_mail_dir = manifest_dir.join("omp-mail-bridge");
+    collect_ext_dir(&omp_mail_dir, "crates/tern-bot/omp-mail-bridge", "ts", &mut files);
     let builtin_skill = manifest_dir.join("skills/tern-bot/SKILL.md");
     collect_single(&builtin_skill, "crates/tern-bot/skills/tern-bot/SKILL.md", &mut files);
 
@@ -39,6 +41,7 @@ fn main() {
     // [omp-persistent:start]
     println!("cargo:rerun-if-changed={}", omp_ext_dir.display());
     // [omp-persistent:end]
+    println!("cargo:rerun-if-changed={}", omp_mail_dir.display());
     println!("cargo:rerun-if-changed={}", builtin_skill.display());
 
     let mut hasher = Sha256::new();

@@ -23,6 +23,7 @@ pub struct LaunchOverrides {
     pub omp_config_file: Option<PathBuf>,
     // [omp-persistent]
     pub omp_extension_file: Option<PathBuf>,
+    pub omp_mail_extension_file: Option<PathBuf>,
     pub staff_sandbox_extension_file: Option<PathBuf>,
     pub cwd_override: Option<PathBuf>,
     pub extra_env: HashMap<String, String>,
@@ -148,6 +149,10 @@ pub fn build_launch_spec_with_overrides(
                 args.push(ext.to_string_lossy().to_string());
             }
             // [omp-persistent:end]
+            if let Some(ext) = &overrides.omp_mail_extension_file {
+                args.push("--extension".into());
+                args.push(ext.to_string_lossy().to_string());
+            }
             if let Some(ext) = &overrides.staff_sandbox_extension_file {
                 args.push("--extension".into());
                 args.push(ext.to_string_lossy().to_string());

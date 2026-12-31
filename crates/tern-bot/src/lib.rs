@@ -12,6 +12,7 @@ pub mod headless;
 pub mod home;
 pub mod hub;
 // [omp-persistent]
+pub mod omp_mail_bridge;
 pub mod omp_persistent;
 pub mod paths;
 pub mod preamble;

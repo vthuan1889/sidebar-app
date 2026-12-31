@@ -296,6 +296,7 @@ fn busy_pane_queues_and_coalesces_wakes_until_idle() {
             thread_key: Some("home".into()),
             wake_state: Some("pending".into()),
             wake_mode: Some("auto".into()),
+            urgency: tern_bot_proto::MailUrgency::Normal,
         })
         .unwrap();
     let m2 = eng
@@ -316,6 +317,7 @@ fn busy_pane_queues_and_coalesces_wakes_until_idle() {
             thread_key: Some("home".into()),
             wake_state: Some("pending".into()),
             wake_mode: Some("auto".into()),
+            urgency: tern_bot_proto::MailUrgency::Normal,
         })
         .unwrap();
 
@@ -331,6 +333,7 @@ fn busy_pane_queues_and_coalesces_wakes_until_idle() {
         body: "first wake body".into(),
         policy: WakePolicy::AutoOpen,
         wake_mode: WakeMode::Auto,
+        urgency: tern_bot_proto::MailUrgency::Normal,
         ack_on_push: true,
         hop_count: 1,
         timeout: Duration::from_secs(5),
@@ -347,6 +350,7 @@ fn busy_pane_queues_and_coalesces_wakes_until_idle() {
         body: "second wake body".into(),
         policy: WakePolicy::AutoOpen,
         wake_mode: WakeMode::Auto,
+        urgency: tern_bot_proto::MailUrgency::Normal,
         ack_on_push: true,
         hop_count: 1,
         timeout: Duration::from_secs(5),
@@ -369,6 +373,7 @@ fn busy_pane_queues_and_coalesces_wakes_until_idle() {
         body: "second wake body".into(),
         policy: WakePolicy::AutoOpen,
         wake_mode: WakeMode::Auto,
+        urgency: tern_bot_proto::MailUrgency::Normal,
         ack_on_push: true,
         hop_count: 1,
         timeout: Duration::from_secs(5),
@@ -499,6 +504,7 @@ fn worker_done_wakes_idle_orchestrator_and_skips_already_acked() {
         body: "duplicate".into(),
         policy: WakePolicy::NudgeIfOpen,
         wake_mode: WakeMode::NudgeIfOpen,
+        urgency: tern_bot_proto::MailUrgency::Normal,
         ack_on_push: false,
         hop_count: 0,
         timeout: Duration::from_secs(5),
@@ -1382,6 +1388,7 @@ fn gui_wake_does_not_double_deliver_when_flush_races_during_open() {
             thread_key: Some("thread:race-gui".into()),
             wake_state: Some("pending".into()),
             wake_mode: Some("gui".into()),
+            urgency: tern_bot_proto::MailUrgency::Normal,
         })
         .unwrap();
 
@@ -1406,6 +1413,7 @@ fn gui_wake_does_not_double_deliver_when_flush_races_during_open() {
         body: mail.body.clone(),
         policy: WakePolicy::AutoOpen,
         wake_mode: WakeMode::Gui,
+        urgency: tern_bot_proto::MailUrgency::Normal,
         ack_on_push: true,
         hop_count: 0,
         timeout: Duration::from_secs(6),
@@ -1495,6 +1503,7 @@ fn gui_wake_requeues_claimed_mail_when_open_fails() {
             thread_key: Some("thread:fail-gui".into()),
             wake_state: Some("pending".into()),
             wake_mode: Some("gui".into()),
+            urgency: tern_bot_proto::MailUrgency::Normal,
         })
         .unwrap();
 
@@ -1510,6 +1519,7 @@ fn gui_wake_requeues_claimed_mail_when_open_fails() {
         body: mail.body.clone(),
         policy: WakePolicy::AutoOpen,
         wake_mode: WakeMode::Gui,
+        urgency: tern_bot_proto::MailUrgency::Normal,
         ack_on_push: true,
         hop_count: 0,
         timeout: Duration::from_secs(6),
@@ -1624,6 +1634,7 @@ fn remote_gui_wake_pushed_via_sync_bundle_and_stdio_event() {
             thread_key: Some(format!("item:{}", item.id)),
             wake_state: Some("pending".into()),
             wake_mode: Some("gui".into()),
+            urgency: tern_bot_proto::MailUrgency::Normal,
         })
         .unwrap();
     drop(remote_writer);
@@ -1709,6 +1720,7 @@ fn remote_zombie_pane_self_heals_and_zero_headless_spin() {
             thread_key: Some("item:4".into()),
             wake_state: Some("pending".into()),
             wake_mode: Some("auto".into()),
+            urgency: tern_bot_proto::MailUrgency::Normal,
         })
         .unwrap();
 
@@ -1834,6 +1846,7 @@ fn manual_ui_open_chat_drains_pending_wake_once() {
             thread_key: Some(format!("item:{}", item.id)),
             wake_state: Some("pending".into()),
             wake_mode: Some("gui".into()),
+            urgency: tern_bot_proto::MailUrgency::Normal,
         })
         .unwrap();
     assert_eq!(eng.db.get_item_detail(item.id).unwrap().unwrap().item.pending_wakes_count, 1);
@@ -2791,6 +2804,7 @@ fn observer_subscriber_does_not_masquerade_as_window_bridge() {
             thread_key: Some("tailscale-acl-baseline-20261231".into()),
             wake_state: None,
             wake_mode: None,
+            urgency: tern_bot_proto::MailUrgency::Normal,
         })
         .unwrap();
 
@@ -2966,6 +2980,7 @@ fn shift_left_mail_contract_cli_defaults_validation_and_cross_host_cleanup() {
                 thread_key: Some("home".into()),
                 wake_state: None,
                 wake_mode: None,
+                urgency: tern_bot_proto::MailUrgency::Normal,
             })
             .unwrap();
         let rep = hub.handle_daemon_rpc(RpcRequest {
@@ -3026,6 +3041,7 @@ fn shift_left_mail_contract_cli_defaults_validation_and_cross_host_cleanup() {
             thread_key: Some("dm:remote1/peer".into()),
             wake_state: None,
             wake_mode: None,
+            urgency: tern_bot_proto::MailUrgency::Normal,
         })
         .unwrap();
     let xh_rep = hub.handle_daemon_rpc(RpcRequest {
@@ -3079,6 +3095,7 @@ fn mail_badges_snapshot_overhead_lazy_fetch_wake_retry_and_ack() {
             thread_key: Some("home".into()),
             wake_state: if i % 10 == 0 { Some("failed".into()) } else { None },
             wake_mode: if i % 5 == 0 { None } else { Some("passive".into()) },
+            urgency: tern_bot_proto::MailUrgency::Normal,
         });
     }
 
@@ -3121,6 +3138,7 @@ fn mail_badges_snapshot_overhead_lazy_fetch_wake_retry_and_ack() {
             thread_key: Some("home".into()),
             wake_state: Some("failed".into()),
             wake_mode: Some("auto".into()),
+            urgency: tern_bot_proto::MailUrgency::Normal,
         })
         .unwrap();
     for _ in 0..5 {
@@ -3217,6 +3235,7 @@ fn passive_fyi_piggybacks_on_next_wake_and_acks_only_on_success() {
             thread_key: Some("home".into()),
             wake_state: None,
             wake_mode: Some("passive".into()),
+            urgency: tern_bot_proto::MailUrgency::Normal,
         })
         .unwrap();
 
@@ -3390,34 +3409,40 @@ fn shift_left_wake_architecture_invariants() {
         "ov_bots.luau must render passive FYI with 'FYI (không wake)' and neutral 'ov-badge total'"
     );
 
-    // 6. Defect #3 SSOT: all mail wake resolution funnels through LocalEngine::resolve_mail_wake_requested,
-    //    and CLI mail commands must always forward `"no_wake": no_wake`.
+    // 6. Defect #3 SSOT: all mail wake/urgency resolution funnels through LocalEngine::resolve_mail_urgency
+    //    (which delegates to resolve_mail_wake_requested), and CLI mail commands forward `"no_wake"` & `"urgency"`.
     let hub_get_nudge = hub.matches(".get(\"nudge\")").count();
-    let hub_resolve = hub.matches("resolve_mail_wake_requested(").count();
+    let hub_resolve = hub.matches("resolve_mail_urgency(").count();
     assert_eq!(
         hub_get_nudge, 0,
-        "hub.rs must not read .get(\"nudge\") directly (found {hub_get_nudge}); use LocalEngine::resolve_mail_wake_requested("
+        "hub.rs must not read .get(\"nudge\") directly (found {hub_get_nudge}); use LocalEngine::resolve_mail_urgency("
     );
     assert!(
         hub_resolve >= 2,
-        "hub.rs must call LocalEngine::resolve_mail_wake_requested( in both hub.mail_send and hub.mail_reply (found {hub_resolve})"
+        "hub.rs must call LocalEngine::resolve_mail_urgency( in both hub.mail_send and hub.mail_reply (found {hub_resolve})"
     );
     let eng_rs = read_prod("src/engine.rs");
     let eng_get_nudge = eng_rs.matches(".get(\"nudge\")").count();
-    let eng_resolve = eng_rs.matches("resolve_mail_wake_requested(").count();
+    let eng_resolve_urg = eng_rs.matches("resolve_mail_urgency(").count();
+    let eng_resolve_wake = eng_rs.matches("resolve_mail_wake_requested(").count();
     assert_eq!(
         eng_get_nudge, 1,
         "engine.rs must only read .get(\"nudge\") inside resolve_mail_wake_requested (found {eng_get_nudge})"
     );
     assert!(
-        eng_resolve >= 2,
-        "engine.rs must call resolve_mail_wake_requested( in mail.send and mail.reply (found {eng_resolve})"
+        eng_resolve_urg >= 2,
+        "engine.rs must call resolve_mail_urgency( in mail.send and mail.reply (found {eng_resolve_urg})"
+    );
+    assert!(
+        eng_resolve_wake >= 2,
+        "engine.rs must define resolve_mail_wake_requested( and delegate to it from resolve_mail_urgency (found {eng_resolve_wake})"
     );
     let main_rs = read_prod("src/main.rs");
     let no_wake_forwards = main_rs.matches("\"no_wake\": no_wake").count();
+    let urgency_forwards = main_rs.matches("\"urgency\": urgency").count();
     assert!(
-        no_wake_forwards >= 3,
-        "main.rs must forward \"no_wake\": no_wake in Mail Send/Ask/Reply (found {no_wake_forwards})"
+        no_wake_forwards >= 3 && urgency_forwards >= 3,
+        "main.rs must forward no_wake and urgency in send/ask/reply (no_wake={no_wake_forwards}, urgency={urgency_forwards})"
     );
 }
 
@@ -3469,6 +3494,7 @@ fn flush_pending_wakes_and_open_chat_drain_piggyback_and_ack_passive_fyi() {
                 thread_key: Some("home".into()),
                 wake_state: None,
                 wake_mode: Some("passive".into()),
+                urgency: tern_bot_proto::MailUrgency::Normal,
             })
             .unwrap()
     };
@@ -3492,6 +3518,7 @@ fn flush_pending_wakes_and_open_chat_drain_piggyback_and_ack_passive_fyi() {
             thread_key: Some("home".into()),
             wake_state: Some("pending".into()),
             wake_mode: Some("auto".into()),
+            urgency: tern_bot_proto::MailUrgency::Normal,
         })
         .unwrap();
     hub.flush_pending_wakes();
@@ -3543,6 +3570,7 @@ fn flush_pending_wakes_and_open_chat_drain_piggyback_and_ack_passive_fyi() {
             thread_key: Some("home".into()),
             wake_state: Some("pending".into()),
             wake_mode: Some("gui".into()),
+            urgency: tern_bot_proto::MailUrgency::Normal,
         })
         .unwrap();
     hub.flush_pending_wakes();
@@ -3585,6 +3613,7 @@ fn flush_pending_wakes_and_open_chat_drain_piggyback_and_ack_passive_fyi() {
             thread_key: Some("item:99".into()),
             wake_state: Some("pending".into()),
             wake_mode: Some("gui".into()),
+            urgency: tern_bot_proto::MailUrgency::Normal,
         })
         .unwrap();
     hub.handle_bridge_msg(BridgeToHub::BotOpenChat {
@@ -3686,6 +3715,7 @@ fn hub_recover_stale_wakes_protects_live_headless_lock_and_recovers_dead_lock() 
             thread_key: Some("item:10".into()),
             wake_state: Some("pending".into()),
             wake_mode: Some("headless".into()),
+            urgency: tern_bot_proto::MailUrgency::Normal,
         })
         .unwrap();
     let m_dead = eng
@@ -3706,6 +3736,7 @@ fn hub_recover_stale_wakes_protects_live_headless_lock_and_recovers_dead_lock() 
             thread_key: Some("item:11".into()),
             wake_state: Some("pending".into()),
             wake_mode: Some("headless".into()),
+            urgency: tern_bot_proto::MailUrgency::Normal,
         })
         .unwrap();
     eng.db

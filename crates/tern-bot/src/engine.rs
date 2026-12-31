@@ -11,8 +11,9 @@ use serde_json::{Value, json};
 use tern_bot_proto::{
     AgentModelProfile, AutomationExecConfig, AutomationSummary, BotAgent,
     BotChatSummary, BotRef, BotRole, BotSummary, CreateBotInput, DispatchSummary,
-    ResolvedAutomationExecConfig, RpcRequest, RpcResponse, RunSummary, UiCommandOp, WorkItemLink,
-    WorkItemStatus, is_valid_slug, resolve_automation_exec_config, slugify,
+    MailUrgency, ResolvedAutomationExecConfig, RpcRequest, RpcResponse, RunSummary,
+    UiCommandOp, WorkItemLink, WorkItemStatus, is_valid_slug, resolve_automation_exec_config,
+    slugify,
 };
 
 use crate::adapters::{LaunchOverrides, build_launch_spec_with_overrides, build_worker_launch_spec};
@@ -226,6 +227,85 @@ impl LocalEngine {
             return format!("bot:{}/{trimmed}", self.local_host_name());
         }
         trimmed.to_string()
+    }
+
+    pub const MAX_IMMEDIATE_BOT_HOPS_WINDOW: usize = 3;
+    pub const IMMEDIATE_LOOP_WINDOW_MS: i64 = 120_000;
+
+    pub fn resolve_mail_urgency(
+        params: &Value,
+        default_when_unspecified: bool,
+        default_active_urgency: MailUrgency,
+    ) -> Result<MailUrgency, String> {
+        let raw_wake_mode = params
+            .get("wake_mode")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let raw_urgency = params
+            .get("urgency")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let parsed_urgency = match raw_urgency {
+            Some(s) => Some(MailUrgency::from_str_strict(s)?),
+            None => None,
+        };
+        let flag_interrupt = params.get("interrupt").and_then(Value::as_bool) == Some(true);
+        let flag_urgent = params.get("urgent").and_then(Value::as_bool) == Some(true)
+            || params.get("wake_now").and_then(Value::as_bool) == Some(true);
+        let explicit_passive = params.get("no_wake").and_then(Value::as_bool) == Some(true)
+            || raw_wake_mode.is_some_and(|m| m.eq_ignore_ascii_case("passive"))
+            || parsed_urgency.is_some_and(MailUrgency::is_passive);
+        let explicit_high = flag_interrupt
+            || flag_urgent
+            || parsed_urgency.is_some_and(MailUrgency::wakes_when_working);
+        if explicit_passive && explicit_high {
+            return Err(
+                "invalid_params: cannot combine passive/--no-wake with --urgent/--interrupt".into(),
+            );
+        }
+        if let Some(u) = parsed_urgency {
+            return Ok(u);
+        }
+        if flag_interrupt {
+            return Ok(MailUrgency::Interrupt);
+        }
+        if flag_urgent {
+            return Ok(MailUrgency::Immediate);
+        }
+        if Self::resolve_mail_wake_requested(params, default_when_unspecified) {
+            Ok(default_active_urgency)
+        } else {
+            Ok(MailUrgency::Passive)
+        }
+    }
+
+    pub fn apply_immediate_loop_guard(
+        &self,
+        from: &str,
+        to: &str,
+        thread_key: &str,
+        urgency: MailUrgency,
+    ) -> (MailUrgency, bool) {
+        if !urgency.wakes_when_working() {
+            return (urgency, false);
+        }
+        let from_low = from.trim().to_ascii_lowercase();
+        let to_low = to.trim().to_ascii_lowercase();
+        if !from_low.starts_with("bot:") || !to_low.starts_with("bot:") {
+            return (urgency, false);
+        }
+        let since_ms = now_unix_ms().saturating_sub(Self::IMMEDIATE_LOOP_WINDOW_MS);
+        let count = self
+            .db
+            .count_recent_immediate_mails_in_thread(thread_key, since_ms)
+            .unwrap_or(0);
+        if count >= Self::MAX_IMMEDIATE_BOT_HOPS_WINDOW {
+            (MailUrgency::Normal, true)
+        } else {
+            (urgency, false)
+        }
     }
 
     pub fn resolve_mail_wake_requested(params: &Value, default_when_unspecified: bool) -> bool {
@@ -732,6 +812,12 @@ impl LocalEngine {
             }
         }
         // [omp-persistent:end]
+        if BotAgent::from_str_lossy(eff_agent) == BotAgent::Omp
+            && overrides.omp_mail_extension_file.is_none()
+            && let Ok(Some(mail_ext)) = crate::omp_mail_bridge::ensure_extension_path(&self.paths)
+        {
+            overrides.omp_mail_extension_file = Some(mail_ext);
+        }
         let launch = build_launch_spec_with_overrides(
             &rec,
             &chat,
@@ -2281,6 +2367,7 @@ impl LocalEngine {
                         thread_key: Some(format!("item:{item_id}")),
                         wake_state: None,
                         wake_mode: None,
+                        urgency: MailUrgency::Normal,
                     })?;
                     (Some(rec.slug.clone()), Some(mail.id), Some(body))
                 } else {
@@ -2597,6 +2684,7 @@ impl LocalEngine {
                     thread_key: res.task.item_id.map(|id| format!("item:{id}")),
                     wake_state: None,
                     wake_mode: None,
+                    urgency: MailUrgency::Immediate,
                 })?;
                 Ok(json!({
                     "dispatch": res.dispatch,
@@ -2711,7 +2799,11 @@ impl LocalEngine {
                     .get("wake_mode")
                     .and_then(Value::as_str)
                     .map(ToString::to_string);
-                let nudge_flag = Self::resolve_mail_wake_requested(&params, false);
+                let raw_urgency =
+                    Self::resolve_mail_urgency(&params, false, MailUrgency::Normal)?;
+                let (urgency, _downgraded) =
+                    self.apply_immediate_loop_guard(&from, &to, &thread_key, raw_urgency);
+                let nudge_flag = !urgency.is_passive();
                 let is_remote_bot_target = to
                     .strip_prefix("bot:")
                     .and_then(|rest| rest.split_once('/').map(|(h, _)| h))
@@ -2744,6 +2836,7 @@ impl LocalEngine {
                     thread_key: Some(thread_key),
                     wake_state,
                     wake_mode,
+                    urgency,
                 })?;
                 if let Some(rest) = to.strip_prefix("bot:") {
                     let (t_host, t_slug) = rest.split_once('/').unwrap_or(("local", rest));
@@ -2783,13 +2876,23 @@ impl LocalEngine {
                     .and_then(Value::as_u64)
                     .unwrap_or(crate::headless::MAX_WAKE_ATTEMPTS as u64) as u32;
                 let limit = params.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize;
-                let messages = if let (Some(to), Some(cid)) = (to_addr.as_deref(), chat_id) {
+                let urgency_filter = params
+                    .get("urgency_filter")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let mut messages = if let (Some(to), Some(cid)) = (to_addr.as_deref(), chat_id) {
                     self.db
                         .list_pending_wakes_for_chat(to, cid, thread_key, max_attempts, limit)?
                 } else {
                     self.db
                         .list_pending_wakes(to_addr.as_deref(), thread_key, max_attempts, limit)?
                 };
+                if let Some(uf) = urgency_filter
+                    && uf.eq_ignore_ascii_case("immediate")
+                {
+                    messages.retain(|m| m.parsed_urgency().wakes_when_working());
+                }
                 Ok(json!({ "messages": messages }))
             }
             "mail.claim_wakes" => {
@@ -2854,8 +2957,17 @@ impl LocalEngine {
                 let state = req_str(&params, "state")?;
                 let mode = params.get("mode").and_then(Value::as_str);
                 let error = params.get("error").and_then(Value::as_str);
-                self.db.set_mail_wake_state(mail_id, state, mode, error)?;
-                Ok(json!({ "ok": true }))
+                let only_if_unclaimed = params
+                    .get("only_if_unclaimed")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if only_if_unclaimed && state == "pending" {
+                    let updated = self.db.ensure_mail_pending_if_unclaimed(mail_id, mode)?;
+                    Ok(json!({ "ok": true, "updated": updated }))
+                } else {
+                    self.db.set_mail_wake_state(mail_id, state, mode, error)?;
+                    Ok(json!({ "ok": true }))
+                }
             }
             "mail.check" => {
                 let to = self.normalize_local_bot_addr(req_str(&params, "to")?);
@@ -2887,7 +2999,6 @@ impl LocalEngine {
                     .unwrap_or(false);
                 let from_chat_param = params.get("from_chat_id").and_then(Value::as_str);
                 let from_pane_id = params.get("from_pane_id").and_then(Value::as_u64);
-                let nudge = Self::resolve_mail_wake_requested(&params, false);
                 let wake_mode = params
                     .get("wake_mode")
                     .and_then(Value::as_str)
@@ -2899,6 +3010,13 @@ impl LocalEngine {
                     .get_mail(id)?
                     .ok_or_else(|| format!("message_not_found: '{id}'"))?;
                 Self::validate_replyable_sender(&orig.from_addr)?;
+                let default_active_urgency = if orig.msg_type == "question" {
+                    MailUrgency::Immediate
+                } else {
+                    MailUrgency::Normal
+                };
+                let raw_urgency =
+                    Self::resolve_mail_urgency(&params, false, default_active_urgency)?;
                 let (effective_from, resolved_from_chat_id) = if from_was_default
                     && raw_from == "coordinator"
                     && let Some(pid) = from_pane_id
@@ -2917,6 +3035,16 @@ impl LocalEngine {
                     resolved_from_chat_id.as_deref(),
                     body,
                 )?;
+                let reply_tk = reply.thread_key.as_deref().unwrap_or("home").to_string();
+                let (urgency, _downgraded) = self.apply_immediate_loop_guard(
+                    &effective_from,
+                    &reply.to_addr,
+                    &reply_tk,
+                    raw_urgency,
+                );
+                let _ = self.db.set_mail_urgency(&reply.id, urgency);
+                reply.urgency = urgency.as_str().to_string();
+                let nudge = !urgency.is_passive();
                 let is_remote_reply_target = reply
                     .to_addr
                     .strip_prefix("bot:")
@@ -3472,6 +3600,7 @@ impl LocalEngine {
                     thread_key: Some(format!("group:{group_id}")),
                     wake_state: Some("pending".into()),
                     wake_mode: Some(wake_mode),
+                    urgency: MailUrgency::Normal,
                 })?;
                 let _ = crate::headless::write_mail_file(&self.paths.bot_home(&rec.slug), &mail);
                 Ok(json!({ "ok": true, "mail_id": mail.id, "mail": mail }))

@@ -634,6 +634,7 @@ impl Db {
                 thread_key: Some(format!("item:{item_id}")),
                 wake_state: None,
                 wake_mode: None,
+                urgency: tern_bot_proto::MailUrgency::Normal,
             })?;
             let slug = bot_ref.split_once('/').map_or(bot_ref.as_str(), |(_, s)| s).to_string();
             checked.push((slug, body));

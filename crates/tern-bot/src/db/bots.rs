@@ -1270,6 +1270,7 @@ fn transport_to_str(t: HostTransportKind) -> &'static str {
         HostTransportKind::Local => "local",
         HostTransportKind::Ssh => "ssh",
         HostTransportKind::TernRelay => "tern_relay",
+        HostTransportKind::ScopedGateway => "scoped_gateway",
         HostTransportKind::Unknown => "unknown",
     }
 }
@@ -1279,6 +1280,7 @@ fn str_to_transport(s: &str) -> HostTransportKind {
         "local" => HostTransportKind::Local,
         "ssh" => HostTransportKind::Ssh,
         "tern_relay" => HostTransportKind::TernRelay,
+        "scoped_gateway" => HostTransportKind::ScopedGateway,
         _ => HostTransportKind::Unknown,
     }
 }

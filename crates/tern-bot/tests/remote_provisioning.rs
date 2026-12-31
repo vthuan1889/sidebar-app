@@ -15,9 +15,9 @@ use tern_bot::engine::LocalEngine;
 use tern_bot::hub::Hub;
 use tern_bot::paths::{Paths, atomic_write_text};
 use tern_bot::remote_install::{
-    InstallChannel, PLUGIN_SYNC_FILE, clean_powershell_stderr, compute_plugin_stamp,
-    find_plugin_dir, find_workspace_root, pack_minimal_source_tarball, pack_plugin_tarball,
-    parse_probe_output,
+    InstallChannel, PLUGIN_SYNC_FILE, clean_powershell_stderr, combined_target_key,
+    compute_plugin_stamp, find_plugin_dir, find_workspace_root, pack_minimal_source_tarball,
+    pack_plugin_tarball, parse_probe_output, windows_swap_script,
 };
 use tern_bot::transport::ssh::parse_ssh_config_aliases;
 use tern_bot::version;
@@ -647,4 +647,133 @@ fn shift_left_remote_install_invariants() {
         );
         from = idx + needle.len();
     }
+}
+
+#[test]
+fn disk_build_id_drift_marks_remote_host_outdated() {
+    struct MockDriftHost;
+    impl tern_bot::transport::HostTransport for MockDriftHost {
+        fn transport_kind(&self) -> tern_bot_proto::HostTransportKind {
+            tern_bot_proto::HostTransportKind::Ssh
+        }
+        fn is_online(&self) -> bool {
+            true
+        }
+        fn call(
+            &self,
+            method: &str,
+            _params: serde_json::Value,
+            _t: Duration,
+        ) -> Result<serde_json::Value, String> {
+            let ping = json!({
+                "ok": true,
+                "host": "TTKK1",
+                "version": "0.1.0",
+                "build_id": version::BUILD_ID,
+                "disk_build_id": "0.1.0+stale0000000",
+                "os": "windows",
+                "arch": "x86_64",
+                "has_tern": true,
+                "plugin_linked": true,
+            });
+            match method {
+                "ping" => Ok(ping),
+                "host.sync_bundle" => Ok(json!({
+                    "ping": ping,
+                    "bots": [],
+                    "items": [],
+                    "automations": [],
+                    "pending_wakes": [],
+                })),
+                other => Err(format!("unexpected method: {other}")),
+            }
+        }
+    }
+
+    let paths = temp_paths("disk_drift");
+    let eng = Arc::new(LocalEngine::open(paths.clone()).unwrap());
+    eng.set_local_host_name("TT-PC-2");
+    let hub = Arc::new(Hub::new(Arc::clone(&eng)));
+    hub.register_transport("TTKK1", Arc::new(MockDriftHost));
+    hub.apply_fleet_snapshot(FleetSnapshot {
+        hosts: vec![
+            FleetHost {
+                id: 0,
+                name: "TT-PC-2".into(),
+                kind: "local".into(),
+                address: None,
+                state: "connected".into(),
+                current: true,
+                rtt_ms: None,
+            },
+            FleetHost {
+                id: 8,
+                name: "TTKK1".into(),
+                kind: "remote".into(),
+                address: Some("thuanvo@100.88.81.1".into()),
+                state: "connected".into(),
+                current: false,
+                rtt_ms: Some(1.0),
+            },
+        ],
+        sessions: vec![],
+        focused_pane: None,
+        focused_tab: None,
+        focused_session: None,
+    });
+    eng.db.set_remote_host_enabled("TTKK1", true).unwrap();
+    // Prevent background auto-update thread from firing real SSH during unit test.
+    let tkey = combined_target_key();
+    eng.db
+        .update_remote_host_install(
+            "TTKK1",
+            RemoteInstallState::Ready,
+            None,
+            Some("windows"),
+            Some("x86_64"),
+            Some(r"C:\Users\thuanvo\.tern-bots\bin\tern-bot.exe"),
+            Some(version::BUILD_ID),
+            None,
+            Some(Some(&tkey)),
+        )
+        .unwrap();
+
+    hub.sync_remote_host("TTKK1").unwrap();
+
+    let rec = eng.db.get_remote_host("TTKK1").unwrap().unwrap();
+    assert_eq!(rec.install_state, RemoteInstallState::Outdated);
+    assert_eq!(rec.installed_build_id.as_deref(), Some("0.1.0+stale0000000"));
+
+    let snap = hub.build_bots_snapshot();
+    let h = snap
+        .hosts
+        .iter()
+        .find(|h| h.host_name == "TTKK1")
+        .expect("TTKK1 in snapshot");
+    assert!(h.update_available, "disk_build_id drift must surface update_available");
+    assert_eq!(h.installed_build_id.as_deref(), Some("0.1.0+stale0000000"));
+
+    drop(hub);
+    let _ = std::fs::remove_dir_all(&paths.root);
+}
+
+#[test]
+fn windows_swap_script_captures_and_restarts_studio_os_gateways() {
+    let script = windows_swap_script("0.1.0+abcdef123456");
+    assert!(script.contains("build_id mismatch"));
+    assert!(script.contains("0.1.0+abcdef123456"));
+    let capture_idx = script
+        .find("Get-ScheduledTask -TaskName 'StudioOSGateway*'")
+        .expect("must capture running StudioOSGateway* tasks");
+    let stop_idx = script
+        .find("Stop-Process -Force")
+        .expect("must stop old tern-bot processes");
+    let swap_idx = script
+        .find("Move-Item -Force $new $dst")
+        .expect("must swap new binary into place");
+    let restart_idx = script
+        .find("Start-ScheduledTask -TaskName $tn")
+        .expect("must restart captured StudioOSGateway* tasks");
+    assert!(capture_idx < stop_idx, "capture must happen before Stop-Process");
+    assert!(swap_idx < restart_idx, "restart must happen after binary swap");
 }

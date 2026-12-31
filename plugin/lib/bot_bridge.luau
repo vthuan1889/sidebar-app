@@ -486,6 +486,19 @@ local function pane_matches_target_host(cx: WindowCx, pane_id: number, target_ho
 	return false
 end
 
+local function is_scoped_gateway_host(host_name: string): boolean
+	if type(last_bots_snapshot) ~= "table" or type(last_bots_snapshot.hosts) ~= "table" then
+		return false
+	end
+	local target_low = string.lower(host_name)
+	for _, h in ipairs(last_bots_snapshot.hosts) do
+		if string.lower(tostring(h.host_name or "")) == target_low then
+			return string.lower(tostring(h.transport or "")) == "scoped_gateway"
+		end
+	end
+	return false
+end
+
 local function serve_bot_ui_command(cx: WindowCx, cmd: { [string]: any })
 	local cmd_id = tostring(cmd.id or "")
 	local op = cmd.op
@@ -494,6 +507,21 @@ local function serve_bot_ui_command(cx: WindowCx, cmd: { [string]: any })
 		return
 	end
 	local kind = op.kind
+	if kind == "open_bot_chat" and type(op.host) == "string" and is_scoped_gateway_host(op.host) then
+		local bot_ref = op.host .. "/" .. tostring(op.bot_slug or "bot")
+		local bin_exe = resolve_bot_exe() or "tern-bot"
+		local cmd_str = quote_shell_arg(bin_exe, tern.runtime.os == "windows") .. " chat-remote " .. quote_shell_arg(bot_ref, tern.runtime.os == "windows")
+		local want_focus = (op.focus ~= false)
+		local ok_gw, pid = pcall(function()
+			return cx.layout:new_tab({ command = cmd_str }, { focus = want_focus })
+		end)
+		if ok_gw and type(pid) == "number" then
+			ack_bot_ui(cmd_id, true, pid, nil, nil, nil)
+		else
+			ack_bot_ui(cmd_id, false, nil, nil, nil, "failed to open gateway chat tab")
+		end
+		return
+	end
 	if kind == "open_bot_chat" or kind == "spawn_worker_pane" then
 		if kind == "open_bot_chat" then
 			local override_ag = consume_open_agent(op.host, op.bot_slug)

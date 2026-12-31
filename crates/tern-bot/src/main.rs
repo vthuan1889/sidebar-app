@@ -2,13 +2,19 @@ use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
-use tern_bot_proto::{BotRef, BotRole, CreateBotInput, RpcRequest};
+use tern_bot_proto::{BotRef, BotRole, ChatTurnStreamEvent, ChatTurnStreamRequest, CreateBotInput, HostTransportKind, RpcRequest};
 
 use tern_bot::bridge::run_bridge_stdio;
 use tern_bot::daemon::{call_daemon_rpc, read_daemon_endpoint, run_daemon};
 use tern_bot::engine::LocalEngine;
+use tern_bot::gateway::{DEFAULT_GATEWAY_PORT, GatewayConfig, run_gateway_server};
 use tern_bot::paths::{Paths, base64_decode};
 use tern_bot::serve_stdio::run_serve_stdio;
+use tern_bot::transport::HostTransport;
+use tern_bot::transport::gateway::{
+    GatewayHostConfig, ScopedGatewayTransport, find_gateway_host, remove_gateway_host,
+    save_gateway_host,
+};
 use tern_bot::transport::relay::{RPC_BEGIN_MARKER, RPC_END_MARKER};
 
 fn non_blank_value(value: &str) -> Result<String, String> {
@@ -227,6 +233,31 @@ enum Commands {
     Host {
         #[command(subcommand)]
         sub: HostCommands,
+    },
+    /// Run Zero-SSH Scoped Bot Gateway server for Studio OS nodes (:55895)
+    Gateway {
+        #[arg(long, default_value_t = format!("127.0.0.1:{DEFAULT_GATEWAY_PORT}"))]
+        listen: String,
+        #[arg(long)]
+        secret: Option<String>,
+        #[arg(long)]
+        env_file: Option<PathBuf>,
+        #[arg(long)]
+        node_id: Option<String>,
+    },
+    /// Chat remotely with a scoped bot over Zero-SSH Gateway (no SSH/terminal)
+    ChatRemote {
+        bot: String,
+        #[arg(long)]
+        prompt: Option<String>,
+        #[arg(long)]
+        thread: Option<String>,
+        #[arg(long)]
+        topic: Option<String>,
+        #[arg(long)]
+        url: Option<String>,
+        #[arg(long)]
+        token: Option<String>,
     },
     /// Discover available AI agents, models, and effort options
     Models {
@@ -849,6 +880,19 @@ enum HostCommands {
         #[arg(long)]
         force: bool,
     },
+    /// Connect a remote Studio OS node via Zero-SSH Scoped Bot Gateway
+    AddGateway {
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        url: String,
+        #[arg(long)]
+        token: String,
+    },
+    /// Remove a configured Scoped Bot Gateway host
+    RemoveGateway {
+        name: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1103,6 +1147,10 @@ fn call_host_or_local(
         let err = resp.error.unwrap();
         return Err(format!("{}: {}", err.code, err.message));
     }
+    if let Some(gw) = find_gateway_host(paths, host) {
+        let tr = ScopedGatewayTransport::from_config(&gw);
+        return tr.call(method, params, std::time::Duration::from_secs(20));
+    }
     Err(format!(
         "daemon_required: remote host '{host}' requires running tern-bot daemon"
     ))
@@ -1199,19 +1247,38 @@ fn run(cli: Cli) -> Result<(), String> {
             if let Some(st) = daemon_up {
                 let bots_count = st.get("bots").and_then(Value::as_u64).unwrap_or(0) as usize;
                 let hosts = st.get("hosts").and_then(Value::as_u64).unwrap_or(1) as usize;
+                let daemon_build_id = st
+                    .get("local_build_id")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string)
+                    .or_else(|| read_daemon_endpoint(&paths).map(|ep| ep.build_id));
+                let cli_daemon_mismatch = daemon_build_id
+                    .as_deref()
+                    .is_some_and(|d| d != tern_bot::version::BUILD_ID);
                 let out = json!({
                     "ok": true,
                     "daemon_running": true,
                     "build_id": tern_bot::version::BUILD_ID,
-                    "local_build_id": st.get("local_build_id").cloned().unwrap_or(json!(tern_bot::version::BUILD_ID)),
+                    "cli_build_id": tern_bot::version::BUILD_ID,
+                    "local_build_id": daemon_build_id.clone().unwrap_or_else(|| tern_bot::version::BUILD_ID.to_string()),
+                    "cli_daemon_mismatch": cli_daemon_mismatch,
                     "hosts": hosts,
                     "bots": bots_count,
                 });
                 print_val(&out, cli.json, || {
-                    format!(
-                        "tern-bot daemon ({}): running · {hosts} host(s) · {bots_count} bot(s)",
-                        tern_bot::version::BUILD_ID
-                    )
+                    if cli_daemon_mismatch {
+                        format!(
+                            "tern-bot daemon ({}): running (WARNING: cli={} != daemon={}) · {hosts} host(s) · {bots_count} bot(s)",
+                            daemon_build_id.as_deref().unwrap_or("unknown"),
+                            tern_bot::version::BUILD_ID,
+                            daemon_build_id.as_deref().unwrap_or("unknown")
+                        )
+                    } else {
+                        format!(
+                            "tern-bot daemon ({}): running · {hosts} host(s) · {bots_count} bot(s)",
+                            tern_bot::version::BUILD_ID
+                        )
+                    }
                 });
             } else {
                 let eng = LocalEngine::open(paths)?;
@@ -2326,6 +2393,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     "body": body_text,
                     "thread_key": thread,
                     "item_id": item,
+                    "no_wake": no_wake,
                     "nudge": eff_nudge,
                     "wake_mode": eff_wake_mode,
                 });
@@ -2415,6 +2483,7 @@ fn run(cli: Cli) -> Result<(), String> {
                         "body": question,
                         "options": opt_vec,
                         "thread_key": thread,
+                        "no_wake": no_wake,
                         "nudge": eff_nudge,
                         "wake_mode": eff_wake_mode,
                     });
@@ -2603,6 +2672,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     "from_chat_id": from_chat_id,
                     "from_pane_id": from_pane_id,
                     "from_was_default": from_was_default,
+                    "no_wake": no_wake,
                     "nudge": eff_nudge,
                     "wake_mode": eff_wake_mode,
                 });
@@ -3368,7 +3438,127 @@ fn run(cli: Cli) -> Result<(), String> {
                 }
                 Ok(())
             }
+            HostCommands::AddGateway { name, url, token } => {
+                let res = if read_daemon_endpoint(&paths).is_some() {
+                    call_daemon_rpc(
+                        &paths,
+                        "hosts.add_gateway",
+                        json!({ "name": name, "url": url, "token": token }),
+                    )?
+                } else {
+                    let saved = save_gateway_host(
+                        &paths,
+                        GatewayHostConfig {
+                            name: name.clone(),
+                            url: url.clone(),
+                            token: token.clone(),
+                        },
+                    )?;
+                    let eng = LocalEngine::open(paths.clone())?;
+                    eng.db.upsert_remote_host(
+                        &saved.name,
+                        Some(&saved.url),
+                        None,
+                        HostTransportKind::ScopedGateway,
+                        "connected",
+                    )?;
+                    let _ = eng.db.set_remote_host_enabled(&saved.name, true);
+                    let tr = ScopedGatewayTransport::from_config(&saved);
+                    let ping_res = tr.call("ping", json!({}), std::time::Duration::from_secs(10));
+                    json!({
+                        "ok": true,
+                        "name": saved.name,
+                        "url": saved.url,
+                        "transport": "scoped_gateway",
+                        "synced": ping_res.is_ok(),
+                        "sync_error": ping_res.err(),
+                    })
+                };
+                print_val(&res, cli.json, || {
+                    format!(
+                        "Configured gateway host '{}' ({}) [synced={}]",
+                        res["name"].as_str().unwrap_or(&name),
+                        res["url"].as_str().unwrap_or(&url),
+                        res["synced"].as_bool().unwrap_or(false),
+                    )
+                });
+                Ok(())
+            }
+            HostCommands::RemoveGateway { name } => {
+                let res = if read_daemon_endpoint(&paths).is_some() {
+                    call_daemon_rpc(&paths, "hosts.remove_gateway", json!({ "name": name }))?
+                } else {
+                    let removed = remove_gateway_host(&paths, &name)?;
+                    let eng = LocalEngine::open(paths.clone())?;
+                    let _ = eng.db.set_remote_host_enabled(&name, false);
+                    json!({ "ok": true, "name": name, "removed": removed })
+                };
+                print_val(&res, cli.json, || {
+                    format!("Removed gateway host '{}'", res["name"].as_str().unwrap_or(&name))
+                });
+                Ok(())
+            }
         },
+        Commands::Gateway {
+            listen,
+            secret,
+            env_file,
+            node_id,
+        } => {
+            let env_kv = env_file
+                .as_deref()
+                .map(read_env_file_map)
+                .transpose()?
+                .unwrap_or_default();
+            let resolved_secret = secret
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    std::env::var("STUDIO_GATEWAY_SECRET")
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                })
+                .or_else(|| {
+                    std::env::var("NODE_SECRET")
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                })
+                .or_else(|| {
+                    env_kv
+                        .get("STUDIO_GATEWAY_SECRET")
+                        .or_else(|| env_kv.get("NODE_SECRET"))
+                        .cloned()
+                        .filter(|s| !s.trim().is_empty())
+                })
+                .ok_or_else(|| {
+                    "gateway_secret_missing: supply --secret, NODE_SECRET, STUDIO_GATEWAY_SECRET, or --env-file".to_string()
+                })?;
+            let eng = std::sync::Arc::new(LocalEngine::open(paths.clone())?);
+            let resolved_node = node_id
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| env_kv.get("NODE_ID").cloned().filter(|s| !s.trim().is_empty()))
+                .unwrap_or_else(|| eng.local_host_name());
+            eprintln!(
+                "tern-bot gateway listening on {listen} (node_id={resolved_node}, build={})",
+                tern_bot::version::BUILD_ID
+            );
+            run_gateway_server(
+                eng,
+                GatewayConfig {
+                    listen,
+                    secret: resolved_secret,
+                    node_id: resolved_node,
+                    custom_exec: None,
+                },
+            )
+        }
+        Commands::ChatRemote {
+            bot,
+            prompt,
+            thread,
+            topic,
+            url,
+            token,
+        } => run_chat_remote_cli(&paths, &bot, prompt, thread, topic, url, token, cli.json),
         Commands::HeadlessTurn {
             slug,
             chat,
@@ -3573,4 +3763,134 @@ fn format_item_list(items: &Value) -> String {
         ));
     }
     lines.join("\n")
+}
+
+fn read_env_file_map(
+    path: &std::path::Path,
+) -> Result<std::collections::HashMap<String, String>, String> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| format!("read env-file '{}' failed: {e}", path.display()))?;
+    let mut map = std::collections::HashMap::new();
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = t.split_once('=') {
+            let clean_k = k.trim().to_string();
+            let clean_v = v
+                .trim()
+                .trim_matches('"')
+                .trim_matches('\'')
+                .to_string();
+            if !clean_k.is_empty() {
+                map.insert(clean_k, clean_v);
+            }
+        }
+    }
+    Ok(map)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_chat_remote_cli(
+    paths: &Paths,
+    bot_raw: &str,
+    prompt_opt: Option<String>,
+    thread: Option<String>,
+    topic: Option<String>,
+    url_opt: Option<String>,
+    token_opt: Option<String>,
+    json_mode: bool,
+) -> Result<(), String> {
+    let br = BotRef::parse(bot_raw)?;
+    let transport = match (url_opt, token_opt) {
+        (Some(u), Some(t)) => ScopedGatewayTransport::new(br.host.clone(), u, t),
+        _ => {
+            let cfg = find_gateway_host(paths, &br.host).ok_or_else(|| {
+                format!(
+                    "gateway_host_not_found: '{}' not registered (run `tern-bot host add-gateway --name {} --url ... --token ...`)",
+                    br.host, br.host
+                )
+            })?;
+            ScopedGatewayTransport::from_config(&cfg)
+        }
+    };
+
+    let mut active_chat_id: Option<String> = None;
+    let mut send_turn = |prompt_text: String| -> Result<(), String> {
+        let req = ChatTurnStreamRequest {
+            slug: br.slug.clone(),
+            chat_id: active_chat_id.clone(),
+            thread_key: thread.clone(),
+            topic: topic.clone(),
+            prompt: prompt_text,
+            title: None,
+        };
+        let mut turn_err: Option<String> = None;
+        transport.chat_turn_stream(&req, std::time::Duration::from_secs(320), |ev| {
+            if json_mode {
+                if let Ok(line) = serde_json::to_string(&ev) {
+                    println!("{line}");
+                }
+            }
+            match ev {
+                ChatTurnStreamEvent::Started { chat_id, thread_key, .. } => {
+                    active_chat_id = Some(chat_id);
+                    if !json_mode {
+                        eprintln!("[{thread_key}] started");
+                    }
+                }
+                ChatTurnStreamEvent::Delta { text } => {
+                    if !json_mode {
+                        println!("{text}");
+                    }
+                }
+                ChatTurnStreamEvent::ToolBlocked { tool_name, reason } => {
+                    if !json_mode {
+                        eprintln!("[blocked:{tool_name}] {reason}");
+                    }
+                    turn_err = Some(reason);
+                }
+                ChatTurnStreamEvent::Done { chat_id, .. } => {
+                    active_chat_id = Some(chat_id);
+                }
+                ChatTurnStreamEvent::Error { code, message } => {
+                    turn_err = Some(format!("{code}: {message}"));
+                }
+            }
+        })?;
+        if let Some(err) = turn_err {
+            return Err(err);
+        }
+        Ok(())
+    };
+
+    if let Some(p) = prompt_opt {
+        return send_turn(p);
+    }
+
+    use std::io::{BufRead, IsTerminal, Write};
+    if !json_mode {
+        println!("Zero-SSH Scoped Chat -> {}/{} (gõ /exit để thoát)", br.host, br.slug);
+    }
+    let stdin = std::io::stdin();
+    let is_tty = stdin.is_terminal();
+    for line_res in stdin.lock().lines() {
+        if is_tty && !json_mode {
+            print!("> ");
+            let _ = std::io::stdout().flush();
+        }
+        let Ok(line) = line_res else { break };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if matches!(trimmed, "/exit" | "/quit") {
+            break;
+        }
+        if let Err(e) = send_turn(trimmed.to_string()) {
+            eprintln!("error: {e}");
+        }
+    }
+    Ok(())
 }

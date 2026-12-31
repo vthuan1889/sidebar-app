@@ -203,6 +203,7 @@ pub enum HostTransportKind {
     Local,
     Ssh,
     TernRelay,
+    ScopedGateway,
     #[default]
     Unknown,
 }
@@ -213,8 +214,79 @@ impl HostTransportKind {
             Self::Local => "Local",
             Self::Ssh => "SSH",
             Self::TernRelay => "Relay",
+            Self::ScopedGateway => "Gateway",
             Self::Unknown => "Host",
         }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GatewayPrincipal {
+    pub user_id: String,
+    pub email: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub roles: Vec<String>,
+    #[serde(default)]
+    pub trust_tier: String,
+    #[serde(default)]
+    pub is_owner: bool,
+    #[serde(default)]
+    pub allowed_nodes: Vec<String>,
+    #[serde(default)]
+    pub allowed_bots: Vec<String>,
+    #[serde(default)]
+    pub allowed_ops: Vec<String>,
+    pub exp: i64,
+}
+
+impl GatewayPrincipal {
+    pub fn is_external_mcp_only(&self) -> bool {
+        !self.is_owner
+            && self
+                .trust_tier
+                .trim()
+                .eq_ignore_ascii_case("external_mcp_only")
+    }
+
+    pub fn is_staff_restricted(&self) -> bool {
+        !self.is_owner
+    }
+
+    pub fn allows_op(&self, op: &str) -> bool {
+        if self.is_owner {
+            return true;
+        }
+        if self.is_external_mcp_only() {
+            return false;
+        }
+        let target = op.trim().to_ascii_lowercase();
+        if target.is_empty() {
+            return false;
+        }
+        self.allowed_ops.iter().any(|allowed| {
+            let clean = allowed.trim().to_ascii_lowercase();
+            if clean == "*" || clean == target {
+                return true;
+            }
+            if let Some(prefix) = clean.strip_suffix(".*") {
+                return target.starts_with(prefix)
+                    && matches!(
+                        target.as_bytes().get(prefix.len()),
+                        Some(b'.') | Some(b':')
+                    );
+            }
+            if let Some(prefix) = clean.strip_suffix(":*") {
+                return target.starts_with(prefix)
+                    && matches!(
+                        target.as_bytes().get(prefix.len()),
+                        Some(b'.') | Some(b':')
+                    );
+            }
+            false
+        })
     }
 }
 

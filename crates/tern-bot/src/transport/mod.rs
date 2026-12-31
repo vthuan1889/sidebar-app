@@ -1,4 +1,5 @@
 pub mod detect;
+pub mod gateway;
 pub mod relay;
 pub mod ssh;
 

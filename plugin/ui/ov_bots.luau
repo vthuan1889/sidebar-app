@@ -100,7 +100,7 @@ local function render_left_pane(kit: any, parent: any, bdata: any, st: any, redr
 		local has_upd = false
 		local online_cnt = 0
 		for _, h in ipairs(hosts) do
-			if h.update_available then
+			if h.update_available and h.transport ~= "scoped_gateway" then
 				has_upd = true
 			end
 			if h.online == true then
@@ -166,7 +166,7 @@ local function render_left_pane(kit: any, parent: any, bdata: any, st: any, redr
 			kit.el(hi, "sb", "span", { class = "ov-host-sb " .. inst_tone, text = sub })
 			kit.el(hr, "cnt", "span", { class = "ov-badge total", text = tostring(tonumber(h.bots_count) or 0) })
 
-			if h.update_available then
+			if h.update_available and h.transport ~= "scoped_gateway" then
 				local bot_outdated = (h.installed_build_id ~= bdata.local_build_id)
 				local utitle = if h.plugin_update_available and bot_outdated
 					then ("Cập nhật tern-bot & plugin trên " .. hn)

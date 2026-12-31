@@ -3702,3 +3702,148 @@ fn hub_recover_stale_wakes_protects_live_headless_lock_and_recovers_dead_lock() 
     drop(hub);
     let _ = std::fs::remove_dir_all(&paths.root);
 }
+
+#[test]
+fn hub_mail_wake_resolution_protects_against_legacy_cli_downgrade() {
+    let paths = temp_paths("legacy_cli_wake");
+    let eng = Arc::new(LocalEngine::open(paths.clone()).unwrap());
+    eng.set_local_host_name("TT-PC-2");
+    let hub = Arc::new(Hub::new(Arc::clone(&eng)));
+    let _ = create_bot(&eng, "TT-PC-2", "sender-bot", "Sender", BotRole::WorkerBot);
+    let _ = create_bot(&eng, "TT-PC-2", "target-bot", "Target", BotRole::WorkerBot);
+
+    // 1. Legacy CLI payload (`nudge: false, wake_mode: "auto"`, no `no_wake`) MUST still wake.
+    let leg_r = hub.handle_daemon_rpc(RpcRequest {
+        id: "leg_send".into(),
+        method: "hub.mail_send".into(),
+        params: json!({
+            "from": "bot:TT-PC-2/sender-bot",
+            "to": "bot:TT-PC-2/target-bot",
+            "body": "Legacy CLI send",
+            "nudge": false,
+            "wake_mode": "auto",
+        }),
+    });
+    assert!(leg_r.ok, "{:?}", leg_r.error);
+    let leg_v = leg_r.result.unwrap();
+    let leg_id = leg_v["mail"]["id"].as_str().unwrap();
+    let leg_mail = eng.db.get_mail(leg_id).unwrap().unwrap();
+    assert_eq!(
+        leg_mail.wake_state.as_deref(),
+        Some("pending"),
+        "legacy cli nudge=false with wake_mode=auto must wake: {leg_v}"
+    );
+    assert_ne!(
+        leg_v["delivery"]["status"].as_str(),
+        Some("stored_passive_no_wake")
+    );
+
+    // 2. Explicit passive (`no_wake: true, wake_mode: "passive"`) stays passive.
+    let exp_r = hub.handle_daemon_rpc(RpcRequest {
+        id: "exp_passive".into(),
+        method: "hub.mail_send".into(),
+        params: json!({
+            "from": "bot:TT-PC-2/sender-bot",
+            "to": "bot:TT-PC-2/target-bot",
+            "body": "Explicit passive FYI",
+            "no_wake": true,
+            "nudge": false,
+            "wake_mode": "passive",
+        }),
+    });
+    assert!(exp_r.ok, "{:?}", exp_r.error);
+    let exp_v = exp_r.result.unwrap();
+    assert_eq!(exp_v["delivery"]["status"].as_str(), Some("stored_passive_no_wake"));
+    let exp_mail = eng.db.get_mail(exp_v["mail"]["id"].as_str().unwrap()).unwrap().unwrap();
+    assert_eq!(exp_mail.wake_state.as_deref(), None);
+    assert_eq!(exp_mail.wake_mode.as_deref(), Some("passive"));
+
+    // 3. Raw RPC omitting nudge/no_wake/wake_mode wakes by default.
+    let def_r = hub.handle_daemon_rpc(RpcRequest {
+        id: "def_send".into(),
+        method: "hub.mail_send".into(),
+        params: json!({
+            "from": "bot:TT-PC-2/sender-bot",
+            "to": "bot:TT-PC-2/target-bot",
+            "body": "Default wake RPC",
+        }),
+    });
+    assert!(def_r.ok, "{:?}", def_r.error);
+    let def_v = def_r.result.unwrap();
+    let def_mail = eng.db.get_mail(def_v["mail"]["id"].as_str().unwrap()).unwrap().unwrap();
+    assert_eq!(def_mail.wake_state.as_deref(), Some("pending"));
+
+    // 4. hub.mail_reply with legacy CLI (`nudge: false, wake_mode: "auto"`) wakes sender;
+    //    omitting flags also wakes sender; explicit `no_wake: true` stays passive;
+    //    raw RPC `nudge: false` (no wake_mode) stays passive.
+    let orig = eng.db.get_mail(leg_id).unwrap().unwrap();
+    let leg_rep = hub.handle_daemon_rpc(RpcRequest {
+        id: "leg_rep".into(),
+        method: "hub.mail_reply".into(),
+        params: json!({
+            "id": orig.id,
+            "from": "bot:TT-PC-2/target-bot",
+            "body": "Legacy reply",
+            "nudge": false,
+            "wake_mode": "auto",
+        }),
+    });
+    assert!(leg_rep.ok, "{:?}", leg_rep.error);
+    let leg_rep_v = leg_rep.result.unwrap();
+    assert_ne!(
+        leg_rep_v["delivery"]["status"].as_str(),
+        Some("stored_passive_no_wake")
+    );
+    assert_eq!(
+        eng.db.get_mail(leg_rep_v["mail"]["id"].as_str().unwrap()).unwrap().unwrap().wake_state.as_deref(),
+        Some("pending")
+    );
+
+    let def_rep = hub.handle_daemon_rpc(RpcRequest {
+        id: "def_rep".into(),
+        method: "hub.mail_reply".into(),
+        params: json!({
+            "id": orig.id,
+            "from": "bot:TT-PC-2/target-bot",
+            "body": "Default wake reply",
+        }),
+    });
+    assert!(def_rep.ok, "{:?}", def_rep.error);
+    let def_rep_v = def_rep.result.unwrap();
+    assert_eq!(
+        eng.db.get_mail(def_rep_v["mail"]["id"].as_str().unwrap()).unwrap().unwrap().wake_state.as_deref(),
+        Some("pending")
+    );
+
+    let pas_rep = hub.handle_daemon_rpc(RpcRequest {
+        id: "pas_rep".into(),
+        method: "hub.mail_reply".into(),
+        params: json!({
+            "id": orig.id,
+            "from": "bot:TT-PC-2/target-bot",
+            "body": "Raw passive reply",
+            "nudge": false,
+        }),
+    });
+    assert!(pas_rep.ok, "{:?}", pas_rep.error);
+    let pas_rep_v = pas_rep.result.unwrap();
+    assert_eq!(pas_rep_v["delivery"]["status"].as_str(), Some("stored_passive_no_wake"));
+
+    let nw_rep = hub.handle_daemon_rpc(RpcRequest {
+        id: "nw_rep".into(),
+        method: "hub.mail_reply".into(),
+        params: json!({
+            "id": orig.id,
+            "from": "bot:TT-PC-2/target-bot",
+            "body": "No wake reply",
+            "no_wake": true,
+            "wake_mode": "auto",
+        }),
+    });
+    assert!(nw_rep.ok, "{:?}", nw_rep.error);
+    let nw_rep_v = nw_rep.result.unwrap();
+    assert_eq!(nw_rep_v["delivery"]["status"].as_str(), Some("stored_passive_no_wake"));
+
+    drop(hub);
+    let _ = std::fs::remove_dir_all(&paths.root);
+}

@@ -30,6 +30,10 @@ use crate::remote_install::{RemoteInstallCoordinator, spawn_provision_or_update}
 use crate::scheduler::{SchedulerState, execute_automation_now, trigger_event_automations};
 use crate::transport::HostTransport;
 use crate::transport::detect::classify_host_transport;
+use crate::transport::gateway::{
+    GatewayHostConfig, ScopedGatewayTransport, find_gateway_host, load_gateway_hosts,
+    remove_gateway_host, save_gateway_host,
+};
 use crate::transport::relay::{RelayExecFn, TernRelayTransport};
 use crate::transport::ssh::SshStdioTransport;
 
@@ -179,6 +183,7 @@ pub struct Hub {
 impl Hub {
     pub fn new(engine: Arc<LocalEngine>) -> Self {
         let mut cache = HashMap::new();
+        let mut initial_transports: HashMap<String, Arc<dyn HostTransport>> = HashMap::new();
         if let Ok(saved) = engine.db.list_remote_hosts() {
             for h in saved {
                 cache.insert(
@@ -203,10 +208,22 @@ impl Hub {
                 );
             }
         }
+        for gw in load_gateway_hosts(&engine.paths) {
+            let key = cache_key(&gw.name);
+            let tr: Arc<dyn HostTransport> = Arc::new(ScopedGatewayTransport::from_config(&gw));
+            initial_transports.insert(key.clone(), tr);
+            cache.entry(key).or_insert_with(|| RemoteHostCache {
+                host_name: gw.name.clone(),
+                address: Some(gw.url.clone()),
+                transport: HostTransportKind::ScopedGateway,
+                online: false,
+                ..Default::default()
+            });
+        }
         Self {
             engine,
             fleet: RwLock::new(FleetSnapshot::default()),
-            transports: Mutex::new(HashMap::new()),
+            transports: Mutex::new(initial_transports),
             remote_cache: RwLock::new(cache),
             syncing_hosts: Mutex::new(HashSet::new()),
             pending_ui: Mutex::new(HashMap::new()),
@@ -2708,14 +2725,21 @@ impl Hub {
                 }
             }
 
-            // Include previously synced remote hosts that aren't currently in Tern's fleet list as offline.
+            // Include previously synced remote hosts that aren't currently in Tern's fleet list.
+            // ScopedGateway hosts do not live in Tern's SSH fleet and stay online/synced directly!
             for (key, c) in cache.iter() {
                 if seen_remote.contains(key) {
                     continue;
                 }
                 let db_rec = db_remotes.get(key);
-                let enabled = db_rec.map(|r| r.enabled).unwrap_or(false);
-                let auto_update = db_rec.map(|r| r.auto_update).unwrap_or(true);
+                let is_gateway = c.transport == HostTransportKind::ScopedGateway
+                    || db_rec.is_some_and(|r| r.transport == HostTransportKind::ScopedGateway);
+                let enabled = db_rec.map(|r| r.enabled).unwrap_or(is_gateway);
+                let auto_update = if is_gateway {
+                    false
+                } else {
+                    db_rec.map(|r| r.auto_update).unwrap_or(true)
+                };
                 let installed_build_id = db_rec
                     .and_then(|r| r.installed_build_id.clone())
                     .or_else(|| c.daemon_version.clone());
@@ -2725,9 +2749,11 @@ impl Hub {
                 let has_tern = db_rec.and_then(|r| r.has_tern).or(c.has_tern);
                 let plugin_linked = db_rec.map(|r| r.plugin_linked).unwrap_or(false)
                     || c.plugin_linked;
-                let bot_update_available = enabled
+                let bot_update_available = !is_gateway
+                    && enabled
                     && installed_build_id.as_deref() != Some(crate::version::BUILD_ID);
-                let plugin_update_available = enabled
+                let plugin_update_available = !is_gateway
+                    && enabled
                     && local_plugin_version.is_some()
                     && has_tern.unwrap_or(true)
                     && !plugin_linked
@@ -2738,8 +2764,17 @@ impl Hub {
                 } else {
                     None
                 };
+                let gw_online = is_gateway && enabled && c.online;
                 let install_state = if !enabled {
                     RemoteInstallState::Disabled
+                } else if is_gateway {
+                    if gw_online {
+                        RemoteInstallState::Ready
+                    } else if c.last_error.is_some() {
+                        RemoteInstallState::Error
+                    } else {
+                        RemoteInstallState::Disabled
+                    }
                 } else if let Some(r) = db_rec {
                     match r.install_state {
                         RemoteInstallState::Installing | RemoteInstallState::Updating => {
@@ -2760,16 +2795,26 @@ impl Hub {
                     host_name: c.host_name.clone(),
                     host_kind: "remote".into(),
                     address: c.address.clone(),
-                    transport: c.transport,
-                    online: false,
+                    transport: if is_gateway {
+                        HostTransportKind::ScopedGateway
+                    } else {
+                        c.transport
+                    },
+                    online: gw_online,
                     rtt_ms: c.rtt_ms,
                     daemon_version: installed_build_id.clone(),
                     max_concurrent_workers: db_rec.map(|r| r.max_concurrent_workers).unwrap_or(4),
-                    active_workers: 0,
-                    last_error: if enabled {
-                        Some("Host disconnected".into())
+                    active_workers: if gw_online {
+                        active_by_host.get(key).copied().unwrap_or(0)
                     } else {
+                        0
+                    },
+                    last_error: if !enabled {
                         None
+                    } else if is_gateway {
+                        c.last_error.clone()
+                    } else {
+                        Some("Host disconnected".into())
                     },
                     enabled,
                     auto_update,
@@ -2786,10 +2831,16 @@ impl Hub {
                 if enabled {
                     for mut rb in c.bots.clone() {
                         rb.host_name = c.host_name.clone();
-                        rb.status = BotRunStatus::Offline;
-                        rb.chats.clear();
-                        rb.workers.clear();
+                        if !gw_online {
+                            rb.status = BotRunStatus::Offline;
+                            rb.chats.clear();
+                            rb.workers.clear();
+                        }
                         bots.push(rb);
+                    }
+                    if gw_online {
+                        items.extend(c.items.clone());
+                        automations.extend(c.automations.clone());
                     }
                 }
             }
@@ -2981,6 +3032,21 @@ impl Hub {
             && existing.is_online()
         {
             return Ok(existing);
+        }
+
+        if let Some(gw_cfg) = find_gateway_host(&self.engine.paths, host_name) {
+            let arc: Arc<dyn HostTransport> =
+                Arc::new(ScopedGatewayTransport::from_config(&gw_cfg));
+            self.register_transport(gw_cfg.name, Arc::clone(&arc));
+            return Ok(arc);
+        }
+        if let Some(rec) = &db_rec
+            && rec.transport == HostTransportKind::ScopedGateway
+        {
+            return Err(format!(
+                "gateway_token_missing: gateway credentials for '{}' not found in gateway_hosts.json",
+                rec.name
+            ));
         }
 
         let host_info: Option<FleetHost> = self
@@ -3237,6 +3303,7 @@ impl Hub {
                         mark_err(&perr);
                         let target_key = crate::remote_install::combined_target_key();
                         if let Some(rec) = &db_rec
+                            && rec.transport != HostTransportKind::ScopedGateway
                             && rec.enabled
                             && rec.auto_update
                             && rec.last_failed_build_id.as_deref() != Some(target_key.as_str())
@@ -3256,6 +3323,7 @@ impl Hub {
                 mark_err(&err);
                 let target_key = crate::remote_install::combined_target_key();
                 if let Some(rec) = &db_rec
+                    && rec.transport != HostTransportKind::ScopedGateway
                     && rec.enabled
                     && rec.auto_update
                     && rec.last_failed_build_id.as_deref() != Some(target_key.as_str())
@@ -3280,7 +3348,21 @@ impl Hub {
                     .and_then(Value::as_str)
                     .and_then(crate::version::parse_build_id)
             });
-        let version = remote_build_id.clone().or_else(|| {
+        let remote_disk_build_id = ping_val
+            .get("disk_build_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let disk_drift = remote_disk_build_id
+            .as_deref()
+            .is_some_and(|d| d != crate::version::BUILD_ID);
+        let effective_remote_build_id = if disk_drift {
+            remote_disk_build_id.clone()
+        } else {
+            remote_build_id.clone()
+        };
+        let version = effective_remote_build_id.clone().or_else(|| {
             ping_val
                 .get("version")
                 .and_then(Value::as_str)
@@ -3302,15 +3384,21 @@ impl Hub {
             .get("pending_wakes_count")
             .and_then(Value::as_u64)
             .unwrap_or(0) as usize;
+        let is_gateway = db_rec
+            .as_ref()
+            .is_some_and(|r| r.transport == HostTransportKind::ScopedGateway)
+            || find_gateway_host(&self.engine.paths, &canonical).is_some();
         let local_plugin_version = crate::remote_install::local_plugin_stamp_cached();
         let target_key = crate::remote_install::combined_target_key();
-        let bot_outdated = remote_build_id.as_deref() != Some(crate::version::BUILD_ID);
-        let plugin_outdated = local_plugin_version.is_some()
+        let bot_outdated = !is_gateway
+            && (remote_build_id.as_deref() != Some(crate::version::BUILD_ID) || disk_drift);
+        let plugin_outdated = !is_gateway
+            && local_plugin_version.is_some()
             && has_tern.unwrap_or(true)
             && !plugin_linked
             && remote_plugin_version.as_deref() != local_plugin_version.as_deref();
 
-        if has_tern.is_some() || remote_plugin_version.is_some() || plugin_linked {
+        if !is_gateway && (has_tern.is_some() || remote_plugin_version.is_some() || plugin_linked) {
             let plugin_changed = db_rec.as_ref().is_none_or(|rec| {
                 rec.installed_plugin_version.as_deref() != remote_plugin_version.as_deref()
                     || (has_tern.is_some() && rec.has_tern != has_tern)
@@ -3333,8 +3421,9 @@ impl Hub {
                         || rec.install_step.is_some()
                         || (r_os.is_some() && rec.remote_os.as_deref() != r_os)
                         || (r_arch.is_some() && rec.remote_arch.as_deref() != r_arch)
-                        || (remote_build_id.is_some()
-                            && rec.installed_build_id.as_deref() != remote_build_id.as_deref())
+                        || (effective_remote_build_id.is_some()
+                            && rec.installed_build_id.as_deref()
+                                != effective_remote_build_id.as_deref())
                         || rec.last_error.is_some()
                 });
                 if install_changed {
@@ -3345,7 +3434,7 @@ impl Hub {
                         r_os,
                         r_arch,
                         None,
-                        remote_build_id.as_deref(),
+                        effective_remote_build_id.as_deref(),
                         None,
                         None,
                     );
@@ -3599,6 +3688,14 @@ impl Hub {
                     && seen_low.insert(klow)
                 {
                     targets.push(rec.name.clone());
+                }
+            }
+            for rec in db_map.values() {
+                if rec.enabled && rec.transport == HostTransportKind::ScopedGateway {
+                    let klow = cache_key(&rec.name);
+                    if seen_low.insert(klow) {
+                        targets.push(rec.name.clone());
+                    }
                 }
             }
             (targets, relay_updates)
@@ -5227,6 +5324,18 @@ impl Hub {
         }))
     }
 
+    pub fn is_scoped_gateway_host(&self, host_name: &str) -> bool {
+        if find_gateway_host(&self.engine.paths, host_name).is_some() {
+            return true;
+        }
+        self.engine
+            .db
+            .get_remote_host(host_name)
+            .ok()
+            .flatten()
+            .is_some_and(|r| r.transport == HostTransportKind::ScopedGateway)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn open_bot_chat_with_pending_wakes(
         self: &Arc<Self>,
@@ -5244,6 +5353,39 @@ impl Hub {
             return Err("no_window_bridge: Tern window plugin is not attached".into());
         }
         let canonical_host = self.canonical_host_name(host);
+        if self.is_scoped_gateway_host(&canonical_host) {
+            let bot_ref = format!("{canonical_host}/{bot_slug}");
+            let mut args = vec!["chat-remote".to_string(), bot_ref.clone()];
+            if let Some(tk) = thread_key.and_then(sanitize_thread_key) {
+                args.push("--thread".into());
+                args.push(tk);
+            }
+            let ack = self.execute_ui_command(
+                UiCommandOp::OpenBotChat {
+                    host: "local".into(),
+                    bot_slug: bot_slug.to_string(),
+                    chat_id: chat_id.unwrap_or("").to_string(),
+                    session_name: format!("gw:{canonical_host}/{bot_slug}"),
+                    cwd: String::new(),
+                    program: "tern-bot".into(),
+                    args,
+                    env: HashMap::new(),
+                    use_tern_native_agent: false,
+                    initial_prompt: None,
+                    existing_pane_id: None,
+                    focus,
+                    tab_title: title
+                        .map(ToString::to_string)
+                        .or_else(|| Some(format!("Gateway · {bot_ref}"))),
+                },
+                Duration::from_secs(12),
+            )?;
+            return Ok(json!({
+                "opened": true,
+                "pane_id": ack.pane_id,
+                "mode": "scoped_gateway_remote_cli",
+            }));
+        }
         let is_local = self.is_local_target(&canonical_host);
         let clean_tk = thread_key.and_then(sanitize_thread_key);
         let title_hint = title
@@ -6056,7 +6198,7 @@ impl Hub {
                         return RpcResponse::err(id, c.trim(), m.trim());
                     }
                 };
-                let nudge = req.params.get("nudge").and_then(Value::as_bool).unwrap_or(false);
+                let nudge = LocalEngine::resolve_mail_wake_requested(&req.params, true);
                 let wake_mode = WakeMode::from_str_lossy(
                     req.params
                         .get("wake_mode")
@@ -6342,7 +6484,7 @@ impl Hub {
                     .unwrap_or(false);
                 let from_chat_param = req.params.get("from_chat_id").and_then(Value::as_str);
                 let from_pane_id = req.params.get("from_pane_id").and_then(Value::as_u64);
-                let nudge = req.params.get("nudge").and_then(Value::as_bool).unwrap_or(false);
+                let nudge = LocalEngine::resolve_mail_wake_requested(&req.params, true);
                 let wake_mode = WakeMode::from_str_lossy(
                     req.params
                         .get("wake_mode")
@@ -6680,6 +6822,57 @@ impl Hub {
                     .unwrap_or(false);
                 let started = self.update_all_enabled_hosts(force);
                 RpcResponse::ok(id, json!({ "started": started }))
+            }
+            "hosts.add_gateway" => {
+                let name = req.params.get("name").and_then(Value::as_str).unwrap_or("").trim();
+                let url = req.params.get("url").and_then(Value::as_str).unwrap_or("").trim();
+                let token = req.params.get("token").and_then(Value::as_str).unwrap_or("").trim();
+                let saved = match save_gateway_host(
+                    &self.engine.paths,
+                    GatewayHostConfig {
+                        name: name.to_string(),
+                        url: url.to_string(),
+                        token: token.to_string(),
+                    },
+                ) {
+                    Ok(c) => c,
+                    Err(e) => return RpcResponse::err(id, "add_gateway_failed", e),
+                };
+                if let Err(e) = self.engine.db.upsert_remote_host(
+                    &saved.name,
+                    Some(&saved.url),
+                    None,
+                    HostTransportKind::ScopedGateway,
+                    "connected",
+                ) {
+                    return RpcResponse::err(id, "db_error", e);
+                }
+                let _ = self.engine.db.set_remote_host_enabled(&saved.name, true);
+                let arc: Arc<dyn HostTransport> =
+                    Arc::new(ScopedGatewayTransport::from_config(&saved));
+                self.register_transport(saved.name.clone(), arc);
+                let sync_res = self.sync_remote_host(&saved.name);
+                self.broadcast_snapshot();
+                RpcResponse::ok(
+                    id,
+                    json!({
+                        "ok": true,
+                        "name": saved.name,
+                        "url": saved.url,
+                        "transport": "scoped_gateway",
+                        "synced": sync_res.is_ok(),
+                        "sync_error": sync_res.err(),
+                    }),
+                )
+            }
+            "hosts.remove_gateway" => {
+                let name = req.params.get("name").and_then(Value::as_str).unwrap_or("").trim();
+                let removed = remove_gateway_host(&self.engine.paths, name).unwrap_or(false);
+                self.invalidate_remote_transport(name);
+                let _ = self.engine.db.set_remote_host_enabled(name, false);
+                self.remote_cache.write().unwrap().remove(&cache_key(name));
+                self.broadcast_snapshot();
+                RpcResponse::ok(id, json!({ "ok": true, "name": name, "removed": removed }))
             }
             "hub.route" => {
                 let host = req

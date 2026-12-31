@@ -451,3 +451,46 @@ impl RpcResponse {
         }
     }
 }
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatTurnStreamRequest {
+    pub slug: String,
+    #[serde(default)]
+    pub chat_id: Option<String>,
+    #[serde(default)]
+    pub thread_key: Option<String>,
+    #[serde(default)]
+    pub topic: Option<String>,
+    pub prompt: String,
+    #[serde(default)]
+    pub title: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum ChatTurnStreamEvent {
+    Started {
+        chat_id: String,
+        thread_key: String,
+        bot_ref: String,
+    },
+    Delta {
+        text: String,
+    },
+    ToolBlocked {
+        tool_name: String,
+        reason: String,
+    },
+    Done {
+        chat_id: String,
+        thread_key: String,
+        #[serde(default)]
+        provider_session_id: Option<String>,
+        #[serde(default)]
+        preview: Option<String>,
+    },
+    Error {
+        code: String,
+        message: String,
+    },
+}

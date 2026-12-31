@@ -23,6 +23,9 @@ pub struct LaunchOverrides {
     pub omp_config_file: Option<PathBuf>,
     // [omp-persistent]
     pub omp_extension_file: Option<PathBuf>,
+    pub staff_sandbox_extension_file: Option<PathBuf>,
+    pub cwd_override: Option<PathBuf>,
+    pub extra_env: HashMap<String, String>,
     pub skip_permissions: bool,
     pub is_new_session: bool,
 }
@@ -92,7 +95,11 @@ pub fn build_launch_spec_with_overrides(
         .or_else(|| clean_opt(Some(chat.agent.as_str())))
         .unwrap_or(&bot.agent);
     let agent = BotAgent::from_str_lossy(effective_agent_str);
-    let cwd = home_dir.to_string_lossy().to_string();
+    let cwd = overrides
+        .cwd_override
+        .as_ref()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|| home_dir.to_string_lossy().to_string());
     let preamble_str = preamble_path.to_string_lossy().to_string();
 
     let mut env = HashMap::new();
@@ -100,12 +107,15 @@ pub fn build_launch_spec_with_overrides(
     env.insert("TERN_BOT_SLUG".into(), bot.slug.clone());
     env.insert("TERN_BOT_HOST".into(), bot.host_name.clone());
     env.insert("TERN_BOT_ROLE".into(), bot.role.as_str().to_string());
-    env.insert("TERN_BOT_HOME".into(), cwd.clone());
+    env.insert("TERN_BOT_HOME".into(), home_dir.to_string_lossy().to_string());
     env.insert("TERN_BOT_CHAT_ID".into(), chat.id.clone());
     env.insert("TERN_BOT_PREAMBLE_FILE".into(), preamble_str.clone());
     env.insert("TERN_BOT_DATA_DIR".into(), data_dir.to_string_lossy().to_string());
     if let Some(tk) = clean_opt(chat.thread_key.as_deref()) {
         env.insert("TERN_BOT_THREAD_KEY".into(), tk.to_string());
+    }
+    for (k, v) in &overrides.extra_env {
+        env.insert(k.clone(), v.clone());
     }
 
     let same_agent = effective_agent_str.eq_ignore_ascii_case(&bot.agent);
@@ -138,6 +148,10 @@ pub fn build_launch_spec_with_overrides(
                 args.push(ext.to_string_lossy().to_string());
             }
             // [omp-persistent:end]
+            if let Some(ext) = &overrides.staff_sandbox_extension_file {
+                args.push("--extension".into());
+                args.push(ext.to_string_lossy().to_string());
+            }
             ("omp".to_string(), true)
         }
         BotAgent::Agy => {
@@ -241,7 +255,11 @@ pub fn build_headless_launch_spec(
         ));
     }
 
-    let cwd = home_dir.to_string_lossy().to_string();
+    let cwd = overrides
+        .cwd_override
+        .as_ref()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|| home_dir.to_string_lossy().to_string());
     let preamble_str = preamble_path.to_string_lossy().to_string();
 
     let mut env = HashMap::new();
@@ -249,12 +267,15 @@ pub fn build_headless_launch_spec(
     env.insert("TERN_BOT_SLUG".into(), bot.slug.clone());
     env.insert("TERN_BOT_HOST".into(), bot.host_name.clone());
     env.insert("TERN_BOT_ROLE".into(), bot.role.as_str().to_string());
-    env.insert("TERN_BOT_HOME".into(), cwd.clone());
+    env.insert("TERN_BOT_HOME".into(), home_dir.to_string_lossy().to_string());
     env.insert("TERN_BOT_CHAT_ID".into(), chat.id.clone());
     env.insert("TERN_BOT_PREAMBLE_FILE".into(), preamble_str.clone());
     env.insert("TERN_BOT_DATA_DIR".into(), data_dir.to_string_lossy().to_string());
     if let Some(tk) = clean_opt(chat.thread_key.as_deref()) {
         env.insert("TERN_BOT_THREAD_KEY".into(), tk.to_string());
+    }
+    for (k, v) in &overrides.extra_env {
+        env.insert(k.clone(), v.clone());
     }
 
     let same_agent = effective_agent_str.eq_ignore_ascii_case(&bot.agent);
@@ -289,6 +310,10 @@ pub fn build_headless_launch_spec(
                 args.push(ext.to_string_lossy().to_string());
             }
             // [omp-persistent:end]
+            if let Some(ext) = &overrides.staff_sandbox_extension_file {
+                args.push("--extension".into());
+                args.push(ext.to_string_lossy().to_string());
+            }
             args.push(prompt.to_string());
             "omp".to_string()
         }
@@ -397,7 +422,11 @@ pub fn build_tern_headless_launch_spec(
         ));
     }
 
-    let cwd = home_dir.to_string_lossy().to_string();
+    let cwd = overrides
+        .cwd_override
+        .as_ref()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|| home_dir.to_string_lossy().to_string());
     let preamble_str = preamble_path.to_string_lossy().to_string();
 
     let mut env = HashMap::new();
@@ -405,12 +434,15 @@ pub fn build_tern_headless_launch_spec(
     env.insert("TERN_BOT_SLUG".into(), bot.slug.clone());
     env.insert("TERN_BOT_HOST".into(), bot.host_name.clone());
     env.insert("TERN_BOT_ROLE".into(), bot.role.as_str().to_string());
-    env.insert("TERN_BOT_HOME".into(), cwd.clone());
+    env.insert("TERN_BOT_HOME".into(), home_dir.to_string_lossy().to_string());
     env.insert("TERN_BOT_CHAT_ID".into(), chat.id.clone());
     env.insert("TERN_BOT_PREAMBLE_FILE".into(), preamble_str.clone());
     env.insert("TERN_BOT_DATA_DIR".into(), data_dir.to_string_lossy().to_string());
     if let Some(tk) = clean_opt(chat.thread_key.as_deref()) {
         env.insert("TERN_BOT_THREAD_KEY".into(), tk.to_string());
+    }
+    for (k, v) in &overrides.extra_env {
+        env.insert(k.clone(), v.clone());
     }
 
     let same_agent = effective_agent_str.eq_ignore_ascii_case(&bot.agent);
@@ -444,6 +476,10 @@ pub fn build_tern_headless_launch_spec(
                 args.push(ext.to_string_lossy().to_string());
             }
             // [omp-persistent:end]
+            if let Some(ext) = &overrides.staff_sandbox_extension_file {
+                args.push("--extension".into());
+                args.push(ext.to_string_lossy().to_string());
+            }
             if !flat_prompt.is_empty() {
                 args.push(flat_prompt.clone());
             }
@@ -710,6 +746,7 @@ mod tests {
                 omp_extension_file: None,
                 skip_permissions: true,
                 is_new_session: false,
+                ..Default::default()
             },
         );
         assert_eq!(agy_spec.program, "agy");
@@ -743,6 +780,7 @@ mod tests {
                 omp_extension_file: Some(PathBuf::from("/tmp/omp-persistent.ts")),
                 skip_permissions: true,
                 is_new_session: false,
+                ..Default::default()
             },
         );
         assert_eq!(omp_spec.program, "omp");

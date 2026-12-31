@@ -1,6 +1,7 @@
 use std::fs;
 use std::path::PathBuf;
-use std::sync::{Mutex, RwLock};
+use std::sync::{Mutex, OnceLock, RwLock};
+use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -224,17 +225,101 @@ impl LocalEngine {
         trimmed.to_string()
     }
 
+    pub fn resolve_mail_wake_requested(params: &Value, default_when_unspecified: bool) -> bool {
+        if params.get("no_wake").and_then(Value::as_bool) == Some(true) {
+            return false;
+        }
+        let raw_mode = params
+            .get("wake_mode")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if raw_mode.is_some_and(|m| m.eq_ignore_ascii_case("passive")) {
+            return false;
+        }
+        match params.get("nudge").and_then(Value::as_bool) {
+            Some(true) => true,
+            Some(false) => {
+                // Legacy CLIs (pre-wake-by-default) send `{"nudge": false, "wake_mode": "auto"}`
+                // without `no_wake` or `wake_mode="passive"`. Treat explicit active wake_mode
+                // without `no_wake: true` as wake-requested; raw RPC `{"nudge": false}` (no
+                // wake_mode) or `wake_mode="relay_only"` stays passive.
+                raw_mode.is_some_and(|m| {
+                    !m.eq_ignore_ascii_case("passive") && !m.eq_ignore_ascii_case("relay_only")
+                })
+            }
+            None => default_when_unspecified,
+        }
+    }
+
+    pub fn detect_disk_binary_build_id(paths: &Paths) -> Option<String> {
+        type DiskCache = (PathBuf, u64, Option<SystemTime>, Option<String>);
+        static CACHE: OnceLock<Mutex<Option<DiskCache>>> = OnceLock::new();
+        let bin_name = if cfg!(windows) {
+            "tern-bot.exe"
+        } else {
+            "tern-bot"
+        };
+        let preferred = paths.root.join("bin").join(bin_name);
+        let bin = if preferred.is_file() {
+            preferred
+        } else {
+            let exe = std::env::current_exe().ok()?;
+            if !exe.is_file() {
+                return None;
+            }
+            exe
+        };
+        let meta = fs::metadata(&bin).ok()?;
+        let len = meta.len();
+        let mtime = meta.modified().ok();
+        let mutex = CACHE.get_or_init(|| Mutex::new(None));
+        if let Ok(guard) = mutex.lock()
+            && let Some((ref cp, clen, cmtime, ref cval)) = *guard
+            && cp == &bin
+            && clen == len
+            && cmtime == mtime
+        {
+            return cval.clone();
+        }
+        let mut cmd = std::process::Command::new(&bin);
+        cmd.arg("build-id");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let parsed = cmd
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| {
+                let s = String::from_utf8_lossy(&o.stdout);
+                let trimmed = s.trim();
+                crate::version::parse_build_id(trimmed).or_else(|| {
+                    (!trimmed.is_empty()).then(|| trimmed.to_string())
+                })
+            });
+        if let Ok(mut guard) = mutex.lock() {
+            *guard = Some((bin, len, mtime, parsed.clone()));
+        }
+        parsed
+    }
+
     fn build_ping_payload(&self) -> Value {
         let pstat = crate::remote_install::detect_local_installed_plugin_status();
         let pending_wakes_count = self
             .db
             .count_all_pending_wakes(crate::headless::MAX_WAKE_ATTEMPTS)
             .unwrap_or(0);
+        let disk_build_id = Self::detect_disk_binary_build_id(&self.paths);
         json!({
             "ok": true,
             "host": self.local_host_name(),
             "version": crate::version::PKG_VERSION,
             "build_id": crate::version::BUILD_ID,
+            "disk_build_id": disk_build_id,
             "os": crate::version::TARGET_OS,
             "arch": crate::version::TARGET_ARCH,
             "plugin_version": pstat.installed_stamp,
@@ -2578,7 +2663,7 @@ impl LocalEngine {
                     .get("wake_mode")
                     .and_then(Value::as_str)
                     .map(ToString::to_string);
-                let nudge_flag = params.get("nudge").and_then(Value::as_bool) == Some(true);
+                let nudge_flag = Self::resolve_mail_wake_requested(&params, false);
                 let is_remote_bot_target = to
                     .strip_prefix("bot:")
                     .and_then(|rest| rest.split_once('/').map(|(h, _)| h))
@@ -2754,7 +2839,7 @@ impl LocalEngine {
                     .unwrap_or(false);
                 let from_chat_param = params.get("from_chat_id").and_then(Value::as_str);
                 let from_pane_id = params.get("from_pane_id").and_then(Value::as_u64);
-                let nudge = params.get("nudge").and_then(Value::as_bool).unwrap_or(false);
+                let nudge = Self::resolve_mail_wake_requested(&params, false);
                 let wake_mode = params
                     .get("wake_mode")
                     .and_then(Value::as_str)

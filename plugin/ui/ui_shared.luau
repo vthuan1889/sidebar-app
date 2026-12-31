@@ -488,6 +488,8 @@ function M.host_transport_label(transport: string?): string
 		return "SSH"
 	elseif t == "tern_relay" then
 		return "Relay"
+	elseif t == "scoped_gateway" then
+		return "Gateway"
 	end
 	return "Host"
 end

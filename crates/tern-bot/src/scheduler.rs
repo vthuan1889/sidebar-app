@@ -556,6 +556,7 @@ fn dispatch_automation_execution(
             omp_extension_file,
             skip_permissions: true,
             is_new_session: false,
+            ..Default::default()
         };
         let host = if rec.host_name == "local" {
             hub.engine.local_host_name()

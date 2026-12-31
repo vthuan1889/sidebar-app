@@ -280,6 +280,17 @@ pub fn call_daemon_rpc_with_timeout(
     timeout: Duration,
 ) -> Result<serde_json::Value, String> {
     let (mut stream, ep) = connect_rpc_client(paths)?;
+    if !ep.build_id.is_empty() && ep.build_id != crate::version::BUILD_ID {
+        static WARNED_MISMATCH: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        if !WARNED_MISMATCH.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            eprintln!(
+                "[tern-bot] WARNING: cli_daemon_mismatch (cli={} != daemon={}); update or restart daemon",
+                crate::version::BUILD_ID,
+                ep.build_id
+            );
+        }
+    }
     stream.set_read_timeout(Some(timeout)).ok();
     let auth = serde_json::to_string(&AuthHello {
         token: ep.token,

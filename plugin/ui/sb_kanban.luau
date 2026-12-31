@@ -479,7 +479,7 @@ local function render_session_card(
 	-- Right summary & floating 1-click hover quick-actions
 	local meta = kit.el(cmain, "meta", "div", { class = "sb-card-meta" })
 	if sess.current then
-		kit.el(meta, "cur", "span", { class = "sb-cur-tag", text = "Đang mở", title = "Session đang hoạt động" })
+		kit.el(meta, "cur", "span", { class = "sb-cur-tag", text = "Đang xem", title = "Session đang hoạt động" })
 	end
 	if has_tabs and sess.folded == true then
 		if (sess.waiting_count or 0) > 0 then
@@ -802,24 +802,29 @@ function M.render(kit: any, scope: any, parent: any, model: any, q_lower: string
 				},
 			})
 			kit.el(toggle, "cv", "span", {
-				class = "sb-ico-sm",
+				class = "sb-ico-sm sb-stage-cv",
 				icon = if g.folded then "chev-r" else "chev",
 			})
-			kit.el(toggle, "dot", "span", { class = "sb-stage-dot stage-" .. g.id })
-			kit.el(toggle, "lbl", "span", { class = "sb-stage-lbl", text = g.label })
+			kit.el(toggle, "rl", "span", { class = "sb-stage-rule l" })
+			local pill = kit.el(toggle, "pill", "span", { class = "sb-stage-pill" })
+			kit.el(pill, "dot", "span", { class = "sb-stage-dot stage-" .. g.id })
+			kit.el(pill, "lbl", "span", { class = "sb-stage-lbl", text = g.label })
+			kit.el(toggle, "rr", "span", { class = "sb-stage-rule r" })
+
+			local rwrap = kit.el(head, "r", "div", { class = "sb-stage-r" })
 			if g.folded and stage_cur_sess ~= nil then
 				local cur_disp = display_session_name(stage_cur_sess)
-				kit.el(toggle, "cur", "span", {
+				kit.el(rwrap, "cur", "span", {
 					class = "sb-stage-cur",
 					text = cur_disp,
-					title = "Session đang mở: " .. cur_disp,
+					title = "Session đang xem: " .. cur_disp,
 				})
 			end
 
-			local bwrap = kit.el(head, "b", "div", { class = "sb-badges" })
+			local bwrap = kit.el(rwrap, "b", "div", { class = "sb-badges" })
 			render_badges(kit, bwrap, g.counts, bv)
 
-			local add_btn = kit.el(head, "add", "button", {
+			local add_btn = kit.el(rwrap, "add", "button", {
 				class = "sb-stage-add",
 				title = "Tạo session mới ở " .. g.label,
 				on = {
@@ -888,7 +893,7 @@ function M.render(kit: any, scope: any, parent: any, model: any, q_lower: string
 							text = tostring(#bots) .. " bot sessions",
 						})
 						if bot_has_cur and not expanded then
-							kit.el(pill, "cur", "span", { class = "sb-cur-tag", text = "Đang mở" })
+							kit.el(pill, "cur", "span", { class = "sb-cur-tag", text = "Đang xem" })
 						end
 						if expanded then
 							if g.id == "paused" then

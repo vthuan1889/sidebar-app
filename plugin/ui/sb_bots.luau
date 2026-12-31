@@ -570,7 +570,7 @@ local function render_bot_card(
 	local badges = kit.el(ctrl, "badges", "div", { class = "sb-bot-stat-badges" })
 	local wb_cnt = tonumber(bot.waiting_badge_count) or 0
 	if bot.is_current == true then
-		kit.el(badges, "cur", "span", { class = "sb-cur-tag", text = "Đang mở" })
+		kit.el(badges, "cur", "span", { class = "sb-cur-tag", text = "Đang xem" })
 	elseif wb_cnt > 0 then
 		local nyb = kit.el(badges, "ny", "span", { class = "sb-badge wait", title = "Cần trả lời" })
 		kit.el(nyb, "d", "span", { class = "sb-bdot st-waiting pulse" })
@@ -1274,7 +1274,7 @@ function M.render(kit: any, scope: any, parent: any, model: any, st: any, cb: an
 				local folded = (sg.folded == true) and (q_lower == "")
 				local meta = shared.BOT_STATUS_META[sg_id] or { label = tostring(sg.label or sg_id), cls = "bot-standby" }
 				local sec = kit.el(scroll, "bs_" .. sg_id, "section", {
-					class = "sb-stage"
+					class = "sb-stage stage-bot-" .. sg_id
 						.. (if folded then " folded" else "")
 						.. (if folded and has_cur then " has-cur" else ""),
 				})
@@ -1287,21 +1287,26 @@ function M.render(kit: any, scope: any, parent: any, model: any, st: any, cb: an
 						end,
 					},
 				})
-				kit.el(tg, "cv", "span", { class = "sb-ico-sm", icon = if folded then "chev-r" else "chev" })
-				kit.el(tg, "dot", "span", { class = "sb-stage-dot " .. meta.cls })
-				kit.el(tg, "lbl", "span", { class = "sb-stage-lbl", text = meta.label })
+				kit.el(tg, "cv", "span", { class = "sb-ico-sm sb-stage-cv", icon = if folded then "chev-r" else "chev" })
+				kit.el(tg, "rl", "span", { class = "sb-stage-rule l" })
+				local pill = kit.el(tg, "pill", "span", { class = "sb-stage-pill" })
+				kit.el(pill, "dot", "span", { class = "sb-stage-dot " .. meta.cls })
+				kit.el(pill, "lbl", "span", { class = "sb-stage-lbl", text = meta.label })
+				kit.el(tg, "rr", "span", { class = "sb-stage-rule r" })
+
+				local rwrap = kit.el(head, "r", "div", { class = "sb-stage-r" })
 				if folded and has_cur and cur_name then
-					kit.el(tg, "cur", "span", {
+					kit.el(rwrap, "cur", "span", {
 						class = "sb-stage-cur",
 						text = cur_name,
-						title = "Bot đang mở: " .. cur_name,
+						title = "Bot đang xem: " .. cur_name,
 					})
 				end
 				local cnt_cls = if sg_id == "working" and #filtered > 0
 					then "sb-badge run"
 					elseif sg_id == "active" and #filtered > 0 then "sb-badge live"
 					else "sb-badge total"
-				local cnt_el = kit.el(head, "cnt", "span", { class = cnt_cls })
+				local cnt_el = kit.el(rwrap, "cnt", "span", { class = cnt_cls })
 				if sg_id == "working" and #filtered > 0 then
 					kit.el(cnt_el, "d", "span", { class = "sb-bdot st-working" })
 				elseif sg_id == "active" and #filtered > 0 then
@@ -1384,7 +1389,7 @@ function M.render(kit: any, scope: any, parent: any, model: any, st: any, cb: an
 				local is_remote = (h.host_kind == "remote")
 				local inst_lbl, inst_tone = shared.install_state_info(h.install_state)
 
-				local sec = kit.el(scroll, "bh_" .. string.gsub(hname, "[^%w_%-]", "_"), "section", { class = "sb-stage" })
+				local sec = kit.el(scroll, "bh_" .. string.gsub(hname, "[^%w_%-]", "_"), "section", { class = "sb-stage sb-host-stage" })
 				local hh = kit.el(sec, "h", "div", { class = "sb-bhost-h" })
 				local tg = kit.el(hh, "tg", "button", {
 					class = "sb-stage-tg",

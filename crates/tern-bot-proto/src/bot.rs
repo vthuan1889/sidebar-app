@@ -358,6 +358,10 @@ pub struct BotWorkerSummary {
     pub started_at: i64,
 }
 
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct BotSummary {
     pub id: String,
@@ -393,6 +397,10 @@ pub struct BotSummary {
     pub workers: Vec<BotWorkerSummary>,
     #[serde(default)]
     pub open_items_count: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub unread_mail_count: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub failed_mail_count: u32,
     #[serde(default)]
     pub updated_at: i64,
 }

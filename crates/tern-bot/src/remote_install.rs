@@ -116,6 +116,10 @@ impl RemoteInstallCoordinator {
             .contains(&host_name.to_ascii_lowercase())
     }
 
+    pub fn in_flight_hosts(&self) -> Vec<String> {
+        self.in_flight.lock().unwrap().iter().cloned().collect()
+    }
+
     pub fn acquire_build_lock(&self, key: &str) -> Arc<Mutex<()>> {
         let mut locks = self.build_locks.lock().unwrap();
         Arc::clone(locks.entry(key.to_string()).or_insert_with(|| Arc::new(Mutex::new(()))))
@@ -1797,6 +1801,60 @@ pub fn spawn_provision_or_update(hub: Arc<Hub>, host_name: String, force: bool) 
         .ok();
 }
 
+struct InstallStateGuard<'a> {
+    hub: &'a Arc<Hub>,
+    host_name: String,
+    committed: bool,
+}
+
+impl<'a> InstallStateGuard<'a> {
+    fn new(hub: &'a Arc<Hub>, host_name: &str) -> Self {
+        Self {
+            hub,
+            host_name: host_name.to_string(),
+            committed: false,
+        }
+    }
+
+    fn commit(&mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for InstallStateGuard<'_> {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        if let Ok(Some(rec)) = self.hub.engine.db.get_remote_host(&self.host_name)
+            && matches!(
+                rec.install_state,
+                RemoteInstallState::Installing | RemoteInstallState::Updating
+            )
+        {
+            let fallback = if !rec.enabled {
+                RemoteInstallState::Disabled
+            } else if rec.installed_build_id.as_deref() == Some(version::BUILD_ID) {
+                RemoteInstallState::Ready
+            } else {
+                RemoteInstallState::Outdated
+            };
+            let _ = self.hub.engine.db.update_remote_host_install(
+                &self.host_name,
+                fallback,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            );
+            self.hub.broadcast_snapshot();
+        }
+    }
+}
+
 pub fn provision_or_update_host_sync(
     hub: &Arc<Hub>,
     host_name: &str,
@@ -1817,6 +1875,7 @@ pub fn provision_or_update_host_sync(
         RemoteInstallState::Installing
     };
 
+    let mut state_guard = InstallStateGuard::new(hub, host_name);
     set_step(hub, host_name, ui_state, "Đang chờ lượt cập nhật...");
     let _slot = hub.install_coord.acquire_concurrency_slot();
     if !is_host_still_enabled(hub, host_name) {
@@ -2044,7 +2103,9 @@ pub fn provision_or_update_host_sync(
         Ok(())
     })();
 
-    if let Err(err) = &res
+    if res.is_ok() {
+        state_guard.commit();
+    } else if let Err(err) = &res
         && is_host_still_enabled(hub, host_name)
     {
         let failed_key = combined_target_key();
@@ -2059,6 +2120,7 @@ pub fn provision_or_update_host_sync(
             Some(err),
             Some(Some(&failed_key)),
         );
+        state_guard.commit();
         hub.clear_remote_cache_online(host_name, Some(err.clone()));
         hub.broadcast_snapshot();
         hub.broadcast(HubToBridge::Notice {

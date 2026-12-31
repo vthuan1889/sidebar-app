@@ -305,18 +305,26 @@ fn host_disabled_by_default_and_mail_local_alias() {
         .unwrap_err();
     assert!(err.starts_with("host_disabled:"));
 
-    // Normalize bot:local/<slug> in mail.send & mail.check.
+    // Normalize bot:local/<slug> in mail.send & mail.check (local bot must exist under fail-closed validation).
     hub.engine
-        .handle_rpc(RpcRequest {
-            id: "s1".into(),
-            method: "mail.send".into(),
-            params: json!({
-                "from": "owner",
-                "to": "bot:local/orch",
-                "subject": "Ping",
-                "body": "Hello",
-            }),
-        });
+        .create_bot(tern_bot_proto::CreateBotInput {
+            host: "TT-PC-2".into(),
+            name: "Orch".into(),
+            slug: Some("orch".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let send_res = hub.engine.handle_rpc(RpcRequest {
+        id: "s1".into(),
+        method: "mail.send".into(),
+        params: json!({
+            "from": "owner",
+            "to": "bot:local/orch",
+            "subject": "Ping",
+            "body": "Hello",
+        }),
+    });
+    assert!(send_res.ok, "{:?}", send_res.error);
     let checked = hub.engine.handle_rpc(RpcRequest {
         id: "c1".into(),
         method: "mail.check".into(),
@@ -403,4 +411,240 @@ fn migration_v5_adds_plugin_columns_safely() {
 
     drop(db);
     let _ = std::fs::remove_dir_all(&paths.root);
+}
+
+#[test]
+fn provision_offline_host_does_not_strand_updating_state() {
+    let paths = temp_paths("offline_no_strand");
+    let eng = Arc::new(LocalEngine::open(paths.clone()).unwrap());
+    eng.set_local_host_name("TT-PC-2");
+    let hub = Arc::new(Hub::new(Arc::clone(&eng)));
+
+    hub.apply_fleet_snapshot(FleetSnapshot {
+        hosts: vec![
+            FleetHost {
+                id: 0,
+                name: "TT-PC-2".into(),
+                kind: "local".into(),
+                address: None,
+                state: "connected".into(),
+                current: true,
+                rtt_ms: None,
+            },
+            FleetHost {
+                id: 7,
+                name: "TTKK2".into(),
+                kind: "remote".into(),
+                address: Some("thuanvo@100.88.81.2".into()),
+                state: "disconnected".into(),
+                current: false,
+                rtt_ms: None,
+            },
+        ],
+        sessions: vec![],
+        focused_pane: None,
+        focused_tab: None,
+        focused_session: None,
+    });
+    eng.db.set_remote_host_enabled("TTKK2", true).unwrap();
+    eng.db
+        .update_remote_host_install(
+            "TTKK2",
+            RemoteInstallState::Outdated,
+            None,
+            Some("windows"),
+            Some("x86_64"),
+            Some(r"C:\Users\thuanvo\.tern-bots\bin\tern-bot.exe"),
+            Some("0.1.0+old000000000"),
+            None,
+            None,
+        )
+        .unwrap();
+
+    let err = tern_bot::remote_install::provision_or_update_host_sync(&hub, "TTKK2", false)
+        .unwrap_err();
+    assert!(err.starts_with("host_offline:"), "unexpected error: {err}");
+
+    let rec = eng.db.get_remote_host("TTKK2").unwrap().unwrap();
+    assert_eq!(
+        rec.install_state,
+        RemoteInstallState::Outdated,
+        "offline early return must not leave host stranded in Updating/Installing"
+    );
+    assert_eq!(rec.install_step, None);
+    assert_eq!(rec.last_failed_build_id, None);
+
+    drop(hub);
+    let _ = std::fs::remove_dir_all(&paths.root);
+}
+
+#[test]
+fn orphaned_updating_state_heals_and_never_blocks_sync_or_snapshot() {
+    struct MockHost;
+    impl tern_bot::transport::HostTransport for MockHost {
+        fn transport_kind(&self) -> tern_bot_proto::HostTransportKind {
+            tern_bot_proto::HostTransportKind::Ssh
+        }
+        fn is_online(&self) -> bool {
+            true
+        }
+        fn call(
+            &self,
+            method: &str,
+            _params: serde_json::Value,
+            _t: Duration,
+        ) -> Result<serde_json::Value, String> {
+            let ping = json!({
+                "ok": true,
+                "host": "TTKK2",
+                "version": "0.1.0",
+                "build_id": version::BUILD_ID,
+                "os": "windows",
+                "arch": "x86_64",
+                "has_tern": true,
+                "plugin_linked": true,
+            });
+            match method {
+                "ping" => Ok(ping),
+                "host.sync_bundle" => Ok(json!({
+                    "ping": ping,
+                    "bots": [],
+                    "items": [],
+                    "automations": [],
+                    "pending_wakes": [],
+                })),
+                other => Err(format!("unexpected method: {other}")),
+            }
+        }
+    }
+
+    let paths = temp_paths("orphan_heal");
+    let eng = Arc::new(LocalEngine::open(paths.clone()).unwrap());
+    eng.set_local_host_name("TT-PC-2");
+    let hub = Arc::new(Hub::new(Arc::clone(&eng)));
+    hub.register_transport("TTKK2", Arc::new(MockHost));
+
+    hub.apply_fleet_snapshot(FleetSnapshot {
+        hosts: vec![
+            FleetHost {
+                id: 0,
+                name: "TT-PC-2".into(),
+                kind: "local".into(),
+                address: None,
+                state: "connected".into(),
+                current: true,
+                rtt_ms: None,
+            },
+            FleetHost {
+                id: 7,
+                name: "TTKK2".into(),
+                kind: "remote".into(),
+                address: Some("thuanvo@100.88.81.2".into()),
+                state: "connected".into(),
+                current: false,
+                rtt_ms: Some(1.0),
+            },
+        ],
+        sessions: vec![],
+        focused_pane: None,
+        focused_tab: None,
+        focused_session: None,
+    });
+    eng.db.set_remote_host_enabled("TTKK2", true).unwrap();
+    eng.db
+        .update_remote_host_install(
+            "TTKK2",
+            RemoteInstallState::Updating,
+            Some("Đang chờ lượt cập nhật..."),
+            Some("windows"),
+            Some("x86_64"),
+            Some(r"C:\Users\thuanvo\.tern-bots\bin\tern-bot.exe"),
+            Some(version::BUILD_ID),
+            None,
+            None,
+        )
+        .unwrap();
+
+    // Snapshot must not expose orphaned Updating or stale install_step when nothing is in flight.
+    let before = hub.build_bots_snapshot();
+    let h_before = before
+        .hosts
+        .iter()
+        .find(|h| h.host_name == "TTKK2")
+        .expect("TTKK2 present in snapshot");
+    assert_ne!(
+        h_before.install_state,
+        RemoteInstallState::Updating,
+        "snapshot must not report orphaned Updating without an in-flight install"
+    );
+    assert_eq!(h_before.install_step, None);
+
+    // Periodic sync must heal the orphaned row and sync the host back online.
+    hub.sync_enabled_remote_hosts();
+
+    let after = hub.build_bots_snapshot();
+    let h_after = after
+        .hosts
+        .iter()
+        .find(|h| h.host_name == "TTKK2")
+        .expect("TTKK2 present after sync");
+    assert!(h_after.online, "TTKK2 should come back online after healing");
+    assert_eq!(h_after.install_state, RemoteInstallState::Ready);
+
+    let rec = eng.db.get_remote_host("TTKK2").unwrap().unwrap();
+    assert_eq!(rec.install_state, RemoteInstallState::Ready);
+    assert_eq!(rec.install_step, None);
+
+    drop(hub);
+    let _ = std::fs::remove_dir_all(&paths.root);
+}
+
+#[test]
+fn shift_left_remote_install_invariants() {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let read_prod = |rel: &str| -> String {
+        let raw = std::fs::read_to_string(manifest_dir.join(rel))
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"))
+            .replace("\r\n", "\n");
+        raw.split("\n#[cfg(test)]\nmod tests")
+            .next()
+            .unwrap_or(&raw)
+            .to_string()
+    };
+
+    let ri = read_prod("src/remote_install.rs");
+    assert!(
+        ri.contains("struct InstallStateGuard") && ri.contains("impl Drop for InstallStateGuard"),
+        "remote_install.rs must guard install_state transitions with RAII Drop cleanup"
+    );
+
+    let daemon = read_prod("src/daemon.rs");
+    assert!(
+        daemon.contains("recover_orphaned_remote_installs("),
+        "daemon.rs must call recover_orphaned_remote_installs( on startup"
+    );
+
+    let hub = read_prod("src/hub.rs");
+    let sync_start = hub
+        .find("pub fn sync_enabled_remote_hosts(")
+        .expect("hub.rs must define sync_enabled_remote_hosts");
+    let sync_window_end = (sync_start + 800).min(hub.len());
+    assert!(
+        hub[sync_start..sync_window_end].contains("recover_orphaned_remote_installs("),
+        "sync_enabled_remote_hosts must call recover_orphaned_remote_installs("
+    );
+
+    let needle = "RemoteInstallState::Installing | RemoteInstallState::Updating";
+    let mut from = 0usize;
+    while let Some(rel_idx) = hub[from..].find(needle) {
+        let idx = from + rel_idx;
+        let win_start = idx.saturating_sub(250);
+        let win_end = (idx + needle.len() + 250).min(hub.len());
+        let window = &hub[win_start..win_end];
+        assert!(
+            window.contains("in_flight"),
+            "hub.rs checks `{needle}` without checking `in_flight` nearby:\n{window}"
+        );
+        from = idx + needle.len();
+    }
 }

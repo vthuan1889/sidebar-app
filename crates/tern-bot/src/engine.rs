@@ -99,6 +99,11 @@ impl LocalEngine {
         if let Some(f) = custom {
             return f(slug, chat_id, thread_key);
         }
+        if let Some(lock) = crate::headless::read_lock_info(&self.paths.bot_home(slug), chat_id)
+            && crate::headless::is_pid_alive(lock.pid)
+        {
+            return Ok(lock.pid);
+        }
         crate::headless::spawn_detached_headless_turn(&self.paths, slug, chat_id, thread_key)
     }
 
@@ -112,6 +117,94 @@ impl LocalEngine {
             return format!("bot:{}/{}", self.local_host_name(), slug);
         }
         trimmed.to_string()
+    }
+
+    pub fn resolve_and_validate_mail_target(&self, raw_to: &str) -> Result<String, String> {
+        let trimmed = raw_to.trim();
+        if trimmed.is_empty() {
+            return Err("invalid_recipient: empty recipient address".into());
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("auto:") || lower.starts_with("group:") || lower.starts_with("item:") {
+            return Err(format!(
+                "invalid_recipient: cannot send mail to '{trimmed}' (system sender is not a mailbox)"
+            ));
+        }
+        if matches!(lower.as_str(), "owner" | "coordinator" | "worker")
+            || lower.starts_with("owner:")
+        {
+            return Ok(trimmed.to_string());
+        }
+        if lower.starts_with("dispatch:") {
+            let rest = trimmed[9..].trim();
+            if rest.is_empty() {
+                return Err("invalid_recipient: empty dispatch id".into());
+            }
+            return Ok(format!("dispatch:{rest}"));
+        }
+
+        let local_host = self.local_host_name();
+        let (host_raw, slug_raw) = if lower.starts_with("bot:") {
+            let rest = trimmed[4..].trim();
+            if let Some((h, s)) = rest.split_once('/') {
+                (h.trim(), s.trim())
+            } else {
+                (local_host.as_str(), rest)
+            }
+        } else if let Some((h, s)) = trimmed.split_once('/') {
+            (h.trim(), s.trim())
+        } else {
+            if is_valid_slug(trimmed) && self.db.get_bot_by_slug(trimmed)?.is_some() {
+                return Ok(format!("bot:{local_host}/{trimmed}"));
+            }
+            return Err(format!(
+                "invalid_recipient: unknown target '{trimmed}' (use 'bot:<host>/<slug>' or 'dispatch:<id>')"
+            ));
+        };
+
+        if host_raw.is_empty() {
+            return Err(format!(
+                "invalid_recipient: missing host in target '{trimmed}'"
+            ));
+        }
+        if !is_valid_slug(slug_raw) {
+            return Err(format!(
+                "invalid_recipient: invalid bot slug '{slug_raw}'"
+            ));
+        }
+        let resolved_host = if host_raw.eq_ignore_ascii_case("local") {
+            local_host.as_str()
+        } else {
+            host_raw
+        };
+        if resolved_host.eq_ignore_ascii_case(&local_host)
+            && self.db.get_bot_by_slug(slug_raw)?.is_none()
+        {
+            return Err(format!(
+                "bot_not_found: target bot '{resolved_host}/{slug_raw}' does not exist"
+            ));
+        }
+        Ok(format!("bot:{resolved_host}/{slug_raw}"))
+    }
+
+    pub fn validate_replyable_sender(from_addr: &str) -> Result<(), String> {
+        let lower = from_addr.trim().to_ascii_lowercase();
+        if lower.starts_with("auto:") {
+            return Err(format!(
+                "invalid_reply_target: cannot reply to automation '{from_addr}'; report with 'tern-bot auto report --run <run-id> --status succeeded --summary ...'"
+            ));
+        }
+        if lower.starts_with("group:") {
+            return Err(format!(
+                "invalid_reply_target: cannot mail-reply to group '{from_addr}'; post with 'tern-bot group post <group-id> --from <bot> --text-file -'"
+            ));
+        }
+        if lower.starts_with("item:") {
+            return Err(format!(
+                "invalid_reply_target: cannot mail-reply to item '{from_addr}'; comment with 'tern-bot item comment <id> --text ...'"
+            ));
+        }
+        Ok(())
     }
 
     pub fn normalize_from_addr(&self, raw: &str) -> String {
@@ -161,10 +254,22 @@ impl LocalEngine {
     pub fn list_bots(&self) -> Result<Vec<BotSummary>, String> {
         let mut bots = self.db.list_bots_summary()?;
         let cur_host = self.local_host_name();
+        let mail_badges = self.db.count_mail_badges_by_bot().unwrap_or_default();
         for b in &mut bots {
             if b.host_name == "local" && cur_host != "local" {
                 b.host_name = cur_host.clone();
             }
+            let primary_key = format!("bot:{}/{}", b.host_name, b.slug).to_ascii_lowercase();
+            let (mut unread, mut failed) = mail_badges.get(&primary_key).copied().unwrap_or((0, 0));
+            if !b.host_name.eq_ignore_ascii_case("local") {
+                let alias_key = format!("bot:local/{}", b.slug).to_ascii_lowercase();
+                if let Some((au, af)) = mail_badges.get(&alias_key).copied() {
+                    unread = unread.saturating_add(au);
+                    failed = failed.saturating_add(af);
+                }
+            }
+            b.unread_mail_count = unread;
+            b.failed_mail_count = failed;
             let bot_home = self.paths.bot_home(&b.slug);
             b.home_dir = Some(bot_home.to_string_lossy().to_string());
             let mut next_dirs = b.working_dirs.clone();
@@ -358,6 +463,18 @@ impl LocalEngine {
         self.read_home(slug)
     }
 
+    fn is_generic_chat_tab_title(title: &str) -> bool {
+        let lower = title.trim().to_ascii_lowercase();
+        matches!(lower.as_str(), "" | "new task chat" | "chat" | "home")
+    }
+
+    fn non_generic_tab_title(title: Option<&str>) -> Option<String> {
+        title
+            .map(str::trim)
+            .filter(|s| !Self::is_generic_chat_tab_title(s))
+            .map(ToString::to_string)
+    }
+
     pub fn prepare_open_chat(
         &self,
         slug: &str,
@@ -496,8 +613,10 @@ impl LocalEngine {
             .clone()
             .unwrap_or_else(|| format!("bot:{}", rec.slug));
         let host = self.resolved_host(&rec);
-        let resolved_tab_title = tab_title.or_else(|| {
-            (chat.kind != "home" && !chat.title.trim().is_empty()).then(|| chat.title.clone())
+        let resolved_tab_title = Self::non_generic_tab_title(tab_title.as_deref()).or_else(|| {
+            (chat.kind != "home")
+                .then(|| Self::non_generic_tab_title(Some(&chat.title)))
+                .flatten()
         });
 
         Ok(OpenChatPrepared {
@@ -539,6 +658,9 @@ impl LocalEngine {
                 "chat_not_found: '{chat_id}' does not belong to '{slug}'"
             ));
         }
+        let promoted_tab_title = (chat.kind != "home")
+            .then(|| Self::non_generic_tab_title(Some(&chat.title)))
+            .flatten();
         if chat.tern_pane_id.is_some() {
             return self.prepare_open_chat_with_options(
                 slug,
@@ -549,7 +671,7 @@ impl LocalEngine {
                 None,
                 focus,
                 LaunchOverrides::default(),
-                Some(chat.title.clone()),
+                promoted_tab_title,
             );
         }
         let home_dir = self.paths.bot_home(&rec.slug);
@@ -575,7 +697,7 @@ impl LocalEngine {
                         source_session_name,
                         target_session_name,
                         focus,
-                        tab_title: Some(chat.title.clone()),
+                        tab_title: promoted_tab_title,
                     },
                     chat,
                 });
@@ -618,7 +740,7 @@ impl LocalEngine {
                     initial_prompt: None,
                     existing_pane_id: None,
                     focus,
-                    tab_title: Some(chat.title.clone()),
+                    tab_title: promoted_tab_title,
                 },
                 chat,
             });
@@ -632,7 +754,7 @@ impl LocalEngine {
             None,
             focus,
             LaunchOverrides::default(),
-            Some(chat.title.clone()),
+            promoted_tab_title,
         )
     }
 
@@ -2370,7 +2492,7 @@ impl LocalEngine {
             }
             "mail.send" | "mail.deliver" => {
                 let from = self.normalize_from_addr(req_str(&params, "from")?);
-                let to = self.normalize_local_bot_addr(req_str(&params, "to")?);
+                let to = self.resolve_and_validate_mail_target(req_str(&params, "to")?)?;
                 let body = req_str(&params, "body")?;
                 let msg_type = params
                     .get("msg_type")
@@ -2643,6 +2765,7 @@ impl LocalEngine {
                     .db
                     .get_mail(id)?
                     .ok_or_else(|| format!("message_not_found: '{id}'"))?;
+                Self::validate_replyable_sender(&orig.from_addr)?;
                 let (effective_from, resolved_from_chat_id) = if from_was_default
                     && raw_from == "coordinator"
                     && let Some(pid) = from_pane_id
@@ -2726,6 +2849,81 @@ impl LocalEngine {
                     .unwrap_or_default();
                 let chat_id = req_str(&params, "chat_id")?;
                 let updated = self.db.set_mails_to_chat_id_if_null(&ids, chat_id)?;
+                Ok(json!({ "ok": true, "updated": updated }))
+            }
+            "mail.list_for_bot" => {
+                let slug = req_str(&params, "slug")?;
+                let limit = params.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize;
+                let bot_addr = format!("bot:{}/{slug}", self.local_host_name());
+                let alias_addr = format!("bot:local/{slug}");
+                let messages = self.db.list_bot_mails(&bot_addr, &alias_addr, limit)?;
+                Ok(json!({ "messages": messages }))
+            }
+            "mail.arm_wake" => {
+                let mail_id = req_str(&params, "mail_id")?;
+                let wake_mode = params
+                    .get("wake_mode")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("auto");
+                let mail = self
+                    .db
+                    .reset_and_arm_mail_for_wake(mail_id, wake_mode)?
+                    .ok_or_else(|| format!("message_not_found: '{mail_id}'"))?;
+                if let Some(rest) = mail.to_addr.strip_prefix("bot:") {
+                    let (t_host, t_slug) = rest.split_once('/').unwrap_or(("local", rest));
+                    if (t_host.eq_ignore_ascii_case("local")
+                        || t_host.eq_ignore_ascii_case(&self.local_host_name()))
+                        && self.db.get_bot_by_slug(t_slug).ok().flatten().is_some()
+                    {
+                        let _ = crate::headless::write_mail_file(&self.paths.bot_home(t_slug), &mail);
+                    }
+                }
+                Ok(json!({ "mail": mail }))
+            }
+            "mail.ack" => {
+                let mail_id = req_str(&params, "mail_id")?;
+                let acked = self.db.ack_mail_by_id(mail_id)?;
+                Ok(json!({ "ok": true, "acked": acked }))
+            }
+            "mail.passive_notes" => {
+                let to = self.normalize_local_bot_addr(req_str(&params, "to_addr")?);
+                let slug = to
+                    .strip_prefix("bot:")
+                    .and_then(|rest| rest.split_once('/').map(|(_, s)| s))
+                    .unwrap_or("");
+                let alias_addr = if slug.is_empty() {
+                    to.clone()
+                } else {
+                    format!("bot:local/{slug}")
+                };
+                let limit = params.get("limit").and_then(Value::as_u64).unwrap_or(5) as usize;
+                let messages = self.db.list_unacked_passive_notes(&to, &alias_addr, limit)?;
+                if !slug.is_empty() && self.db.get_bot_by_slug(slug).ok().flatten().is_some() {
+                    let home = self.paths.bot_home(slug);
+                    for m in &messages {
+                        let _ = crate::headless::write_mail_file(&home, m);
+                    }
+                }
+                Ok(json!({ "messages": messages }))
+            }
+            "mail.mark_passive_acked" => {
+                let ids: Vec<String> = params
+                    .get("mail_ids")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(ToString::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let delivery_tag = params
+                    .get("delivery_tag")
+                    .and_then(Value::as_str)
+                    .unwrap_or("passive_digest");
+                let updated = self.db.mark_passive_mails_acked(&ids, delivery_tag)?;
                 Ok(json!({ "ok": true, "updated": updated }))
             }
             "auto.create" => {
@@ -3230,5 +3428,186 @@ fn split_err(err: &str) -> (&str, &str) {
         (code.trim(), msg.trim())
     } else {
         ("error", err)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::headless::{HeadlessLockInfo, headless_lock_path, write_lock_info};
+
+    fn temp_engine(tag: &str) -> LocalEngine {
+        let dir = std::env::temp_dir().join(format!(
+            "tern_bot_eng_{tag}_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let eng = LocalEngine::open(Paths { root: dir }).unwrap();
+        eng.set_local_host_name("TT-PC-2");
+        eng
+    }
+
+    fn create_test_bot(eng: &LocalEngine, slug: &str) -> BotSummary {
+        eng.create_bot(CreateBotInput {
+            host: "TT-PC-2".into(),
+            name: slug.into(),
+            slug: Some(slug.into()),
+            purpose: "test".into(),
+            template: None,
+            agent: Some("omp".into()),
+            model: None,
+            effort: None,
+            role: Some(BotRole::WorkerBot),
+            default_cwd: None,
+            working_dirs: Vec::new(),
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn prepare_open_chat_omits_generic_tab_titles() {
+        let eng = temp_engine("open_chat_titles");
+        let bot = create_test_bot(&eng, "titlebot");
+
+        let unnamed = eng
+            .prepare_open_chat(&bot.slug, None, true, None, None, true)
+            .unwrap();
+        assert_eq!(unnamed.chat.title, "New Task Chat");
+        match unnamed.op {
+            UiCommandOp::OpenBotChat { tab_title, .. } => assert_eq!(tab_title, None),
+            other => panic!("expected OpenBotChat, got {other:?}"),
+        }
+
+        let explicit_placeholder = eng
+            .prepare_open_chat(&bot.slug, None, true, Some("New Task Chat"), None, true)
+            .unwrap();
+        match explicit_placeholder.op {
+            UiCommandOp::OpenBotChat { tab_title, .. } => assert_eq!(tab_title, None),
+            other => panic!("expected OpenBotChat, got {other:?}"),
+        }
+
+        let custom = eng
+            .prepare_open_chat(&bot.slug, None, true, Some("Refactor Auth API"), None, true)
+            .unwrap();
+        match custom.op {
+            UiCommandOp::OpenBotChat { tab_title, .. } => {
+                assert_eq!(tab_title.as_deref(), Some("Refactor Auth API"));
+            }
+            other => panic!("expected OpenBotChat, got {other:?}"),
+        }
+
+        let thread_chat = eng
+            .db
+            .create_thread_chat(
+                &bot.id,
+                "thread",
+                "Item #8",
+                "omp",
+                Some(format!("bot:{}", bot.slug)),
+                Some("item:8"),
+                None,
+            )
+            .unwrap();
+        let reopened_thread = eng
+            .prepare_open_chat(&bot.slug, Some(&thread_chat.id), false, None, None, true)
+            .unwrap();
+        match reopened_thread.op {
+            UiCommandOp::OpenBotChat { tab_title, .. } => {
+                assert_eq!(tab_title.as_deref(), Some("Item #8"));
+            }
+            other => panic!("expected OpenBotChat, got {other:?}"),
+        }
+
+        let reopened_generic = eng
+            .prepare_open_chat(&bot.slug, Some(&unnamed.chat.id), false, None, None, true)
+            .unwrap();
+        match reopened_generic.op {
+            UiCommandOp::OpenBotChat { tab_title, .. } => assert_eq!(tab_title, None),
+            other => panic!("expected OpenBotChat, got {other:?}"),
+        }
+
+        let _ = fs::remove_dir_all(&eng.paths.root);
+    }
+
+    #[test]
+    fn prepare_promote_headless_omits_generic_tab_titles() {
+        let eng = temp_engine("promote_titles");
+        let bot = create_test_bot(&eng, "promotebot");
+        let bot_home = eng.paths.bot_home(&bot.slug);
+
+        let generic_chat = eng
+            .db
+            .create_thread_chat(
+                &bot.id,
+                "task",
+                "New Task Chat",
+                "omp",
+                Some(format!("bot:{}", bot.slug)),
+                None,
+                None,
+            )
+            .unwrap();
+        let item_chat = eng
+            .db
+            .create_thread_chat(
+                &bot.id,
+                "thread",
+                "Item #42",
+                "omp",
+                Some(format!("bot:{}", bot.slug)),
+                Some("item:42"),
+                None,
+            )
+            .unwrap();
+
+        let lp_generic = headless_lock_path(&bot_home, &generic_chat.id);
+        fs::create_dir_all(lp_generic.parent().unwrap()).unwrap();
+        write_lock_info(
+            &lp_generic,
+            &HeadlessLockInfo {
+                pid: std::process::id(),
+                child_pid: None,
+                tern_pane_id: Some(101),
+                tern_session_name: Some("hl:promotebot".into()),
+                started_at: now_unix_ms(),
+                agent: "omp".into(),
+                thread_key: "task".into(),
+            },
+        )
+        .unwrap();
+        let prep_generic = eng
+            .prepare_promote_headless(&bot.slug, &generic_chat.id, true)
+            .unwrap();
+        match prep_generic.op {
+            UiCommandOp::PromoteHeadlessPane { tab_title, .. } => assert_eq!(tab_title, None),
+            other => panic!("expected PromoteHeadlessPane, got {other:?}"),
+        }
+
+        let lp_item = headless_lock_path(&bot_home, &item_chat.id);
+        write_lock_info(
+            &lp_item,
+            &HeadlessLockInfo {
+                pid: std::process::id(),
+                child_pid: None,
+                tern_pane_id: Some(102),
+                tern_session_name: Some("hl:promotebot".into()),
+                started_at: now_unix_ms(),
+                agent: "omp".into(),
+                thread_key: "item:42".into(),
+            },
+        )
+        .unwrap();
+        let prep_item = eng
+            .prepare_promote_headless(&bot.slug, &item_chat.id, true)
+            .unwrap();
+        match prep_item.op {
+            UiCommandOp::PromoteHeadlessPane { tab_title, .. } => {
+                assert_eq!(tab_title.as_deref(), Some("Item #42"));
+            }
+            other => panic!("expected PromoteHeadlessPane, got {other:?}"),
+        }
+
+        let _ = fs::remove_dir_all(&eng.paths.root);
     }
 }

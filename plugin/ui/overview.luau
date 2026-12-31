@@ -49,6 +49,8 @@ local st: { [string]: any } = {
 	memory_draft = nil :: string?,
 	soul_base = "",
 	memory_base = "",
+	mail_filter = "all",
+	expanded_mail_ids = {} :: { [string]: boolean },
 	-- Automations & Groups UI state
 	ag_subtab = "automations",
 	ag_bot_filter = "",
@@ -74,7 +76,11 @@ local cb = {
 		st.tab = "bots"
 		st.selected_bot_ref = bref
 		st.bot_detail_tab = detail_tab or "items"
-		shared.send(u, "select_bot", { bot_ref = bref, fetch_home = (st.bot_detail_tab == "soul") })
+		shared.send(u, "select_bot", {
+			bot_ref = bref,
+			fetch_home = (st.bot_detail_tab == "soul"),
+			fetch_mail = (st.bot_detail_tab == "mail"),
+		})
 		draw(u)
 	end,
 }
@@ -112,7 +118,7 @@ draw = function(u: any)
 			pending_m += 1
 		end
 	end
-	local att_total = #(att.waiting or {}) + #(att.unread or {}) + #(att.marked or {})
+	local att_total = #(att.waiting or {}) + #(att.unread or {}) + #(att.marked or {}) + #(att.failed_bot_mail or {})
 
 	local is_popout = (model and model.popout == true)
 	local root_props = {

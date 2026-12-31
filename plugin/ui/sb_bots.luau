@@ -420,6 +420,7 @@ local function render_bot_card(
 					table.insert(rows, "-")
 				end
 				table.insert(rows, { id = "detail", label = "Chi tiết Bot" })
+				table.insert(rows, { id = "mail", label = "Hộp thư (Mail)" })
 				table.insert(rows, { id = "automations", label = "Automations" })
 				table.insert(rows, { id = "soul", label = "SOUL & MEMORY" })
 				table.insert(rows, { id = "add_wdir", label = "Thêm thư mục làm việc…" })
@@ -452,6 +453,8 @@ local function render_bot_card(
 					trigger_close_session(u, st, hkey, bot)
 				elseif id == "detail" then
 					shared.send(u, "open_overview", { tab = "bots", bot_ref = bref, detail_tab = "items" })
+				elseif id == "mail" then
+					shared.send(u, "open_overview", { tab = "bots", bot_ref = bref, detail_tab = "mail" })
 				elseif id == "automations" then
 					shared.send(u, "open_overview", { tab = "bots", bot_ref = bref, detail_tab = "automations" })
 				elseif id == "soul" then

@@ -341,6 +341,7 @@ function M.collect(cx: WindowCx): { [string]: any }
 			local safe_tab_title: string? = if type(t.title) == "string"
 					and t.title ~= ""
 					and t.title ~= agy.SIDEBAR_TITLE
+					and not state.is_placeholder_tab_name(t.title)
 				then t.title
 				else nil
 
@@ -544,7 +545,12 @@ function M.collect(cx: WindowCx): { [string]: any }
 			end
 			sess_status = state.merge_status(sess_status, tab_status)
 
-			local first_label: string? = if t.name and t.name ~= "" and t.name ~= agy.SIDEBAR_TITLE
+			local is_placeholder_name = type(t.name) == "string" and state.is_placeholder_tab_name(t.name)
+			local has_user_tab_name = type(t.name) == "string"
+				and t.name ~= ""
+				and t.name ~= agy.SIDEBAR_TITLE
+				and not is_placeholder_name
+			local first_label: string? = if has_user_tab_name
 				then t.name
 				elseif primary_user_title and primary_user_title ~= "" then primary_user_title
 				elseif safe_tab_title then safe_tab_title
@@ -555,13 +561,13 @@ function M.collect(cx: WindowCx): { [string]: any }
 			if tab_stripped ~= "" then
 				tab_title = tab_stripped
 			end
-			local has_user_tab_name = type(t.name) == "string" and t.name ~= "" and t.name ~= agy.SIDEBAR_TITLE
 			if not has_user_tab_name and first_label then
 				local native_tab_title = agy.strip_leading_title_icon(t.title or "")
 				local needs_override = tab_has_agy_pane
+					or is_placeholder_name
 					or native_tab_title == ""
 					or native_tab_title == agy.SIDEBAR_TITLE
-				if needs_override and tab_title ~= "" and tab_title ~= native_tab_title then
+				if needs_override and tab_title ~= "" and (is_placeholder_name or tab_title ~= native_tab_title) then
 					next_chrome_tab_titles[t.id] = tab_title
 				end
 			end
@@ -585,7 +591,7 @@ function M.collect(cx: WindowCx): { [string]: any }
 					id = t.id,
 					pos = next_pos,
 					title = agy.short_utf8(tab_title, 90),
-					name = t.name,
+					name = if has_user_tab_name then t.name else nil,
 					cwd = agy.normalize_cwd_for_host(t.cwd, host_kind),
 					active = is_cur_sess and (t.id == active_tab_id),
 					busy = tab_busy,

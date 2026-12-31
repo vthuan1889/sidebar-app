@@ -1313,4 +1313,150 @@ end
 check(s16_bot ~= nil and same_list(s16_bot.working_dirs, { "D:\\Developer\\Studio" }), "s16 bot model exposes only main working dir")
 check(s16_sess ~= nil and same_list(s16_sess.working_dirs, { "D:\\Developer\\Studio" }), "s16 session model exposes only main working dir")
 
+-- 17. Placeholder "New Task Chat" tab names fall back to live pane titles everywhere while real custom/item names persist
+state.reset_for_test()
+check(state.is_generic_chat_title("New Task Chat") == true, "is_generic_chat_title matches New Task Chat")
+check(state.is_generic_chat_title("Item #8") == false, "is_generic_chat_title preserves Item #8")
+check(state.is_placeholder_tab_name("New Task Chat") == true, "is_placeholder_tab_name matches New Task Chat")
+check(state.is_placeholder_tab_name("Home") == false, "is_placeholder_tab_name does not match Home")
+
+local s17_snap = {
+	hosts = { { id = 5, name = "TTKK1", kind = "remote", state = "connected" } },
+	sessions = {
+		{
+			id = 170,
+			name = "bot:video-channel-loi-co-nhan",
+			host_id = 5,
+			host_name = "TTKK1",
+			host_kind = "remote",
+			host_state = "connected",
+			tabs = {
+				{
+					id = 171,
+					pos = 1,
+					name = "New Task Chat",
+					title = "New Task Chat",
+					status = "waiting",
+					panes = {
+						{
+							id = 1701,
+							is_agent = true,
+							status = "waiting",
+							focused = false,
+							title = "GROUP: Configure Tĩnh Thư Tử Vân group",
+						},
+					},
+				},
+				{
+					id = 172,
+					pos = 2,
+					name = "Phim trường Lão Tử",
+					title = "Phim trường Lão Tử",
+					status = "unread",
+					panes = {
+						{
+							id = 1702,
+							is_agent = true,
+							status = "unread",
+							focused = false,
+							title = "CANH3: Continue handoff",
+						},
+					},
+				},
+				{
+					id = 173,
+					pos = 3,
+					name = "Item #8",
+					title = "Item #8",
+					status = "unread",
+					panes = {
+						{
+							id = 1703,
+							is_agent = true,
+							status = "unread",
+							focused = false,
+							title = "env",
+						},
+					},
+				},
+			},
+		},
+	},
+}
+local s17_bots = {
+	daemon_connected = true,
+	hosts = { { host_name = "TTKK1", host_kind = "remote", online = true, enabled = true } },
+	bots = {
+		{
+			id = "b17",
+			slug = "video-channel-loi-co-nhan",
+			name = "Video Channel",
+			host_name = "TTKK1",
+			agent = "omp",
+			status = "idle",
+			paused = false,
+			chats = {
+				{ id = "c17", title = "New Task Chat", tern_session_name = "bot:video-channel-loi-co-nhan", tern_pane_id = 1701, updated_at = 100 },
+			},
+			workers = {},
+		},
+	},
+}
+local s17_model = state.build_sidebar_model(s17_snap, s17_bots)
+local s17_sess = nil
+for _, g in ipairs(s17_model.groups) do
+	for _, s in ipairs(g.bots) do
+		if s.skey == "TTKK1::bot:video-channel-loi-co-nhan" then s17_sess = s end
+	end
+	for _, s in ipairs(g.regular) do
+		if s.skey == "TTKK1::bot:video-channel-loi-co-nhan" then s17_sess = s end
+	end
+end
+check(s17_sess ~= nil, "s17 session present in groups")
+check(s17_sess.tabs[1].title == "GROUP: Configure Tĩnh Thư Tử Vân group" and s17_sess.tabs[1].name == "", "s17 project_tab replaces placeholder New Task Chat with live pane title")
+check(s17_sess.tabs[2].title == "Phim trường Lão Tử" and s17_sess.tabs[2].name == "Phim trường Lão Tử", "s17 project_tab keeps custom tab name")
+check(s17_sess.tabs[3].title == "Item #8" and s17_sess.tabs[3].name == "Item #8", "s17 project_tab keeps Item #8 tab name")
+
+local s17_bot = s17_model.bots.bots[1]
+check(s17_bot ~= nil and s17_bot.live_tabs[1].title == "GROUP: Configure Tĩnh Thư Tử Vân group" and s17_bot.live_tabs[1].name == nil, "s17 bot live_tabs replaces placeholder New Task Chat and clears name")
+check(s17_bot.live_tabs[2].title == "Phim trường Lão Tử" and s17_bot.live_tabs[2].name == "Phim trường Lão Tử", "s17 bot live_tabs preserves custom tab name")
+check(s17_bot.live_tabs[3].title == "Item #8" and s17_bot.live_tabs[3].name == "Item #8", "s17 bot live_tabs preserves Item #8")
+
+local s17_wait = s17_model.attention.waiting[1]
+check(s17_wait ~= nil and s17_wait.tab_title == "GROUP: Configure Tĩnh Thư Tử Vân group", "s17 attention waiting uses live pane title instead of New Task Chat")
+local s17_unread_titles: { [number]: string } = {}
+for _, u in ipairs(s17_model.attention.unread) do
+	s17_unread_titles[u.tab_id] = u.tab_title
+end
+check(s17_unread_titles[172] == "Phim trường Lão Tử" and s17_unread_titles[173] == "Item #8", "s17 attention unread preserves real tab names")
+
+-- Also verify unread placeholder tab falls back to pane title in attention.unread
+local s17_snap_unread = {
+	hosts = s17_snap.hosts,
+	sessions = {
+		{
+			id = 170,
+			name = "bot:video-channel-loi-co-nhan",
+			host_id = 5,
+			host_name = "TTKK1",
+			host_kind = "remote",
+			host_state = "connected",
+			tabs = {
+				{
+					id = 174,
+					pos = 1,
+					name = "New Task Chat",
+					title = "New Task Chat",
+					status = "unread",
+					panes = {
+						{ id = 1704, is_agent = true, status = "unread", focused = false, title = "Unread Real Title" },
+					},
+				},
+			},
+		},
+	},
+}
+local s17_att_u = state.collect_attention(s17_snap_unread, s17_bots)
+check(#s17_att_u.unread == 1 and s17_att_u.unread[1].tab_title == "Unread Real Title", "s17 collect_attention unread replaces placeholder New Task Chat with pane title")
+
 print("ALL " .. tostring(passed) .. " STATE SPEC CHECKS PASSED")

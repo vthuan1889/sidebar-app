@@ -22,8 +22,8 @@ use crate::db::orch::NewDispatchInput;
 use crate::engine::{BotHomeFilesPayload, LocalEngine, OpenChatPrepared, WorkerStartPrepared};
 use crate::groups::{handle_local_group_mention, post_group_message};
 use crate::headless::{
-    MAX_WAKE_ATTEMPTS, STALE_IN_FLIGHT_MS, derive_thread_key, format_wake_envelope,
-    is_strict_isolated_thread, sanitize_thread_key, thread_chat_title,
+    MAX_WAKE_ATTEMPTS, STALE_IN_FLIGHT_MS, append_passive_fyi_digest, derive_thread_key,
+    format_wake_envelope, is_strict_isolated_thread, sanitize_thread_key, thread_chat_title,
 };
 use crate::paths::now_unix_ms;
 use crate::remote_install::{RemoteInstallCoordinator, spawn_provision_or_update};
@@ -969,6 +969,85 @@ impl Hub {
         self.mark_wake_delivered_tag(host, mail_id, &format!("pane:{pane_id}"), ack, chat_id);
     }
 
+    fn fetch_passive_notes_excluding(
+        self: &Arc<Self>,
+        host: &str,
+        bot_slug: &str,
+        exclude_mail_ids: &[String],
+    ) -> Vec<MailMessageSummary> {
+        let canonical = self.canonical_host_name(host);
+        let to_addr = format!("bot:{canonical}/{bot_slug}");
+        let alias_addr = format!("bot:local/{bot_slug}");
+        let list: Vec<MailMessageSummary> = if self.is_local_target(&canonical) {
+            let notes = self
+                .engine
+                .db
+                .list_unacked_passive_notes(&to_addr, &alias_addr, 5)
+                .unwrap_or_default();
+            if self.engine.db.get_bot_by_slug(bot_slug).ok().flatten().is_some() {
+                let home = self.engine.paths.bot_home(bot_slug);
+                for m in &notes {
+                    let _ = crate::headless::write_mail_file(&home, m);
+                }
+            }
+            notes
+        } else {
+            self.route_rpc(
+                &canonical,
+                "mail.passive_notes",
+                json!({ "to_addr": to_addr, "limit": 5 }),
+            )
+            .ok()
+            .and_then(|v| v.get("messages").cloned())
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default()
+        };
+        list.into_iter()
+            .filter(|m| !exclude_mail_ids.iter().any(|id| id == &m.id))
+            .collect()
+    }
+
+    fn build_wake_prompt_with_passive(
+        self: &Arc<Self>,
+        host: &str,
+        bot_slug: &str,
+        base_prompt: &str,
+        exclude_mail_ids: &[String],
+    ) -> (String, Vec<String>) {
+        let passive = self.fetch_passive_notes_excluding(host, bot_slug, exclude_mail_ids);
+        let passive_ids: Vec<String> = passive.iter().map(|m| m.id.clone()).collect();
+        let prompt = append_passive_fyi_digest(base_prompt, &passive);
+        (prompt, passive_ids)
+    }
+
+    fn build_claimed_wake_prompt_with_passive(
+        self: &Arc<Self>,
+        host: &str,
+        bot_slug: &str,
+        claimed: &[MailMessageSummary],
+        bot_ref: &str,
+    ) -> (String, Vec<String>) {
+        let claimed_ids: Vec<String> = claimed.iter().map(|m| m.id.clone()).collect();
+        let base_prompt = format_wake_envelope(claimed, bot_ref);
+        self.build_wake_prompt_with_passive(host, bot_slug, &base_prompt, &claimed_ids)
+    }
+
+    fn ack_passive_notes(self: &Arc<Self>, host: &str, mail_ids: &[String], tag: &str) {
+        if mail_ids.is_empty() {
+            return;
+        }
+        let canonical = self.canonical_host_name(host);
+        if self.is_local_target(&canonical) {
+            let _ = self.engine.db.mark_passive_mails_acked(mail_ids, tag);
+        } else {
+            let _ = self.route_rpc(
+                &canonical,
+                "mail.mark_passive_acked",
+                json!({ "mail_ids": mail_ids, "delivery_tag": tag }),
+            );
+        }
+    }
+
     fn is_pending_wake_mail(
         self: &Arc<Self>,
         host: &str,
@@ -1285,12 +1364,23 @@ impl Hub {
                         false
                     };
                     let chat_ref = chat_id.as_deref().unwrap_or("");
+                    let excl: Vec<String> = req.mail_id.iter().cloned().collect();
+                    let (push_text, passive_ids) = if req.ack_on_push {
+                        self.build_wake_prompt_with_passive(
+                            &canonical_host,
+                            &req.bot_slug,
+                            &wake_text,
+                            &excl,
+                        )
+                    } else {
+                        (wake_text.clone(), Vec::new())
+                    };
                     if self
                         .push_bot_turn(
                             &req.bot_slug,
                             chat_ref,
                             pid,
-                            &wake_text,
+                            &push_text,
                             self.is_local_target(&canonical_host),
                             req.timeout,
                         )
@@ -1302,6 +1392,11 @@ impl Hub {
                             pid,
                             req.ack_on_push,
                             chat_id.as_deref(),
+                        );
+                        self.ack_passive_notes(
+                            &canonical_host,
+                            &passive_ids,
+                            &format!("pane:{pid}"),
                         );
                         return WakeDeliveryReceipt {
                             status: "pushed".into(),
@@ -1461,6 +1556,17 @@ impl Hub {
         } else {
             false
         };
+        let excl_open: Vec<String> = req.mail_id.iter().cloned().collect();
+        let (open_text, passive_open_ids) = if req.ack_on_push {
+            self.build_wake_prompt_with_passive(
+                &canonical_host,
+                &req.bot_slug,
+                &wake_text,
+                &excl_open,
+            )
+        } else {
+            (wake_text.clone(), Vec::new())
+        };
         let prep_val = match self.route_rpc(
             &canonical_host,
             "bots.prepare_open_chat",
@@ -1469,7 +1575,7 @@ impl Hub {
                 "chat_id": chat_id,
                 "new_chat": false,
                 "title": title_hint,
-                "initial_prompt": wake_text,
+                "initial_prompt": open_text,
                 "focus": false,
             }),
         ) {
@@ -1531,6 +1637,7 @@ impl Hub {
                     req.ack_on_push,
                     Some(&opened_chat_id),
                 );
+                self.ack_passive_notes(&canonical_host, &passive_open_ids, &tag);
                 WakeDeliveryReceipt {
                     status: "opened".into(),
                     mode: Some("gui_open".into()),
@@ -1562,9 +1669,19 @@ impl Hub {
 
     pub fn recover_stale_wakes(&self) -> usize {
         let cutoff = now_unix_ms() - STALE_IN_FLIGHT_MS;
+        let slugs: Vec<String> = self
+            .engine
+            .db
+            .list_bot_records()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|b| b.slug)
+            .collect();
+        let active_chat_ids =
+            crate::headless::list_active_headless_chat_ids(&self.engine.paths, &slugs);
         self.engine
             .db
-            .recover_stale_in_flight_wakes(cutoff, MAX_WAKE_ATTEMPTS)
+            .recover_stale_in_flight_wakes(cutoff, MAX_WAKE_ATTEMPTS, &active_chat_ids)
             .unwrap_or(0)
     }
 
@@ -1906,7 +2023,12 @@ impl Hub {
                         continue;
                     }
                     let claimed_ids: Vec<String> = claimed.iter().map(|m| m.id.clone()).collect();
-                    let body = format_wake_envelope(&claimed, &bot_ref);
+                    let (body, passive_ids) = self.build_claimed_wake_prompt_with_passive(
+                        &host,
+                        &bot_slug,
+                        &claimed,
+                        &bot_ref,
+                    );
                     let chat_ref = chat_opt
                         .as_ref()
                         .map(|c| c.id.as_str())
@@ -1947,6 +2069,7 @@ impl Hub {
                                 }),
                             );
                         }
+                        self.ack_passive_notes(&host, &passive_ids, &tag);
                     } else if is_local {
                         let _ = self.engine.db.requeue_or_fail_wakes(
                             &claimed_ids,
@@ -2030,7 +2153,12 @@ impl Hub {
                         continue;
                     }
                     let claimed_ids: Vec<String> = claimed.iter().map(|m| m.id.clone()).collect();
-                    let body = format_wake_envelope(&claimed, &bot_ref);
+                    let (body, passive_open_ids) = self.build_claimed_wake_prompt_with_passive(
+                        &host,
+                        &bot_slug,
+                        &claimed,
+                        &bot_ref,
+                    );
                     let ack = claimed.iter().all(|m| m.msg_type != "worker_done");
                     let prep_res = self
                         .route_rpc(
@@ -2089,6 +2217,7 @@ impl Hub {
                                             }),
                                         );
                                     }
+                                    self.ack_passive_notes(&host, &passive_open_ids, &tag);
                                 }
                                 Err(err) => {
                                     if is_local {
@@ -2488,7 +2617,12 @@ impl Hub {
                     .or_else(|| db_rec.and_then(|r| r.has_tern));
                 let plugin_linked = cached.map(|c| c.plugin_linked).unwrap_or(false)
                     || db_rec.map(|r| r.plugin_linked).unwrap_or(false);
-                let install_step = db_rec.and_then(|r| r.install_step.clone());
+                let in_flight = self.install_coord.is_in_flight(&fh.name);
+                let install_step = if in_flight {
+                    db_rec.and_then(|r| r.install_step.clone())
+                } else {
+                    None
+                };
                 let bot_update_available = enabled
                     && installed_build_id.as_deref() != Some(crate::version::BUILD_ID);
                 let plugin_update_available = enabled
@@ -2502,7 +2636,13 @@ impl Hub {
                 } else if let Some(r) = db_rec {
                     match r.install_state {
                         RemoteInstallState::Installing | RemoteInstallState::Updating => {
-                            r.install_state
+                            if in_flight {
+                                r.install_state
+                            } else if update_available {
+                                RemoteInstallState::Outdated
+                            } else {
+                                RemoteInstallState::Ready
+                            }
                         }
                         RemoteInstallState::Error => RemoteInstallState::Error,
                         _ if update_available => RemoteInstallState::Outdated,
@@ -2592,12 +2732,29 @@ impl Hub {
                     && has_tern.unwrap_or(true)
                     && !plugin_linked
                     && installed_plugin_version.as_deref() != local_plugin_version.as_deref();
+                let in_flight = self.install_coord.is_in_flight(&c.host_name);
+                let install_step = if in_flight {
+                    db_rec.and_then(|r| r.install_step.clone())
+                } else {
+                    None
+                };
                 let install_state = if !enabled {
                     RemoteInstallState::Disabled
+                } else if let Some(r) = db_rec {
+                    match r.install_state {
+                        RemoteInstallState::Installing | RemoteInstallState::Updating => {
+                            if in_flight {
+                                r.install_state
+                            } else if bot_update_available || plugin_update_available {
+                                RemoteInstallState::Outdated
+                            } else {
+                                RemoteInstallState::Ready
+                            }
+                        }
+                        other => other,
+                    }
                 } else {
-                    db_rec
-                        .map(|r| r.install_state)
-                        .unwrap_or(RemoteInstallState::Disabled)
+                    RemoteInstallState::Disabled
                 };
                 hosts.push(HostBotStatus {
                     host_name: c.host_name.clone(),
@@ -2617,7 +2774,7 @@ impl Hub {
                     enabled,
                     auto_update,
                     install_state,
-                    install_step: db_rec.and_then(|r| r.install_step.clone()),
+                    install_step,
                     remote_os: db_rec.and_then(|r| r.remote_os.clone()),
                     remote_arch: db_rec.and_then(|r| r.remote_arch.clone()),
                     remote_bin_path: db_rec.and_then(|r| r.remote_bin_path.clone()),
@@ -3367,7 +3524,16 @@ impl Hub {
     }
 
     /// Background sync & auto-update check touches ONLY enabled remote hosts.
+    pub fn recover_orphaned_remote_installs(&self) -> usize {
+        let active = self.install_coord.in_flight_hosts();
+        self.engine
+            .db
+            .recover_orphaned_remote_installs(&active, crate::version::BUILD_ID)
+            .unwrap_or(0)
+    }
+
     pub fn sync_enabled_remote_hosts(self: &Arc<Self>) {
+        let _ = self.recover_orphaned_remote_installs();
         let db_map: HashMap<String, crate::db::bots::RemoteHostRecord> = self
             .engine
             .db
@@ -3393,12 +3559,6 @@ impl Hub {
                     continue;
                 };
                 if !rec.enabled || self.install_coord.is_in_flight(&h.name) {
-                    continue;
-                }
-                if matches!(
-                    rec.install_state,
-                    RemoteInstallState::Installing | RemoteInstallState::Updating
-                ) {
                     continue;
                 }
                 let target_key = crate::remote_install::combined_target_key();
@@ -3547,12 +3707,6 @@ impl Hub {
                             return false;
                         };
                         if !rec.enabled || self.install_coord.is_in_flight(&h.name) {
-                            return false;
-                        }
-                        if matches!(
-                            rec.install_state,
-                            RemoteInstallState::Installing | RemoteInstallState::Updating
-                        ) {
                             return false;
                         }
                         let target_key = crate::remote_install::combined_target_key();
@@ -3992,6 +4146,150 @@ impl Hub {
                         soul: files.soul,
                         memory: files.memory,
                     });
+                    if !self.is_local_target(&br.host) {
+                        let _ = self.sync_remote_host(&br.host);
+                    }
+                    self.broadcast_snapshot();
+                }
+            }
+            BridgeToHub::BotRequestMail { bot_ref, limit } => {
+                if let Ok(br) = tern_bot_proto::BotRef::parse(&bot_ref) {
+                    let lim = limit.unwrap_or(50).clamp(1, 100);
+                    match self.route_rpc(
+                        &br.host,
+                        "mail.list_for_bot",
+                        json!({ "slug": br.slug, "limit": lim }),
+                    ) {
+                        Ok(val) => {
+                            let messages: Vec<MailMessageSummary> = val
+                                .get("messages")
+                                .cloned()
+                                .and_then(|v| serde_json::from_value(v).ok())
+                                .unwrap_or_default();
+                            self.broadcast(HubToBridge::BotMail { bot_ref, messages });
+                        }
+                        Err(err) => {
+                            self.broadcast(HubToBridge::BotMail {
+                                bot_ref,
+                                messages: Vec::new(),
+                            });
+                            self.broadcast(HubToBridge::Notice {
+                                level: "info".into(),
+                                title: "Hộp thư Bot".into(),
+                                detail: Some(err),
+                            });
+                        }
+                    }
+                }
+            }
+            BridgeToHub::BotWakeMail {
+                bot_ref,
+                mail_id,
+                wake_mode,
+            } => {
+                if let Ok(br) = tern_bot_proto::BotRef::parse(&bot_ref) {
+                    let mode_str = wake_mode.as_deref().unwrap_or("auto");
+                    let wm = WakeMode::from_str_lossy(mode_str);
+                    match self.route_rpc(
+                        &br.host,
+                        "mail.arm_wake",
+                        json!({ "mail_id": mail_id, "wake_mode": wm.as_str() }),
+                    ) {
+                        Ok(val) => {
+                            if let Some(mail) = val
+                                .get("mail")
+                                .cloned()
+                                .and_then(|v| serde_json::from_value::<MailMessageSummary>(v).ok())
+                            {
+                                let receipt = self.deliver_bot_wake(WakeRequest {
+                                    host: br.host.clone(),
+                                    bot_slug: br.slug.clone(),
+                                    target_chat_id: mail.to_chat_id.clone(),
+                                    thread_key: mail.thread_key.clone(),
+                                    title: None,
+                                    mail_id: Some(mail.id.clone()),
+                                    mail_summary: Some(mail.clone()),
+                                    msg_type: mail.msg_type.clone(),
+                                    body: mail.body.clone(),
+                                    policy: WakePolicy::AutoOpen,
+                                    wake_mode: wm,
+                                    ack_on_push: true,
+                                    hop_count: 0,
+                                    timeout: Duration::from_secs(6),
+                                });
+                                let level = if matches!(
+                                    receipt.status.as_str(),
+                                    "headless_failed"
+                                        | "open_failed"
+                                        | "push_failed"
+                                        | "skipped_paused"
+                                        | "hop_capped"
+                                ) {
+                                    "error"
+                                } else {
+                                    "success"
+                                };
+                                self.broadcast(HubToBridge::Notice {
+                                    level: level.into(),
+                                    title: format!("Đánh thức {}", mail.id),
+                                    detail: Some(
+                                        receipt
+                                            .error
+                                            .clone()
+                                            .unwrap_or_else(|| receipt.status.clone()),
+                                    ),
+                                });
+                            }
+                        }
+                        Err(err) => {
+                            self.broadcast(HubToBridge::Notice {
+                                level: "error".into(),
+                                title: format!("Đánh thức {mail_id} thất bại"),
+                                detail: Some(err),
+                            });
+                        }
+                    }
+                    if let Ok(val) = self.route_rpc(
+                        &br.host,
+                        "mail.list_for_bot",
+                        json!({ "slug": br.slug, "limit": 50 }),
+                    ) {
+                        let messages: Vec<MailMessageSummary> = val
+                            .get("messages")
+                            .cloned()
+                            .and_then(|v| serde_json::from_value(v).ok())
+                            .unwrap_or_default();
+                        self.broadcast(HubToBridge::BotMail { bot_ref, messages });
+                    }
+                    if !self.is_local_target(&br.host) {
+                        let _ = self.sync_remote_host(&br.host);
+                    }
+                    self.broadcast_snapshot();
+                }
+            }
+            BridgeToHub::BotAckMail { bot_ref, mail_id } => {
+                if let Ok(br) = tern_bot_proto::BotRef::parse(&bot_ref) {
+                    if let Err(err) =
+                        self.route_rpc(&br.host, "mail.ack", json!({ "mail_id": mail_id }))
+                    {
+                        self.broadcast(HubToBridge::Notice {
+                            level: "error".into(),
+                            title: format!("Đánh dấu đã đọc {mail_id} thất bại"),
+                            detail: Some(err),
+                        });
+                    }
+                    if let Ok(val) = self.route_rpc(
+                        &br.host,
+                        "mail.list_for_bot",
+                        json!({ "slug": br.slug, "limit": 50 }),
+                    ) {
+                        let messages: Vec<MailMessageSummary> = val
+                            .get("messages")
+                            .cloned()
+                            .and_then(|v| serde_json::from_value(v).ok())
+                            .unwrap_or_default();
+                        self.broadcast(HubToBridge::BotMail { bot_ref, messages });
+                    }
                     if !self.is_local_target(&br.host) {
                         let _ = self.sync_remote_host(&br.host);
                     }
@@ -5161,10 +5459,16 @@ impl Hub {
             }
         }
         let bot_ref = format!("{canonical_host}/{bot_slug}");
-        let initial_prompt = if claimed.is_empty() {
-            None
+        let (initial_prompt, passive_open_ids) = if claimed.is_empty() {
+            (None, Vec::new())
         } else {
-            Some(format_wake_envelope(&claimed, &bot_ref))
+            let (p, pids) = self.build_claimed_wake_prompt_with_passive(
+                &canonical_host,
+                &bot_slug,
+                &claimed,
+                &bot_ref,
+            );
+            (Some(p), pids)
         };
         let claimed_ids: Vec<String> = claimed.iter().map(|m| m.id.clone()).collect();
 
@@ -5238,6 +5542,7 @@ impl Hub {
                             }),
                         );
                     }
+                    self.ack_passive_notes(&canonical_host, &passive_open_ids, &tag);
                 }
                 Ok(json!({
                     "chat": chat_out,
@@ -5743,7 +6048,14 @@ impl Hub {
                 }
             }
             "hub.mail_send" => {
-                let to = req.params.get("to").and_then(Value::as_str).unwrap_or("");
+                let to_raw = req.params.get("to").and_then(Value::as_str).unwrap_or("");
+                let to = match self.engine.resolve_and_validate_mail_target(to_raw) {
+                    Ok(norm) => norm,
+                    Err(err) => {
+                        let (c, m) = err.split_once(':').unwrap_or(("invalid_recipient", &err));
+                        return RpcResponse::err(id, c.trim(), m.trim());
+                    }
+                };
                 let nudge = req.params.get("nudge").and_then(Value::as_bool).unwrap_or(false);
                 let wake_mode = WakeMode::from_str_lossy(
                     req.params
@@ -5758,6 +6070,7 @@ impl Hub {
                     .unwrap_or("local");
                 let mut send_params = req.params.clone();
                 if let Some(obj) = send_params.as_object_mut() {
+                    obj.insert("to".into(), json!(to));
                     let from_raw = req
                         .params
                         .get("from")
@@ -5812,7 +6125,7 @@ impl Hub {
                                 sender_chat.as_ref().and_then(|c| c.thread_key.as_deref());
                             if let Ok(Some(inferred)) = self.engine.db.infer_reply_target_chat(
                                 &norm_from,
-                                to,
+                                &to,
                                 resolved_from_chat_id.as_deref(),
                                 sender_is_home,
                                 sender_tk,
@@ -5825,6 +6138,14 @@ impl Hub {
                     if nudge && to.starts_with("bot:") {
                         obj.entry("wake_state").or_insert_with(|| json!("pending"));
                         obj.insert("wake_mode".into(), json!(wake_mode.as_str()));
+                    } else if !nudge && to.starts_with("bot:") {
+                        let keep_relay_only = obj
+                            .get("wake_mode")
+                            .and_then(Value::as_str)
+                            .is_some_and(|m| m == "relay_only");
+                        if !keep_relay_only {
+                            obj.insert("wake_mode".into(), json!("passive"));
+                        }
                     }
                 }
                 let outbox_fallback = if !self.is_local_target(target_host) && to.starts_with("bot:") {
@@ -5928,6 +6249,23 @@ impl Hub {
                             delivery_val = serde_json::to_value(receipt).unwrap_or(Value::Null);
                         }
                     }
+                    if !nudge && to.starts_with("bot:") && delivery_val.is_null() {
+                        let mail_summary: Option<MailMessageSummary> = val
+                            .get("mail")
+                            .and_then(|m| serde_json::from_value(m.clone()).ok());
+                        delivery_val = serde_json::to_value(WakeDeliveryReceipt {
+                            status: "stored_passive_no_wake".into(),
+                            mode: Some("passive".into()),
+                            thread_key: mail_summary
+                                .as_ref()
+                                .and_then(|m| m.thread_key.clone()),
+                            chat_id: mail_summary
+                                .as_ref()
+                                .and_then(|m| m.to_chat_id.clone()),
+                            ..Default::default()
+                        })
+                        .unwrap_or(Value::Null);
+                    }
                     if let Some(obj) = val.as_object_mut()
                         && !delivery_val.is_null()
                     {
@@ -6016,6 +6354,10 @@ impl Hub {
                     Ok(None) => return RpcResponse::err(id, "message_not_found", format!("'{orig_id}'")),
                     Err(e) => return RpcResponse::err(id, "db_error", e),
                 };
+                if let Err(err) = LocalEngine::validate_replyable_sender(&orig.from_addr) {
+                    let (c, m) = err.split_once(':').unwrap_or(("invalid_reply_target", &err));
+                    return RpcResponse::err(id, c.trim(), m.trim());
+                }
                 let (effective_from, reply_from_chat_id) = if from_was_default
                     && from_raw == "coordinator"
                     && let Some(pid) = from_pane_id
@@ -6067,6 +6409,20 @@ impl Hub {
                                 remote_mail = v
                                     .get("mail")
                                     .and_then(|m| serde_json::from_value(m.clone()).ok());
+                                let _ = self.engine.db.mark_mail_delivered(
+                                    &local_reply.id,
+                                    &format!("relayed:{target_host}"),
+                                    true,
+                                );
+                                let _ = self.engine.db.set_mail_wake_state(
+                                    &local_reply.id,
+                                    "relayed",
+                                    None,
+                                    None,
+                                );
+                                local_reply.wake_state = Some("relayed".into());
+                                local_reply.delivery_id = Some(format!("relayed:{target_host}"));
+                                local_reply.acked_at = Some(now_unix_ms());
                             }
                             Err(_) if !self.is_remote_host_explicitly_disabled(&target_host) => {
                                 let mode_str = if nudge {
@@ -6132,6 +6488,15 @@ impl Hub {
                         delivery_val = serde_json::to_value(WakeDeliveryReceipt {
                             status: "queued_remote_retry".into(),
                             mode: Some("queued".into()),
+                            thread_key: local_reply.thread_key.clone(),
+                            chat_id: local_reply.to_chat_id.clone(),
+                            ..Default::default()
+                        })
+                        .unwrap_or(Value::Null);
+                    } else if !nudge && delivery_val.is_null() {
+                        delivery_val = serde_json::to_value(WakeDeliveryReceipt {
+                            status: "stored_passive_no_wake".into(),
+                            mode: Some("passive".into()),
                             thread_key: local_reply.thread_key.clone(),
                             chat_id: local_reply.to_chat_id.clone(),
                             ..Default::default()

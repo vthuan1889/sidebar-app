@@ -186,7 +186,8 @@ local function render_tab_row(kit: any, scope: any, parent: any, sess: any, tab:
 				if id == "focus" then
 					shared.send(u, "focus_tab", { session_id = sess.id, tab_id = tab.id })
 				elseif id == "rename" then
-					shared.send(u, "rename_tab", { tab_id = tab.id, title = tab.name or tab.title })
+					local cur_title = if type(tab.name) == "string" and tab.name ~= "" then tab.name else tab.title
+					shared.send(u, "rename_tab", { tab_id = tab.id, title = cur_title })
 				elseif id == "mark" then
 					shared.send(u, "toggle_mark_tab", { tab_id = tab.id })
 				elseif id == "split_r" and primary_pane then

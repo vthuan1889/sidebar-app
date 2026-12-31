@@ -6,6 +6,7 @@
 local actions = require("./actions")
 local agy = require("./agy")
 local snapshot = require("./snapshot")
+local state = require("./state")
 
 local M = {}
 
@@ -17,6 +18,7 @@ local last_fleet_fp = ""
 local last_bots_snapshot: any = nil
 local last_agent_catalog: any = nil
 local home_files_cache: { [string]: { soul: string, memory: string, updated_at: number } } = {}
+local bot_mail_cache: { [string]: { messages: { any }, updated_at: number } } = {}
 local bot_launched_panes: { [number]: boolean } = {}
 local pending_open_agents: { [string]: { agent: string, expires: number } } = {}
 local unloading = false
@@ -32,6 +34,13 @@ function M.get_home_files(bot_ref: string?): { soul: string, memory: string, upd
 		return nil
 	end
 	return home_files_cache[bot_ref]
+end
+
+function M.get_bot_mail(bot_ref: string?): { messages: { any }, updated_at: number }?
+	if type(bot_ref) ~= "string" or bot_ref == "" then
+		return nil
+	end
+	return bot_mail_cache[bot_ref]
 end
 
 function M.is_bot_launched_pane(pid: number): boolean
@@ -722,7 +731,7 @@ local function serve_bot_ui_command(cx: WindowCx, cmd: { [string]: any })
 				if launched_pane then
 					local kept_pane: number = launched_pane
 					bot_launched_panes[kept_pane] = true
-					if type(op.tab_title) == "string" and op.tab_title ~= "" then
+					if type(op.tab_title) == "string" and op.tab_title ~= "" and not state.is_generic_chat_title(op.tab_title) then
 						local tid: number? = nil
 						local ok_to, found_tid = pcall(function()
 							return scx.session:tab_of(kept_pane)
@@ -1034,7 +1043,7 @@ local function serve_bot_ui_command(cx: WindowCx, cmd: { [string]: any })
 				end
 				if moved_tid ~= nil and target_sid then
 					bot_launched_panes[resolved_pid] = true
-					if type(op.tab_title) == "string" and op.tab_title ~= "" then
+					if type(op.tab_title) == "string" and op.tab_title ~= "" and not state.is_generic_chat_title(op.tab_title) then
 						pcall(function()
 							scx.layout:name_tab(moved_tid, op.tab_title)
 						end)
@@ -1407,6 +1416,17 @@ local function handle_msg(msg: { [string]: any }, cx: WindowCx)
 				on_bots_cb(cx, last_bots_snapshot)
 			end
 		end
+	elseif kind == "bot_mail" then
+		local bref = tostring(msg.bot_ref or "")
+		if bref ~= "" then
+			bot_mail_cache[bref] = {
+				messages = if type(msg.messages) == "table" then msg.messages else {},
+				updated_at = os.time(),
+			}
+			if on_bots_cb then
+				on_bots_cb(cx, last_bots_snapshot)
+			end
+		end
 	elseif kind == "ui_command" then
 		serve_bot_ui_command(cx, msg)
 	elseif kind == "notice" then
@@ -1493,6 +1513,7 @@ function M.stop()
 	last_bots_snapshot = nil
 	last_agent_catalog = nil
 	home_files_cache = {}
+	bot_mail_cache = {}
 	bot_launched_panes = {}
 	pending_open_agents = {}
 	if bot_child then

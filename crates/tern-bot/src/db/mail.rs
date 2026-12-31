@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use rusqlite::{OptionalExtension, params};
 use tern_bot_proto::MailMessageSummary;
 
@@ -79,7 +81,8 @@ impl Db {
         conn.execute(
             "UPDATE mail_messages
              SET acked_at = ?1,
-                 wake_state = CASE WHEN wake_state IS NOT NULL THEN 'delivered' ELSE NULL END
+                 wake_state = CASE WHEN wake_state IS NOT NULL THEN 'delivered' ELSE NULL END,
+                 wake_error = NULL
              WHERE delivery_id = ?2 AND acked_at IS NULL",
             params![now_unix_ms(), delivery_id],
         )
@@ -510,22 +513,62 @@ impl Db {
         Ok(total)
     }
 
+    pub fn touch_in_flight_wakes(&self, mail_ids: &[String]) -> Result<usize, String> {
+        if mail_ids.is_empty() {
+            return Ok(0);
+        }
+        let now = now_unix_ms();
+        let mut conn = self.conn();
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("begin touch_in_flight_wakes tx failed: {e}"))?;
+        let mut total = 0usize;
+        for mid in mail_ids {
+            let n = tx
+                .execute(
+                    "UPDATE mail_messages
+                     SET leased_at = ?1
+                     WHERE id = ?2 AND wake_state = 'in_flight' AND acked_at IS NULL",
+                    params![now, mid],
+                )
+                .map_err(|e| format!("touch in_flight wake failed: {e}"))?;
+            total += n;
+        }
+        tx.commit()
+            .map_err(|e| format!("commit touch_in_flight_wakes tx failed: {e}"))?;
+        Ok(total)
+    }
+
     pub fn recover_stale_in_flight_wakes(
         &self,
         stale_before_ms: i64,
         max_attempts: u32,
+        active_chat_ids: &[String],
     ) -> Result<usize, String> {
         let conn = self.conn();
-        conn.execute(
+        let mut sql = String::from(
             "UPDATE mail_messages
-             SET wake_state = CASE WHEN wake_attempts >= ?1 THEN 'failed' ELSE 'pending' END,
+             SET wake_state = CASE WHEN wake_attempts >= ? THEN 'failed' ELSE 'pending' END,
                  wake_error = COALESCE(wake_error, 'recovered_stale_in_flight')
              WHERE wake_state = 'in_flight'
                AND acked_at IS NULL
-               AND COALESCE(leased_at, created_at) < ?2",
-            params![max_attempts as i64, stale_before_ms],
-        )
-        .map_err(|e| format!("recover stale in_flight wakes failed: {e}"))
+               AND COALESCE(leased_at, created_at) < ?",
+        );
+        let mut args: Vec<rusqlite::types::Value> = vec![
+            (max_attempts as i64).into(),
+            stale_before_ms.into(),
+        ];
+        if !active_chat_ids.is_empty() {
+            let placeholders = vec!["?"; active_chat_ids.len()].join(", ");
+            sql.push_str(&format!(
+                " AND (to_chat_id IS NULL OR to_chat_id NOT IN ({placeholders}))"
+            ));
+            for cid in active_chat_ids {
+                args.push(cid.clone().into());
+            }
+        }
+        conn.execute(&sql, rusqlite::params_from_iter(args))
+            .map_err(|e| format!("recover stale in_flight wakes failed: {e}"))
     }
 
     pub fn is_mail_acked(&self, mail_id: &str) -> Result<bool, String> {
@@ -630,7 +673,8 @@ impl Db {
             let _ = conn.execute(
                 "UPDATE mail_messages
                  SET acked_at = COALESCE(acked_at, ?1),
-                     wake_state = CASE WHEN wake_state IS NOT NULL THEN 'delivered' ELSE NULL END
+                     wake_state = CASE WHEN wake_state IS NOT NULL THEN 'delivered' ELSE NULL END,
+                     wake_error = NULL
                  WHERE id = ?2",
                 params![now_unix_ms(), question_msg_id],
             );
@@ -681,6 +725,166 @@ impl Db {
         conn.query_row(&sql, [question_msg_id], row_to_mail)
             .optional()
             .map_err(|e| format!("query reply failed: {e}"))
+    }
+
+    pub fn count_mail_badges_by_bot(&self) -> Result<HashMap<String, (u32, u32)>, String> {
+        let conn = self.conn();
+        let mut stmt = conn
+            .prepare(
+                "SELECT LOWER(to_addr),
+                        SUM(CASE WHEN wake_state IN ('pending', 'in_flight', 'failed', 'skipped_paused', 'hop_capped')
+                                   OR (wake_state IS NULL AND (wake_mode = 'passive' OR msg_type IN ('note', 'reply')))
+                                 THEN 1 ELSE 0 END) AS unread_cnt,
+                        SUM(CASE WHEN wake_state IN ('failed', 'skipped_paused', 'hop_capped')
+                                 THEN 1 ELSE 0 END) AS failed_cnt
+                 FROM mail_messages
+                 WHERE acked_at IS NULL AND LOWER(to_addr) LIKE 'bot:%'
+                 GROUP BY LOWER(to_addr)",
+            )
+            .map_err(|e| format!("prepare mail badges query failed: {e}"))?;
+        let rows = stmt
+            .query_map([], |r| {
+                let to_addr: String = r.get(0)?;
+                let unread: i64 = r.get(1)?;
+                let failed: i64 = r.get(2)?;
+                Ok((to_addr, (unread.max(0) as u32, failed.max(0) as u32)))
+            })
+            .map_err(|e| format!("query mail badges failed: {e}"))?;
+        let mut out = HashMap::new();
+        for r in rows {
+            let (addr, counts) = r.map_err(|e| format!("read mail badge row failed: {e}"))?;
+            if counts.0 > 0 || counts.1 > 0 {
+                out.insert(addr, counts);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn list_bot_mails(
+        &self,
+        bot_addr: &str,
+        local_alias_addr: &str,
+        limit: usize,
+    ) -> Result<Vec<MailMessageSummary>, String> {
+        let conn = self.conn();
+        let sql = format!(
+            "SELECT {MAIL_SELECT_COLS} FROM mail_messages \
+             WHERE LOWER(to_addr) IN (LOWER(?1), LOWER(?2)) \
+                OR LOWER(from_addr) IN (LOWER(?1), LOWER(?2)) \
+             ORDER BY created_at DESC \
+             LIMIT ?3"
+        );
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| format!("prepare list_bot_mails failed: {e}"))?;
+        let rows = stmt
+            .query_map(params![bot_addr, local_alias_addr, limit.clamp(1, 100) as i64], row_to_mail)
+            .map_err(|e| format!("query list_bot_mails failed: {e}"))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| format!("read bot mail row failed: {e}"))?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_unacked_passive_notes(
+        &self,
+        to_addr: &str,
+        local_alias_addr: &str,
+        limit: usize,
+    ) -> Result<Vec<MailMessageSummary>, String> {
+        let conn = self.conn();
+        let sql = format!(
+            "SELECT {MAIL_SELECT_COLS} FROM mail_messages \
+             WHERE LOWER(to_addr) IN (LOWER(?1), LOWER(?2)) \
+               AND wake_state IS NULL \
+               AND acked_at IS NULL \
+               AND (wake_mode = 'passive' OR msg_type IN ('note', 'reply')) \
+             ORDER BY created_at ASC \
+             LIMIT ?3"
+        );
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| format!("prepare passive notes query failed: {e}"))?;
+        let rows = stmt
+            .query_map(params![to_addr, local_alias_addr, limit.clamp(1, 20) as i64], row_to_mail)
+            .map_err(|e| format!("query passive notes failed: {e}"))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| format!("read passive note row failed: {e}"))?);
+        }
+        Ok(out)
+    }
+
+    pub fn reset_and_arm_mail_for_wake(
+        &self,
+        mail_id: &str,
+        wake_mode: &str,
+    ) -> Result<Option<MailMessageSummary>, String> {
+        {
+            let conn = self.conn();
+            conn.execute(
+                "UPDATE mail_messages
+                 SET wake_state = 'pending',
+                     wake_mode = ?1,
+                     wake_attempts = 0,
+                     wake_error = NULL,
+                     acked_at = NULL
+                 WHERE id = ?2",
+                params![wake_mode, mail_id],
+            )
+            .map_err(|e| format!("reset and arm mail for wake failed: {e}"))?;
+        }
+        self.get_mail(mail_id)
+    }
+
+    pub fn ack_mail_by_id(&self, mail_id: &str) -> Result<bool, String> {
+        let now = now_unix_ms();
+        let conn = self.conn();
+        let n = conn
+            .execute(
+                "UPDATE mail_messages
+                 SET acked_at = COALESCE(acked_at, ?1),
+                     wake_state = CASE WHEN wake_state IS NOT NULL THEN 'delivered' ELSE wake_state END,
+                     wake_error = NULL
+                 WHERE id = ?2
+                   AND (acked_at IS NULL OR wake_state IN ('failed', 'skipped_paused', 'hop_capped'))",
+                params![now, mail_id],
+            )
+            .map_err(|e| format!("ack mail by id failed: {e}"))?;
+        Ok(n > 0)
+    }
+
+    pub fn mark_passive_mails_acked(
+        &self,
+        mail_ids: &[String],
+        delivery_tag: &str,
+    ) -> Result<usize, String> {
+        if mail_ids.is_empty() {
+            return Ok(0);
+        }
+        let now = now_unix_ms();
+        let mut conn = self.conn();
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("begin mark_passive_mails_acked tx failed: {e}"))?;
+        let mut total = 0usize;
+        for mid in mail_ids {
+            let n = tx
+                .execute(
+                    "UPDATE mail_messages
+                     SET delivery_id = COALESCE(delivery_id, ?1),
+                         leased_at = COALESCE(leased_at, ?2),
+                         acked_at = ?2
+                     WHERE id = ?3 AND wake_state IS NULL AND acked_at IS NULL",
+                    params![delivery_tag, now, mid],
+                )
+                .map_err(|e| format!("mark passive mail acked failed: {e}"))?;
+            total += n;
+        }
+        tx.commit()
+            .map_err(|e| format!("commit mark_passive_mails_acked tx failed: {e}"))?;
+        Ok(total)
     }
 }
 

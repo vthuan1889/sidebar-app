@@ -247,6 +247,21 @@ pub enum BridgeToHub {
         file: String,
         content: String,
     },
+    BotRequestMail {
+        bot_ref: String,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
+    BotWakeMail {
+        bot_ref: String,
+        mail_id: String,
+        #[serde(default)]
+        wake_mode: Option<String>,
+    },
+    BotAckMail {
+        bot_ref: String,
+        mail_id: String,
+    },
     BotAddItem {
         bot_ref: String,
         title: String,
@@ -376,6 +391,10 @@ pub enum HubToBridge {
         bot_ref: String,
         soul: String,
         memory: String,
+    },
+    BotMail {
+        bot_ref: String,
+        messages: Vec<crate::MailMessageSummary>,
     },
     UiCommand(UiCommand),
     Notice {

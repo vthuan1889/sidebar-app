@@ -126,7 +126,13 @@ local function update_overview_mount(snap: any, bots_snap: any, force: boolean?)
 	if not overview_open then
 		return
 	end
-	local model = state.build_overview_model(snap, bots_snap, inspected_bot_ref, bot_bridge.get_home_files(inspected_bot_ref))
+	local model = state.build_overview_model(
+		snap,
+		bots_snap,
+		inspected_bot_ref,
+		bot_bridge.get_home_files(inspected_bot_ref),
+		bot_bridge.get_bot_mail(inspected_bot_ref)
+	)
 	local ok_e, fp = pcall(tern.json.encode, model)
 	if not force and ok_e and type(fp) == "string" and fp == last_ov_fp then
 		return
@@ -166,7 +172,13 @@ sync_views = function(cx: WindowCx, force: boolean?)
 	update_sidebar_mount(snap, bots_snap, force)
 	update_overview_mount(snap, bots_snap, force)
 	if popout.is_popout_alive(my_window_key) then
-		local pmodel = state.build_overview_model(snap, bots_snap, inspected_bot_ref, bot_bridge.get_home_files(inspected_bot_ref))
+		local pmodel = state.build_overview_model(
+			snap,
+			bots_snap,
+			inspected_bot_ref,
+			bot_bridge.get_home_files(inspected_bot_ref),
+			bot_bridge.get_bot_mail(inspected_bot_ref)
+		)
 		pmodel.popout = true
 		pmodel.popout_nav_seq = popout_nav_seq
 		popout.write_model(pmodel, force)
@@ -214,11 +226,19 @@ open_overview = function(cx: WindowCx, opts: any?)
 	end
 	if bot_ref and detail_tab == "soul" then
 		bot_bridge.send({ type = "bot_request_home_files", bot_ref = bot_ref })
+	elseif bot_ref and detail_tab == "mail" then
+		bot_bridge.send({ type = "bot_request_mail", bot_ref = bot_ref, limit = 50 })
 	end
 	local snap = last_snap or snapshot.collect(cx)
 	last_snap = snap
 	local bots_snap = bot_bridge.get_last_snapshot()
-	local model = state.build_overview_model(snap, bots_snap, inspected_bot_ref, bot_bridge.get_home_files(inspected_bot_ref))
+	local model = state.build_overview_model(
+		snap,
+		bots_snap,
+		inspected_bot_ref,
+		bot_bridge.get_home_files(inspected_bot_ref),
+		bot_bridge.get_bot_mail(inspected_bot_ref)
+	)
 	if tab then
 		model.initial_tab = tab
 	end
@@ -265,13 +285,21 @@ open_popout = function(cx: WindowCx, opts: any?)
 	end
 	if bot_ref and detail_tab == "soul" then
 		bot_bridge.send({ type = "bot_request_home_files", bot_ref = bot_ref })
+	elseif bot_ref and detail_tab == "mail" then
+		bot_bridge.send({ type = "bot_request_mail", bot_ref = bot_ref, limit = 50 })
 	end
 	popout.ensure_dirs()
 	popout_nav_seq += 1
 	local snap = last_snap or snapshot.collect(cx)
 	last_snap = snap
 	local bots_snap = bot_bridge.get_last_snapshot()
-	local model = state.build_overview_model(snap, bots_snap, inspected_bot_ref, bot_bridge.get_home_files(inspected_bot_ref))
+	local model = state.build_overview_model(
+		snap,
+		bots_snap,
+		inspected_bot_ref,
+		bot_bridge.get_home_files(inspected_bot_ref),
+		bot_bridge.get_bot_mail(inspected_bot_ref)
+	)
 	model.popout = true
 	model.popout_nav_seq = popout_nav_seq
 	if tab then
@@ -670,6 +698,9 @@ on_ui_event = function(ev: { key: string, ev: string, value: string, [string]: a
 			if p.fetch_home == true then
 				bot_bridge.send({ type = "bot_request_home_files", bot_ref = p.bot_ref })
 			end
+			if p.fetch_mail == true then
+				bot_bridge.send({ type = "bot_request_mail", bot_ref = p.bot_ref, limit = 50 })
+			end
 			sync_views(cx, true)
 		end
 	elseif act == "bot_refresh" then
@@ -847,6 +878,32 @@ on_ui_event = function(ev: { key: string, ev: string, value: string, [string]: a
 				bot_ref = p.bot_ref,
 				file = p.file,
 				content = tostring(p.content or ""),
+			})
+		end
+	elseif act == "bot_request_mail" then
+		if type(p.bot_ref) == "string" and p.bot_ref ~= "" then
+			inspected_bot_ref = p.bot_ref
+			bot_bridge.send({
+				type = "bot_request_mail",
+				bot_ref = p.bot_ref,
+				limit = tonumber(p.limit) or 50,
+			})
+		end
+	elseif act == "bot_wake_mail" then
+		if type(p.bot_ref) == "string" and type(p.mail_id) == "string" then
+			bot_bridge.send({
+				type = "bot_wake_mail",
+				bot_ref = p.bot_ref,
+				mail_id = p.mail_id,
+				wake_mode = if type(p.wake_mode) == "string" and p.wake_mode ~= "" then p.wake_mode else "auto",
+			})
+		end
+	elseif act == "bot_ack_mail" then
+		if type(p.bot_ref) == "string" and type(p.mail_id) == "string" then
+			bot_bridge.send({
+				type = "bot_ack_mail",
+				bot_ref = p.bot_ref,
+				mail_id = p.mail_id,
 			})
 		end
 	elseif act == "bot_add_item" then
@@ -1346,10 +1403,23 @@ tern.on("widget_action", function(ev: WidgetActionEvent, cx: WindowCx): boolean?
 end)
 
 tern.chrome.tab_title(function(tab: TabInfo): string?
-	if type(tab.name) == "string" and tab.name ~= "" then
+	local has_real_name = type(tab.name) == "string"
+		and tab.name ~= ""
+		and not state.is_placeholder_tab_name(tab.name)
+	if has_real_name then
 		return nil
 	end
-	return snapshot.get_chrome_tab_title(tab.id)
+	local cached = snapshot.get_chrome_tab_title(tab.id)
+	if cached ~= nil then
+		return cached
+	end
+	if type(tab.name) == "string" and state.is_placeholder_tab_name(tab.name) then
+		local fallback = agy.strip_leading_title_icon(tab.title or "")
+		if fallback ~= "" and fallback ~= agy.SIDEBAR_TITLE and not state.is_placeholder_tab_name(fallback) then
+			return fallback
+		end
+	end
+	return nil
 end)
 
 tern.files.button({

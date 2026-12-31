@@ -1,5 +1,7 @@
 use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
 use std::fs;
+use std::hash::{Hash, Hasher};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -14,15 +16,24 @@ use tern_bot_proto::BotChatSummary;
 use crate::adapters::{AgentLaunchSpec, LaunchOverrides, build_tern_headless_launch_spec};
 use crate::engine::LocalEngine;
 use crate::headless::{
-    HeadlessLockInfo, HeadlessLoopSummary, MAX_HEADLESS_CONCURRENT_PER_BOT, MAX_WAKE_ATTEMPTS,
-    acquire_chat_lock, chat_match_thread_key, clear_handoff_marker, format_wake_envelope,
-    has_handoff_marker, notify_local_daemon, truncate_chars, write_lock_info, write_mail_file,
+    HeadlessLockInfo, HeadlessLoopSummary, LEASE_HEARTBEAT_INTERVAL,
+    MAX_HEADLESS_CONCURRENT_PER_BOT, MAX_WAKE_ATTEMPTS, acquire_chat_lock, chat_match_thread_key,
+    clear_handoff_marker, complete_headless_turn_delivery, has_handoff_marker,
+    notify_local_daemon, prepare_headless_turn_payload, truncate_chars, write_lock_info,
 };
 use crate::paths::{atomic_write_text, now_unix_ms};
-use crate::preamble::materialize_preamble;
 
 pub const DEFAULT_TERN_HEADLESS_MAX_TURN_SECS: u64 = 1800;
+pub const DEFAULT_TERN_HEADLESS_HARD_MAX_SECS: u64 = 7200;
 pub const DEFAULT_TERN_HEADLESS_IDLE_TTL_SECS: u64 = 90;
+const _: () = assert!(
+    DEFAULT_TERN_HEADLESS_HARD_MAX_SECS >= DEFAULT_TERN_HEADLESS_MAX_TURN_SECS,
+    "hard max turn timeout must be >= inactivity timeout"
+);
+const _: () = assert!(
+    LEASE_HEARTBEAT_INTERVAL.as_secs() * 3 <= DEFAULT_TERN_HEADLESS_MAX_TURN_SECS,
+    "lease heartbeat must fire at least 3x before inactivity timeout"
+);
 const TERN_CLI_TIMEOUT: Duration = Duration::from_secs(10);
 const TERN_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -48,6 +59,37 @@ pub fn tern_headless_max_turn_timeout() -> Duration {
         .filter(|&v| v > 0)
         .unwrap_or(DEFAULT_TERN_HEADLESS_MAX_TURN_SECS);
     Duration::from_secs(secs)
+}
+
+pub fn tern_headless_hard_max_turn_timeout(inactivity_timeout: Duration) -> Duration {
+    let secs = std::env::var("TERN_BOT_HEADLESS_HARD_MAX_SECS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(DEFAULT_TERN_HEADLESS_HARD_MAX_SECS);
+    Duration::from_secs(secs).max(inactivity_timeout)
+}
+
+pub fn evaluate_turn_timeout(
+    turn_elapsed: Duration,
+    idle_elapsed: Duration,
+    inactivity_timeout: Duration,
+    hard_max_timeout: Duration,
+    agent: &str,
+) -> Option<String> {
+    if turn_elapsed >= hard_max_timeout {
+        Some(format!(
+            "headless_timeout: agent '{agent}' exceeded hard cap {}s",
+            hard_max_timeout.as_secs()
+        ))
+    } else if idle_elapsed >= inactivity_timeout {
+        Some(format!(
+            "headless_timeout: agent '{agent}' exceeded {}s without activity",
+            inactivity_timeout.as_secs()
+        ))
+    } else {
+        None
+    }
 }
 
 pub fn tern_headless_idle_ttl() -> Duration {
@@ -483,18 +525,20 @@ pub fn send_prompt_to_block(tern_exe: &Path, block_id: u64, prompt: &str) -> Res
     Ok(())
 }
 
+fn is_noise_surface_line(line: &str) -> bool {
+    line.is_empty()
+        || line == "·"
+        || line == "Done"
+        || line == "Running"
+        || line.starts_with("Update available")
+        || line.contains("this turn")
+}
+
 pub fn clean_capture_preview(raw_text: &str) -> Option<String> {
     let lines: Vec<&str> = raw_text
         .lines()
         .map(str::trim)
-        .filter(|l| {
-            !l.is_empty()
-                && *l != "·"
-                && *l != "Done"
-                && *l != "Running"
-                && !l.starts_with("Update available")
-                && !l.contains("this turn")
-        })
+        .filter(|l| !is_noise_surface_line(l))
         .collect();
     if lines.is_empty() {
         return None;
@@ -504,7 +548,19 @@ pub fn clean_capture_preview(raw_text: &str) -> Option<String> {
     (!joined.trim().is_empty()).then(|| truncate_chars(joined.trim(), 240))
 }
 
-pub fn capture_block_preview(tern_exe: &Path, block_id: u64) -> Option<String> {
+pub fn surface_activity_hash(raw_text: &str) -> Option<u64> {
+    let mut hasher = DefaultHasher::new();
+    let mut count = 0usize;
+    for line in raw_text.lines().map(str::trim) {
+        if !is_noise_surface_line(line) {
+            line.hash(&mut hasher);
+            count += 1;
+        }
+    }
+    (count > 0).then(|| hasher.finish())
+}
+
+fn capture_block_text(tern_exe: &Path, block_id: u64) -> Option<String> {
     let out = run_tern_cmd(
         tern_exe,
         &[
@@ -517,8 +573,17 @@ pub fn capture_block_preview(tern_exe: &Path, block_id: u64) -> Option<String> {
     )
     .ok()?;
     let val: Value = serde_json::from_str(&out).ok()?;
-    let text = val.get("text").and_then(Value::as_str)?;
-    clean_capture_preview(text)
+    val.get("text").and_then(Value::as_str).map(ToString::to_string)
+}
+
+pub fn capture_block_preview(tern_exe: &Path, block_id: u64) -> Option<String> {
+    let text = capture_block_text(tern_exe, block_id)?;
+    clean_capture_preview(&text)
+}
+
+fn capture_block_activity_hash(tern_exe: &Path, block_id: u64) -> Option<u64> {
+    let text = capture_block_text(tern_exe, block_id)?;
+    surface_activity_hash(&text)
 }
 
 pub fn close_bg_pane(tern_exe: &Path, block_id: u64, session_name: &str) {
@@ -735,6 +800,7 @@ pub fn run_tern_headless_turn_loop(
         .ok_or_else(|| format!("bot_not_found: '{slug}'"))?;
     let bot_home = engine.paths.bot_home(&bot.slug);
     let max_turn_timeout = tern_headless_max_turn_timeout();
+    let hard_max_timeout = tern_headless_hard_max_turn_timeout(max_turn_timeout);
     let idle_ttl = tern_headless_idle_ttl();
     let hl_session = format!("hl:{}", bot.slug);
 
@@ -752,7 +818,7 @@ pub fn run_tern_headless_turn_loop(
         &bot_home,
         chat_id,
         &lock_info,
-        max_turn_timeout + idle_ttl + Duration::from_secs(60),
+        hard_max_timeout + idle_ttl + Duration::from_secs(60),
     )?
     else {
         return Ok(HeadlessLoopSummary {
@@ -826,32 +892,22 @@ pub fn run_tern_headless_turn_loop(
         if claimed.is_empty() {
             continue;
         }
-        let claimed_ids: Vec<String> = claimed.iter().map(|m| m.id.clone()).collect();
-
-        for m in &claimed {
-            let _ = write_mail_file(&bot_home, m);
-        }
-        let preamble_path = materialize_preamble(&bot_home, &bot)?;
-        let eff_agent = BotAgent::from_str_lossy(&chat.agent);
-
-        let mut is_new_session = chat.provider_session_id.is_none();
-        if chat.provider_session_id.is_none()
-            && matches!(eff_agent, BotAgent::Omp | BotAgent::Claude)
-        {
-            let new_sid = uuid::Uuid::new_v4().to_string();
-            engine.db.set_chat_provider_session_id(&chat.id, Some(&new_sid))?;
-            chat.provider_session_id = Some(new_sid);
-            is_new_session = true;
-        }
-
-        let prompt = format_wake_envelope(&claimed, &bot_ref);
+        let turn = prepare_headless_turn_payload(
+            engine,
+            &bot,
+            &mut chat,
+            &bot_home,
+            &to_addr,
+            &bot_ref,
+            &claimed,
+        )?;
         let turn_started = now_unix_ms();
 
         let block_id = if let Some(bid) = active_block_id {
-            if let Err(err) = send_prompt_to_block(tern_exe, bid, &prompt) {
+            if let Err(err) = send_prompt_to_block(tern_exe, bid, &turn.prompt) {
                 let _ = engine
                     .db
-                    .requeue_or_fail_wakes(&claimed_ids, &err, MAX_WAKE_ATTEMPTS);
+                    .requeue_or_fail_wakes(&turn.claimed_ids, &err, MAX_WAKE_ATTEMPTS);
                 let _ = engine
                     .db
                     .mark_headless_finished(&chat.id, "failed", Some(&err), None);
@@ -864,17 +920,17 @@ pub fn run_tern_headless_turn_loop(
                 &bot,
                 &chat,
                 &bot_home,
-                &preamble_path,
+                &turn.preamble_path,
                 &engine.paths.root,
-                &prompt,
-                is_new_session,
+                &turn.prompt,
+                turn.is_new_session,
                 &LaunchOverrides::default(),
             ) {
                 Ok(s) => s,
                 Err(err) => {
                     let _ = engine
                         .db
-                        .requeue_or_fail_wakes(&claimed_ids, &err, MAX_WAKE_ATTEMPTS);
+                        .requeue_or_fail_wakes(&turn.claimed_ids, &err, MAX_WAKE_ATTEMPTS);
                     let _ = engine
                         .db
                         .mark_headless_finished(&chat.id, "failed", Some(&err), None);
@@ -887,7 +943,7 @@ pub fn run_tern_headless_turn_loop(
                 Err(err) => {
                     let _ = engine
                         .db
-                        .requeue_or_fail_wakes(&claimed_ids, &err, MAX_WAKE_ATTEMPTS);
+                        .requeue_or_fail_wakes(&turn.claimed_ids, &err, MAX_WAKE_ATTEMPTS);
                     let _ = engine
                         .db
                         .mark_headless_finished(&chat.id, "failed", Some(&err), None);
@@ -897,7 +953,7 @@ pub fn run_tern_headless_turn_loop(
             };
             active_block_id = Some(bid);
             pane_guard.block_id = Some(bid);
-            current_lock.agent = eff_agent.as_str().to_string();
+            current_lock.agent = turn.eff_agent.as_str().to_string();
             current_lock.tern_pane_id = Some(bid);
             current_lock.tern_session_name = Some(hl_session.clone());
             let _ = write_lock_info(&lock_path, &current_lock);
@@ -907,9 +963,10 @@ pub fn run_tern_headless_turn_loop(
         let _ = engine.db.mark_headless_started(&chat.id, turn_started);
         notify_local_daemon(&engine.paths);
 
-        let ack = claimed.iter().all(|m| m.msg_type != "worker_done");
         let turn_start_inst = Instant::now();
-        let deadline = turn_start_inst + max_turn_timeout;
+        let mut last_activity = turn_start_inst;
+        let mut last_heartbeat = turn_start_inst;
+        let mut last_surface_hash: Option<u64> = None;
         let mut last_alive_check = Instant::now();
         let mut saw_working = false;
         let mut agy_saw_working = false;
@@ -920,15 +977,12 @@ pub fn run_tern_headless_turn_loop(
             if check_promoted(engine, &bot_home, chat_id) {
                 promoted_to_gui = true;
                 let tag = format!("gui_promoted:{block_id}");
-                let _ = engine.db.mark_wakes_delivered(&claimed_ids, &tag, ack);
-                let _ = engine
-                    .db
-                    .set_mails_to_chat_id_if_null(&claimed_ids, &chat.id);
+                complete_headless_turn_delivery(engine, &chat.id, &turn, &tag);
                 let _ = engine
                     .db
                     .mark_headless_finished(&chat.id, "completed", None, None);
                 summary.turns += 1;
-                summary.delivered_mail_ids.extend(claimed_ids.clone());
+                summary.delivered_mail_ids.extend(turn.claimed_ids.clone());
                 summary.provider_session_id = chat.provider_session_id.clone();
                 summary.stopped_reason = "gui_promoted".into();
                 break;
@@ -940,8 +994,10 @@ pub fn run_tern_headless_turn_loop(
                         "status_changed" => match ev.state.as_deref() {
                             Some("working") => {
                                 saw_working = true;
+                                last_activity = Instant::now();
                             }
                             Some("waiting_input") => {
+                                last_activity = Instant::now();
                                 let _ = engine.db.set_chat_status(&chat.id, "waiting", None);
                                 notify_local_daemon(&engine.paths);
                             }
@@ -974,7 +1030,7 @@ pub fn run_tern_headless_turn_loop(
                 }
             }
 
-            if eff_agent == BotAgent::Agy
+            if turn.eff_agent == BotAgent::Agy
                 && let Some((st_opt, cid_opt)) = read_agy_hook_state(block_id)
             {
                 if let Some(cid) = cid_opt
@@ -987,6 +1043,7 @@ pub fn run_tern_headless_turn_loop(
                     if st == "working" {
                         agy_saw_working = true;
                         saw_working = true;
+                        last_activity = Instant::now();
                     } else if st == "idle"
                         && agy_saw_working
                         && turn_start_inst.elapsed() >= Duration::from_secs(2)
@@ -1017,15 +1074,28 @@ pub fn run_tern_headless_turn_loop(
                 }
             }
 
-            if Instant::now() >= deadline {
-                let err = format!(
-                    "headless_timeout: agent '{}' exceeded {}s",
-                    eff_agent.as_str(),
-                    max_turn_timeout.as_secs()
-                );
+            if last_heartbeat.elapsed() >= LEASE_HEARTBEAT_INTERVAL {
+                last_heartbeat = Instant::now();
+                let _ = engine.db.touch_in_flight_wakes(&turn.claimed_ids);
+                let _ = write_lock_info(&lock_path, &current_lock);
+                if let Some(h) = capture_block_activity_hash(tern_exe, block_id) {
+                    if last_surface_hash.is_some_and(|prev| prev != h) {
+                        last_activity = Instant::now();
+                    }
+                    last_surface_hash = Some(h);
+                }
+            }
+
+            if let Some(err) = evaluate_turn_timeout(
+                turn_start_inst.elapsed(),
+                last_activity.elapsed(),
+                max_turn_timeout,
+                hard_max_timeout,
+                turn.eff_agent.as_str(),
+            ) {
                 let _ = engine
                     .db
-                    .requeue_or_fail_wakes(&claimed_ids, &err, MAX_WAKE_ATTEMPTS);
+                    .requeue_or_fail_wakes(&turn.claimed_ids, &err, MAX_WAKE_ATTEMPTS);
                 let _ = engine
                     .db
                     .mark_headless_finished(&chat.id, "failed", Some(&err), None);
@@ -1044,7 +1114,7 @@ pub fn run_tern_headless_turn_loop(
             break;
         };
 
-        if eff_agent == BotAgent::Agy
+        if turn.eff_agent == BotAgent::Agy
             && let Some((_, Some(cid))) = read_agy_hook_state(block_id)
             && chat.provider_session_id.as_deref() != Some(cid.as_str())
         {
@@ -1060,16 +1130,13 @@ pub fn run_tern_headless_turn_loop(
         };
         let tag = format!("tern_hl:{block_id}");
         if status_str == "completed" {
-            let _ = engine.db.mark_wakes_delivered(&claimed_ids, &tag, ack);
-            let _ = engine
-                .db
-                .set_mails_to_chat_id_if_null(&claimed_ids, &chat.id);
+            complete_headless_turn_delivery(engine, &chat.id, &turn, &tag);
             summary.turns += 1;
-            summary.delivered_mail_ids.extend(claimed_ids);
+            summary.delivered_mail_ids.extend(turn.claimed_ids);
         } else if let Some(ref err) = err_opt {
             let _ = engine
                 .db
-                .requeue_or_fail_wakes(&claimed_ids, err, MAX_WAKE_ATTEMPTS);
+                .requeue_or_fail_wakes(&turn.claimed_ids, err, MAX_WAKE_ATTEMPTS);
         }
         let _ = engine.db.mark_headless_finished(
             &chat.id,
@@ -1392,5 +1459,61 @@ mod tests {
         assert_eq!(cid.as_deref(), Some("conv-abcdef1234"));
         assert!(read_agy_hook_state_at(&dir, 88).is_none());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn evaluate_turn_timeout_respects_activity_and_hard_cap() {
+        let inactivity = Duration::from_secs(1800);
+        let hard_max = Duration::from_secs(7200);
+
+        // Active turn past inactivity_timeout must NOT time out.
+        assert_eq!(
+            evaluate_turn_timeout(
+                Duration::from_secs(2400),
+                Duration::from_secs(120),
+                inactivity,
+                hard_max,
+                "omp",
+            ),
+            None
+        );
+
+        // Stalled turn past inactivity_timeout reports inactivity timeout.
+        assert_eq!(
+            evaluate_turn_timeout(
+                Duration::from_secs(2400),
+                Duration::from_secs(1800),
+                inactivity,
+                hard_max,
+                "omp",
+            ),
+            Some("headless_timeout: agent 'omp' exceeded 1800s without activity".into())
+        );
+
+        // Turn reaching hard cap stops even when active.
+        assert_eq!(
+            evaluate_turn_timeout(
+                Duration::from_secs(7200),
+                Duration::from_secs(5),
+                inactivity,
+                hard_max,
+                "omp",
+            ),
+            Some("headless_timeout: agent 'omp' exceeded hard cap 7200s".into())
+        );
+    }
+
+    #[test]
+    fn surface_activity_hash_ignores_noise_and_tracks_changes() {
+        assert_eq!(
+            surface_activity_hash("\n  ·  \nRunning\nDone\nUpdate available v2\n5 tokens this turn\n"),
+            None
+        );
+        let h1 = surface_activity_hash("Running\nstep 1: compiling\n10s this turn\n");
+        let h2 = surface_activity_hash("Done\nUpdate available v9\nstep 1: compiling\n99s this turn\n");
+        let h3 = surface_activity_hash("Running\nstep 2: testing\n100s this turn\n");
+        assert!(h1.is_some());
+        assert_eq!(h1, h2);
+        assert_ne!(h1, h3);
     }
 }

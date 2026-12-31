@@ -2862,3 +2862,843 @@ fn observer_subscriber_does_not_masquerade_as_window_bridge() {
     drop(hub);
     let _ = std::fs::remove_dir_all(&paths.root);
 }
+
+#[test]
+fn shift_left_mail_contract_cli_defaults_validation_and_cross_host_cleanup() {
+    let paths = temp_paths("shift_left_mail");
+    let eng = Arc::new(LocalEngine::open(paths.clone()).unwrap());
+    eng.set_local_host_name("TT-PC-2");
+    let hub = Arc::new(Hub::new(Arc::clone(&eng)));
+    let _ = create_bot(&eng, "TT-PC-2", "orch", "Orch", BotRole::Orchestrator);
+
+    // 1. CLI wake-by-default, legacy --nudge alias, and --no-wake opt-out.
+    let bin = env!("CARGO_BIN_EXE_tern-bot");
+    let run_cli = |args: &[&str]| -> serde_json::Value {
+        let out = std::process::Command::new(bin)
+            .env("TERN_BOT_DATA_DIR", &paths.root)
+            .args(args)
+            .output()
+            .expect("spawn tern-bot cli");
+        assert!(
+            out.status.success(),
+            "cli {:?} failed: stdout={} stderr={}",
+            args,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).expect("valid cli json")
+    };
+
+    // Default mail send wakes (wake_state = pending).
+    let def_v = run_cli(&[
+        "mail", "send", "--to", "orch", "--from", "owner", "--body", "Wake by default", "--json",
+    ]);
+    assert_eq!(def_v["mail"]["to_addr"].as_str(), Some("bot:TT-PC-2/orch"));
+    assert_eq!(def_v["mail"]["wake_state"].as_str(), Some("pending"));
+
+    // Legacy --nudge flag still accepted as alias.
+    let nud_v = run_cli(&[
+        "mail", "send", "--to", "TT-PC-2/orch", "--from", "owner", "--body", "Alias nudge", "--nudge", "--json",
+    ]);
+    assert_eq!(nud_v["mail"]["to_addr"].as_str(), Some("bot:TT-PC-2/orch"));
+    assert_eq!(nud_v["mail"]["wake_state"].as_str(), Some("pending"));
+
+    // --no-wake stores passively with wake_mode = passive & wake_state = null.
+    let nw_v = run_cli(&[
+        "mail", "send", "--to", "bot:TT-PC-2/orch", "--from", "owner", "--body", "FYI passive", "--no-wake", "--json",
+    ]);
+    assert_eq!(nw_v["mail"]["wake_state"].as_str(), None);
+    assert_eq!(nw_v["mail"]["wake_mode"].as_str(), Some("passive"));
+
+    // Hub raw RPC with nudge=false returns explicit stored_passive_no_wake receipt.
+    let pas_r = hub.handle_daemon_rpc(RpcRequest {
+        id: "pas1".into(),
+        method: "hub.mail_send".into(),
+        params: json!({
+            "from": "owner",
+            "to": "TT-PC-2/orch",
+            "body": "Passive via hub",
+            "nudge": false,
+        }),
+    });
+    assert!(pas_r.ok, "{:?}", pas_r.error);
+    let pas_v = pas_r.result.unwrap();
+    assert_eq!(pas_v["delivery"]["status"].as_str(), Some("stored_passive_no_wake"));
+    assert_eq!(pas_v["mail"]["wake_state"].as_str(), None);
+    assert_eq!(pas_v["mail"]["wake_mode"].as_str(), Some("passive"));
+
+    // 2. Fail-closed recipient validation leaves DB row count unchanged.
+    let before_cnt = eng.db.list_bot_mails("bot:TT-PC-2/orch", "bot:local/orch", 100).unwrap().len();
+    for bad_to in [
+        "phim-truong-dxs-ghost",
+        "bot:TT-PC-2/ghost",
+        "auto:auto_123",
+        "group:grp_123",
+        "item:42",
+    ] {
+        let r = hub.handle_daemon_rpc(RpcRequest {
+            id: format!("bad_{bad_to}"),
+            method: "hub.mail_send".into(),
+            params: json!({ "from": "owner", "to": bad_to, "body": "Should fail" }),
+        });
+        assert!(!r.ok, "expected failure for recipient '{bad_to}': {r:?}");
+    }
+    let after_cnt = eng.db.list_bot_mails("bot:TT-PC-2/orch", "bot:local/orch", 100).unwrap().len();
+    assert_eq!(before_cnt, after_cnt);
+
+    // 3. Reply guard rejects auto:/group:/item: senders and envelope omits Reply hint for auto:*.
+    for (src, msg_type) in [("auto:auto_1", "automation"), ("group:grp_1", "group_mention"), ("item:9", "item")] {
+        let m = eng
+            .db
+            .send_mail(tern_bot::db::mail::NewMailInput {
+                from_addr: src.into(),
+                from_chat_id: None,
+                to_addr: "bot:TT-PC-2/orch".into(),
+                to_chat_id: None,
+                run_id: None,
+                dispatch_id: None,
+                item_id: None,
+                msg_type: msg_type.into(),
+                subject: "Sys".into(),
+                body: "Trigger".into(),
+                payload_json: None,
+                reply_to_id: None,
+                thread_key: Some("home".into()),
+                wake_state: None,
+                wake_mode: None,
+            })
+            .unwrap();
+        let rep = hub.handle_daemon_rpc(RpcRequest {
+            id: format!("rep_{src}"),
+            method: "hub.mail_reply".into(),
+            params: json!({ "id": m.id, "from": "bot:TT-PC-2/orch", "body": "No!" }),
+        });
+        assert!(!rep.ok, "expected reply rejection for '{src}': {rep:?}");
+        if src.starts_with("auto:") {
+            let env = tern_bot::headless::format_wake_envelope(&[m], "TT-PC-2/orch");
+            assert!(!env.contains("mail reply"), "auto envelope must omit mail reply hint: {env}");
+        }
+    }
+
+    // 4. Cross-host hub.mail_reply marks origin DB copy acked + relayed after remote forward.
+    struct OkRemote;
+    impl HostTransport for OkRemote {
+        fn transport_kind(&self) -> tern_bot_proto::HostTransportKind {
+            tern_bot_proto::HostTransportKind::Ssh
+        }
+        fn is_online(&self) -> bool {
+            true
+        }
+        fn call(&self, method: &str, _params: serde_json::Value, _timeout: Duration) -> Result<serde_json::Value, String> {
+            match method {
+                "mail.send" => Ok(json!({
+                    "mail": {
+                        "id": "msg_remote_rep_1",
+                        "from_addr": "bot:TT-PC-2/orch",
+                        "to_addr": "bot:REMOTE1/peer",
+                        "msg_type": "reply",
+                        "subject": "Re: Hi",
+                        "body": "ok",
+                        "thread_key": "dm:tt-pc-2/orch",
+                        "created_at": 1
+                    }
+                })),
+                _ => Ok(json!({})),
+            }
+        }
+    }
+    hub.register_transport("REMOTE1", Arc::new(OkRemote));
+    let incoming_xh = eng
+        .db
+        .send_mail(tern_bot::db::mail::NewMailInput {
+            from_addr: "bot:REMOTE1/peer".into(),
+            from_chat_id: Some("chat_peer_1".into()),
+            to_addr: "bot:TT-PC-2/orch".into(),
+            to_chat_id: None,
+            run_id: None,
+            dispatch_id: None,
+            item_id: None,
+            msg_type: "note".into(),
+            subject: "Hi".into(),
+            body: "Hello cross-host".into(),
+            payload_json: None,
+            reply_to_id: None,
+            thread_key: Some("dm:remote1/peer".into()),
+            wake_state: None,
+            wake_mode: None,
+        })
+        .unwrap();
+    let xh_rep = hub.handle_daemon_rpc(RpcRequest {
+        id: "xh_rep_1".into(),
+        method: "hub.mail_reply".into(),
+        params: json!({
+            "id": incoming_xh.id,
+            "from": "bot:TT-PC-2/orch",
+            "body": "Got it",
+            "nudge": false,
+        }),
+    });
+    assert!(xh_rep.ok, "{:?}", xh_rep.error);
+    let xh_val = xh_rep.result.unwrap();
+    let local_rep_id = xh_val["mail"]["id"].as_str().unwrap();
+    let stored_rep = eng.db.get_mail(local_rep_id).unwrap().unwrap();
+    assert_eq!(stored_rep.wake_state.as_deref(), Some("relayed"));
+    assert!(stored_rep.acked_at.is_some());
+    assert_eq!(xh_val["delivery"]["status"].as_str(), Some("stored_passive_no_wake"));
+
+    drop(hub);
+    let _ = std::fs::remove_dir_all(&paths.root);
+}
+
+#[test]
+fn mail_badges_snapshot_overhead_lazy_fetch_wake_retry_and_ack() {
+    let paths = temp_paths("mail_badges_lazy");
+    let eng = Arc::new(LocalEngine::open(paths.clone()).unwrap());
+    eng.set_local_host_name("TT-PC-2");
+    let hub = Arc::new(Hub::new(Arc::clone(&eng)));
+
+    for i in 0..30 {
+        let _ = create_bot(&eng, "TT-PC-2", &format!("bot-{i}"), &format!("Bot {i}"), BotRole::WorkerBot);
+    }
+    let body_1k = "x".repeat(1024);
+    for i in 0..250 {
+        let target = format!("bot:TT-PC-2/bot-{}", i % 30);
+        let _ = eng.db.send_mail(tern_bot::db::mail::NewMailInput {
+            from_addr: "owner".into(),
+            from_chat_id: None,
+            to_addr: target,
+            to_chat_id: None,
+            run_id: None,
+            dispatch_id: None,
+            item_id: None,
+            msg_type: if i % 5 == 0 { "automation" } else { "note" }.into(),
+            subject: format!("Mail {i}"),
+            body: body_1k.clone(),
+            payload_json: None,
+            reply_to_id: None,
+            thread_key: Some("home".into()),
+            wake_state: if i % 10 == 0 { Some("failed".into()) } else { None },
+            wake_mode: if i % 5 == 0 { None } else { Some("passive".into()) },
+        });
+    }
+
+    // Measure GROUP BY aggregation speed (< 5 ms target, typically < 1 ms).
+    let t0 = Instant::now();
+    let badges = eng.db.count_mail_badges_by_bot().unwrap();
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    assert!(!badges.is_empty());
+    assert!(elapsed_ms < 50.0, "badge query unexpectedly slow: {elapsed_ms:.2} ms");
+
+    // Verify snapshot payload delta stays tiny (< 1.5 KB for 30 bots with nonzero counts).
+    let snap_with = hub.build_bots_snapshot();
+    let bytes_with = serde_json::to_vec(&snap_with).unwrap().len();
+    let mut snap_zero = snap_with.clone();
+    for b in &mut snap_zero.bots {
+        b.unread_mail_count = 0;
+        b.failed_mail_count = 0;
+    }
+    let bytes_zero = serde_json::to_vec(&snap_zero).unwrap().len();
+    let delta = bytes_with.saturating_sub(bytes_zero);
+    assert!(delta < 1536, "BotsSnapshot mail badge delta too large: {delta} B");
+
+    // Failed mail retry resets wake_attempts = 0, and BotAckMail clears unread badge.
+    let retry_bot = "TT-PC-2/bot-0";
+    let failed_mail = eng
+        .db
+        .send_mail(tern_bot::db::mail::NewMailInput {
+            from_addr: "owner".into(),
+            from_chat_id: None,
+            to_addr: format!("bot:{retry_bot}"),
+            to_chat_id: None,
+            run_id: None,
+            dispatch_id: None,
+            item_id: None,
+            msg_type: "note".into(),
+            subject: "Retry me".into(),
+            body: "Failed previously".into(),
+            payload_json: None,
+            reply_to_id: None,
+            thread_key: Some("home".into()),
+            wake_state: Some("failed".into()),
+            wake_mode: Some("auto".into()),
+        })
+        .unwrap();
+    for _ in 0..5 {
+        let _ = eng.db.set_mail_wake_state(&failed_mail.id, "pending", None, None);
+        let _ = eng.db.claim_pending_wakes(&[failed_mail.id.clone()]);
+        let _ = eng.db.requeue_or_fail_wakes(&[failed_mail.id.clone()], "timeout", 5);
+    }
+    assert_eq!(eng.db.get_mail(&failed_mail.id).unwrap().unwrap().wake_attempts, 5);
+    assert_eq!(eng.db.get_mail(&failed_mail.id).unwrap().unwrap().wake_state.as_deref(), Some("failed"));
+
+    let rx = hub.add_observer_subscriber();
+    hub.handle_bridge_msg(BridgeToHub::BotRequestMail {
+        bot_ref: retry_bot.into(),
+        limit: Some(20),
+    });
+    let mut got_mail = false;
+    while let Ok(msg) = rx.recv_timeout(Duration::from_millis(500)) {
+        if let HubToBridge::BotMail { bot_ref, messages } = msg {
+            assert_eq!(bot_ref, retry_bot);
+            assert!(messages.iter().any(|m| m.id == failed_mail.id));
+            got_mail = true;
+            break;
+        }
+    }
+    assert!(got_mail, "expected HubToBridge::BotMail response");
+
+    hub.handle_bridge_msg(BridgeToHub::BotWakeMail {
+        bot_ref: retry_bot.into(),
+        mail_id: failed_mail.id.clone(),
+        wake_mode: Some("auto".into()),
+    });
+    let armed = eng.db.get_mail(&failed_mail.id).unwrap().unwrap();
+    assert_eq!(armed.wake_attempts, 0, "BotWakeMail must reset wake_attempts");
+    assert_eq!(armed.wake_state.as_deref(), Some("pending"));
+    assert_eq!(armed.wake_error, None);
+
+    hub.handle_bridge_msg(BridgeToHub::BotAckMail {
+        bot_ref: retry_bot.into(),
+        mail_id: failed_mail.id.clone(),
+    });
+    let acked = eng.db.get_mail(&failed_mail.id).unwrap().unwrap();
+    assert!(acked.acked_at.is_some());
+    assert_eq!(acked.wake_state.as_deref(), Some("delivered"));
+
+    drop(hub);
+    let _ = std::fs::remove_dir_all(&paths.root);
+}
+
+#[test]
+fn passive_fyi_piggybacks_on_next_wake_and_acks_only_on_success() {
+    let paths = temp_paths("passive_piggyback");
+    let eng = Arc::new(LocalEngine::open(paths.clone()).unwrap());
+    eng.set_local_host_name("TT-PC-2");
+    let hub = Arc::new(Hub::new(Arc::clone(&eng)));
+    let home_chat_id = create_bot(&eng, "TT-PC-2", "pbot", "PBot", BotRole::WorkerBot);
+
+    let pane_id = 4242u64;
+    eng.db
+        .update_chat_pane(&home_chat_id, Some("bot:pbot"), Some(pane_id), Some("open"))
+        .unwrap();
+    hub.apply_fleet_snapshot(make_fleet(
+        "TT-PC-2",
+        vec![(
+            "bot:pbot".into(),
+            FleetPane {
+                id: pane_id,
+                title: "omp".into(),
+                is_agent: true,
+                agent_kind: Some("omp".into()),
+                agent_state: Some("idle".into()),
+                status: Some("read".into()),
+                busy: false,
+                ..Default::default()
+            },
+        )],
+    ));
+
+    // Seed 1 passive FYI note.
+    let fyi = eng
+        .db
+        .send_mail(tern_bot::db::mail::NewMailInput {
+            from_addr: "bot:TT-PC-2/sender".into(),
+            from_chat_id: None,
+            to_addr: "bot:TT-PC-2/pbot".into(),
+            to_chat_id: None,
+            run_id: None,
+            dispatch_id: None,
+            item_id: None,
+            msg_type: "note".into(),
+            subject: "FYI".into(),
+            body: "Cluster 5-lane ready".into(),
+            payload_json: None,
+            reply_to_id: None,
+            thread_key: Some("home".into()),
+            wake_state: None,
+            wake_mode: Some("passive".into()),
+        })
+        .unwrap();
+
+    // 1. Failing bridge must NOT ack the passive FYI note.
+    let (fail_sub_id, rx_fail) = hub.register_subscriber(true);
+    let hub_weak = Arc::downgrade(&hub);
+    let fail_thread = std::thread::spawn(move || {
+        while let Ok(msg) = rx_fail.recv() {
+            if let HubToBridge::UiCommand(cmd) = msg {
+                if let Some(h) = hub_weak.upgrade() {
+                    h.handle_bridge_msg(BridgeToHub::UiCommandAck(UiCommandAck {
+                        id: cmd.id,
+                        ok: false,
+                        pane_id: None,
+                        session_id: None,
+                        output: None,
+                        error: Some("pane_busy_fail".into()),
+                    }));
+                } else {
+                    break;
+                }
+            }
+        }
+    });
+    let r_fail = hub.handle_daemon_rpc(RpcRequest {
+        id: "w_fail".into(),
+        method: "hub.mail_send".into(),
+        params: json!({
+            "from": "owner",
+            "to": "bot:TT-PC-2/pbot",
+            "body": "Urgent task 1",
+            "nudge": true,
+            "wake_mode": "gui",
+        }),
+    });
+    assert!(r_fail.ok);
+    hub.remove_subscriber(fail_sub_id);
+    let _ = fail_thread.join();
+    assert!(
+        eng.db.get_mail(&fyi.id).unwrap().unwrap().acked_at.is_none(),
+        "failed delivery must keep passive FYI unacked"
+    );
+
+    // 2. Successful push injects [Passive FYI (1): ...], writes mail file, and acks FYI.
+    let bridge = spawn_mock_bridge(&hub, pane_id);
+    let r_ok = hub.handle_daemon_rpc(RpcRequest {
+        id: "w_ok".into(),
+        method: "hub.mail_send".into(),
+        params: json!({
+            "from": "owner",
+            "to": "bot:TT-PC-2/pbot",
+            "body": "Urgent task 2",
+            "nudge": true,
+        }),
+    });
+    assert!(r_ok.ok, "{:?}", r_ok.error);
+    let cmds = bridge.take_cmds();
+    let pushed_text = cmds
+        .iter()
+        .find_map(|c| match c {
+            UiCommandOp::SendToPane { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .expect("expected SendToPane push");
+    assert!(
+        pushed_text.contains("[Passive FYI (1):") && pushed_text.contains(&fyi.id) && pushed_text.contains(&format!("runtime/mail/{}.md", fyi.id)),
+        "passive digest missing from prompt: {pushed_text}"
+    );
+    let disk_path = eng.paths.bot_home("pbot").join("runtime").join("mail").join(format!("{}.md", fyi.id));
+    assert!(disk_path.is_file(), "expected passive FYI mail file at {}", disk_path.display());
+    assert!(
+        eng.db.get_mail(&fyi.id).unwrap().unwrap().acked_at.is_some(),
+        "successful delivery must ack piggybacked passive FYI"
+    );
+
+    drop(hub);
+    let _ = std::fs::remove_dir_all(&paths.root);
+}
+
+#[test]
+fn shift_left_wake_architecture_invariants() {
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let read_prod = |rel: &str| -> String {
+        let raw = std::fs::read_to_string(manifest_dir.join(rel))
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"))
+            .replace("\r\n", "\n");
+        raw.split("\n#[cfg(test)]\nmod tests")
+            .next()
+            .unwrap_or(&raw)
+            .to_string()
+    };
+
+    // 1. tern_headless.rs must delegate turn payload prep and delivery ack to headless.rs SSOT.
+    let tern_hl = read_prod("src/tern_headless.rs");
+    assert!(
+        tern_hl.contains("prepare_headless_turn_payload("),
+        "tern_headless.rs must call prepare_headless_turn_payload("
+    );
+    assert!(
+        tern_hl.contains("complete_headless_turn_delivery("),
+        "tern_headless.rs must call complete_headless_turn_delivery("
+    );
+    assert!(
+        !tern_hl.contains("format_wake_envelope("),
+        "tern_headless.rs must not bypass prepare_headless_turn_payload by calling format_wake_envelope("
+    );
+    assert!(
+        !tern_hl.contains("mark_wakes_delivered("),
+        "tern_headless.rs must not bypass complete_headless_turn_delivery by calling mark_wakes_delivered("
+    );
+    assert!(
+        !tern_hl.contains("const LEASE_HEARTBEAT_INTERVAL"),
+        "tern_headless.rs must import LEASE_HEARTBEAT_INTERVAL from headless.rs instead of re-declaring it"
+    );
+
+    // 2. headless.rs must own the shared constants and SSOT helpers.
+    let hl = read_prod("src/headless.rs");
+    assert!(
+        hl.contains("pub const LEASE_HEARTBEAT_INTERVAL"),
+        "headless.rs must define pub const LEASE_HEARTBEAT_INTERVAL"
+    );
+    assert!(
+        hl.contains("fn prepare_headless_turn_payload("),
+        "headless.rs must define prepare_headless_turn_payload("
+    );
+    assert!(
+        hl.contains("fn complete_headless_turn_delivery("),
+        "headless.rs must define complete_headless_turn_delivery("
+    );
+
+    // 3. hub.rs must funnel wake prompt construction through passive-FYI-aware helpers.
+    let hub = read_prod("src/hub.rs");
+    assert!(
+        hub.contains("fn build_claimed_wake_prompt_with_passive("),
+        "hub.rs must define fn build_claimed_wake_prompt_with_passive("
+    );
+    let hub_fmt_count = hub.matches("format_wake_envelope(").count();
+    assert!(
+        hub_fmt_count <= 2,
+        "hub.rs has {hub_fmt_count} format_wake_envelope( calls in production code (expected <= 2: deliver_bot_wake and build_claimed_wake_prompt_with_passive)"
+    );
+
+    // 4. db/mail.rs must expose only the safe active_chat_ids-aware recover_stale_in_flight_wakes.
+    let mail_db = read_prod("src/db/mail.rs");
+    let sig_start = mail_db
+        .find("fn recover_stale_in_flight_wakes(")
+        .expect("db/mail.rs must define fn recover_stale_in_flight_wakes(");
+    let sig_end = mail_db[sig_start..]
+        .find(')')
+        .map(|off| sig_start + off)
+        .expect("missing closing paren on recover_stale_in_flight_wakes");
+    let sig = &mail_db[sig_start..=sig_end];
+    assert!(
+        sig.contains("active_chat_ids"),
+        "recover_stale_in_flight_wakes signature must require active_chat_ids, got: {sig}"
+    );
+    assert!(
+        !mail_db.contains("recover_stale_in_flight_wakes_excluding"),
+        "db/mail.rs must not keep duplicate recover_stale_in_flight_wakes_excluding"
+    );
+
+    // 5. plugin/ui/ov_bots.luau must label passive FYI neutrally, not as 'Chưa wake (passive)'.
+    let ov_bots = std::fs::read_to_string(manifest_dir.join("../../plugin/ui/ov_bots.luau"))
+        .expect("failed to read plugin/ui/ov_bots.luau");
+    assert!(
+        !ov_bots.contains("Chưa wake (passive)"),
+        "ov_bots.luau must not use misleading 'Chưa wake (passive)' label"
+    );
+    assert!(
+        ov_bots.contains("FYI (không wake)") && ov_bots.contains("\"ov-badge total\""),
+        "ov_bots.luau must render passive FYI with 'FYI (không wake)' and neutral 'ov-badge total'"
+    );
+}
+
+#[test]
+fn flush_pending_wakes_and_open_chat_drain_piggyback_and_ack_passive_fyi() {
+    let paths = temp_paths("flush_drain_passive");
+    let eng = Arc::new(LocalEngine::open(paths.clone()).unwrap());
+    eng.set_local_host_name("TT-PC-2");
+    let hub = Arc::new(Hub::new(Arc::clone(&eng)));
+    let home_chat_id = create_bot(&eng, "TT-PC-2", "pflush", "PFlush", BotRole::WorkerBot);
+
+    let pane_id = 4301u64;
+    eng.db
+        .update_chat_pane(&home_chat_id, Some("bot:pflush"), Some(pane_id), Some("open"))
+        .unwrap();
+    hub.apply_fleet_snapshot(make_fleet(
+        "TT-PC-2",
+        vec![(
+            "bot:pflush".into(),
+            FleetPane {
+                id: pane_id,
+                title: "omp".into(),
+                is_agent: true,
+                agent_kind: Some("omp".into()),
+                agent_state: Some("idle".into()),
+                status: Some("read".into()),
+                busy: false,
+                ..Default::default()
+            },
+        )],
+    ));
+    let bridge = spawn_mock_bridge(&hub, 9601);
+
+    let seed_passive = |body: &str| {
+        eng.db
+            .send_mail(tern_bot::db::mail::NewMailInput {
+                from_addr: "bot:TT-PC-2/sender".into(),
+                from_chat_id: None,
+                to_addr: "bot:TT-PC-2/pflush".into(),
+                to_chat_id: None,
+                run_id: None,
+                dispatch_id: None,
+                item_id: None,
+                msg_type: "note".into(),
+                subject: "FYI".into(),
+                body: body.into(),
+                payload_json: None,
+                reply_to_id: None,
+                thread_key: Some("home".into()),
+                wake_state: None,
+                wake_mode: Some("passive".into()),
+            })
+            .unwrap()
+    };
+
+    // Case A: flush_pending_wakes -> idle pane push.
+    let fyi1 = seed_passive("Passive note A");
+    eng.db
+        .send_mail(tern_bot::db::mail::NewMailInput {
+            from_addr: "owner".into(),
+            from_chat_id: None,
+            to_addr: "bot:TT-PC-2/pflush".into(),
+            to_chat_id: Some(home_chat_id.clone()),
+            run_id: None,
+            dispatch_id: None,
+            item_id: None,
+            msg_type: "note".into(),
+            subject: "Wake A".into(),
+            body: "Task A".into(),
+            payload_json: None,
+            reply_to_id: None,
+            thread_key: Some("home".into()),
+            wake_state: Some("pending".into()),
+            wake_mode: Some("auto".into()),
+        })
+        .unwrap();
+    hub.flush_pending_wakes();
+    let cmds_a = bridge.take_cmds();
+    let pushed_a = cmds_a
+        .iter()
+        .find_map(|c| match c {
+            UiCommandOp::SendToPane { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .expect("Case A expected SendToPane");
+    assert!(
+        pushed_a.contains("[Passive FYI (1):") && pushed_a.contains(&fyi1.id),
+        "Case A missing passive FYI digest: {pushed_a}"
+    );
+    assert!(
+        eng.db.get_mail(&fyi1.id).unwrap().unwrap().acked_at.is_some(),
+        "Case A must ack passive FYI after successful push"
+    );
+
+    // Case B: flush_pending_wakes -> GUI open (pane closed, fleet populated with another session).
+    hub.apply_fleet_snapshot(make_fleet(
+        "TT-PC-2",
+        vec![(
+            "unrelated".into(),
+            FleetPane {
+                id: 9999,
+                title: "shell".into(),
+                is_agent: false,
+                ..Default::default()
+            },
+        )],
+    ));
+    let fyi2 = seed_passive("Passive note B");
+    eng.db
+        .send_mail(tern_bot::db::mail::NewMailInput {
+            from_addr: "owner".into(),
+            from_chat_id: None,
+            to_addr: "bot:TT-PC-2/pflush".into(),
+            to_chat_id: Some(home_chat_id.clone()),
+            run_id: None,
+            dispatch_id: None,
+            item_id: None,
+            msg_type: "note".into(),
+            subject: "Wake B".into(),
+            body: "Task B".into(),
+            payload_json: None,
+            reply_to_id: None,
+            thread_key: Some("home".into()),
+            wake_state: Some("pending".into()),
+            wake_mode: Some("gui".into()),
+        })
+        .unwrap();
+    hub.flush_pending_wakes();
+    let cmds_b = bridge.take_cmds();
+    let opened_b = cmds_b
+        .iter()
+        .find_map(|c| match c {
+            UiCommandOp::OpenBotChat {
+                initial_prompt: Some(p),
+                ..
+            } => Some(p.clone()),
+            _ => None,
+        })
+        .expect("Case B expected OpenBotChat with initial_prompt");
+    assert!(
+        opened_b.contains("[Passive FYI (1):") && opened_b.contains(&fyi2.id),
+        "Case B missing passive FYI digest: {opened_b}"
+    );
+    assert!(
+        eng.db.get_mail(&fyi2.id).unwrap().unwrap().acked_at.is_some(),
+        "Case B must ack passive FYI after successful GUI open"
+    );
+
+    // Case C: BotOpenChat wake drain on thread item:99.
+    let fyi3 = seed_passive("Passive note C");
+    eng.db
+        .send_mail(tern_bot::db::mail::NewMailInput {
+            from_addr: "owner".into(),
+            from_chat_id: None,
+            to_addr: "bot:TT-PC-2/pflush".into(),
+            to_chat_id: None,
+            run_id: None,
+            dispatch_id: None,
+            item_id: Some(99),
+            msg_type: "note".into(),
+            subject: "Wake C".into(),
+            body: "Task C".into(),
+            payload_json: None,
+            reply_to_id: None,
+            thread_key: Some("item:99".into()),
+            wake_state: Some("pending".into()),
+            wake_mode: Some("gui".into()),
+        })
+        .unwrap();
+    hub.handle_bridge_msg(BridgeToHub::BotOpenChat {
+        bot_ref: "TT-PC-2/pflush".into(),
+        chat_id: None,
+        thread_key: Some("item:99".into()),
+        title: Some("Item #99".into()),
+        new_chat: false,
+        agent: None,
+    });
+    let cmds_c = bridge.take_cmds();
+    let opened_c = cmds_c
+        .iter()
+        .find_map(|c| match c {
+            UiCommandOp::OpenBotChat {
+                initial_prompt: Some(p),
+                ..
+            } => Some(p.clone()),
+            _ => None,
+        })
+        .expect("Case C expected OpenBotChat with initial_prompt");
+    assert!(
+        opened_c.contains("[Passive FYI (1):") && opened_c.contains(&fyi3.id),
+        "Case C missing passive FYI digest: {opened_c}"
+    );
+    assert!(
+        eng.db.get_mail(&fyi3.id).unwrap().unwrap().acked_at.is_some(),
+        "Case C must ack passive FYI after successful BotOpenChat drain"
+    );
+
+    drop(hub);
+    let _ = std::fs::remove_dir_all(&paths.root);
+}
+
+#[test]
+fn hub_recover_stale_wakes_protects_live_headless_lock_and_recovers_dead_lock() {
+    let paths = temp_paths("hub_recover_lock");
+    let eng = Arc::new(LocalEngine::open(paths.clone()).unwrap());
+    eng.set_local_host_name("TT-PC-2");
+    let hub = Arc::new(Hub::new(Arc::clone(&eng)));
+    let _home = create_bot(&eng, "TT-PC-2", "rbot", "RBot", BotRole::WorkerBot);
+    let bot = eng.db.get_bot_by_slug("rbot").unwrap().unwrap();
+    let live_chat = eng
+        .db
+        .create_thread_chat(&bot.id, "thread", "Live", "omp", Some("bot:rbot".into()), Some("item:10"), None)
+        .unwrap();
+    let dead_chat = eng
+        .db
+        .create_thread_chat(&bot.id, "thread", "Dead", "omp", Some("bot:rbot".into()), Some("item:11"), None)
+        .unwrap();
+
+    let bot_home = eng.paths.bot_home(&bot.slug);
+    let hl_dir = tern_bot::headless::headless_dir(&bot_home);
+    std::fs::create_dir_all(&hl_dir).unwrap();
+    let live_lock = tern_bot::headless::HeadlessLockInfo {
+        pid: std::process::id(),
+        child_pid: None,
+        tern_pane_id: None,
+        tern_session_name: None,
+        started_at: tern_bot::paths::now_unix_ms(),
+        agent: "omp".into(),
+        thread_key: "item:10".into(),
+    };
+    let dead_lock = tern_bot::headless::HeadlessLockInfo {
+        pid: 999_999_999,
+        child_pid: None,
+        tern_pane_id: None,
+        tern_session_name: None,
+        started_at: tern_bot::paths::now_unix_ms(),
+        agent: "omp".into(),
+        thread_key: "item:11".into(),
+    };
+    std::fs::write(
+        tern_bot::headless::headless_lock_path(&bot_home, &live_chat.id),
+        serde_json::to_string(&live_lock).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        tern_bot::headless::headless_lock_path(&bot_home, &dead_chat.id),
+        serde_json::to_string(&dead_lock).unwrap(),
+    )
+    .unwrap();
+
+    let m_live = eng
+        .db
+        .send_mail(tern_bot::db::mail::NewMailInput {
+            from_addr: "owner".into(),
+            from_chat_id: None,
+            to_addr: "bot:TT-PC-2/rbot".into(),
+            to_chat_id: Some(live_chat.id.clone()),
+            run_id: None,
+            dispatch_id: None,
+            item_id: Some(10),
+            msg_type: "note".into(),
+            subject: "Live".into(),
+            body: "running".into(),
+            payload_json: None,
+            reply_to_id: None,
+            thread_key: Some("item:10".into()),
+            wake_state: Some("pending".into()),
+            wake_mode: Some("headless".into()),
+        })
+        .unwrap();
+    let m_dead = eng
+        .db
+        .send_mail(tern_bot::db::mail::NewMailInput {
+            from_addr: "owner".into(),
+            from_chat_id: None,
+            to_addr: "bot:TT-PC-2/rbot".into(),
+            to_chat_id: Some(dead_chat.id.clone()),
+            run_id: None,
+            dispatch_id: None,
+            item_id: Some(11),
+            msg_type: "note".into(),
+            subject: "Dead".into(),
+            body: "crashed".into(),
+            payload_json: None,
+            reply_to_id: None,
+            thread_key: Some("item:11".into()),
+            wake_state: Some("pending".into()),
+            wake_mode: Some("headless".into()),
+        })
+        .unwrap();
+    eng.db
+        .claim_pending_wakes(&[m_live.id.clone(), m_dead.id.clone()])
+        .unwrap();
+    let old_ts = tern_bot::paths::now_unix_ms() - tern_bot::headless::STALE_IN_FLIGHT_MS - 60_000;
+    {
+        let conn = rusqlite::Connection::open(paths.db_path()).unwrap();
+        conn.execute("UPDATE mail_messages SET leased_at = ?1", [old_ts])
+            .unwrap();
+    }
+
+    let recovered = hub.recover_stale_wakes();
+    assert_eq!(recovered, 1);
+    assert_eq!(
+        eng.db.get_mail(&m_live.id).unwrap().unwrap().wake_state.as_deref(),
+        Some("in_flight")
+    );
+    assert_eq!(
+        eng.db.get_mail(&m_dead.id).unwrap().unwrap().wake_state.as_deref(),
+        Some("pending")
+    );
+
+    drop(hub);
+    let _ = std::fs::remove_dir_all(&paths.root);
+}

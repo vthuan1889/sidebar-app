@@ -21,6 +21,12 @@ pub const MAX_WAKE_ATTEMPTS: u32 = 5;
 pub const MAX_HEADLESS_CONCURRENT_PER_BOT: u32 = 3;
 pub const DEFAULT_HEADLESS_TIMEOUT_SECS: u64 = 300;
 pub const STALE_IN_FLIGHT_MS: i64 = 10 * 60 * 1000;
+pub const LEASE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(60);
+
+const _: () = assert!(
+    (LEASE_HEARTBEAT_INTERVAL.as_millis() as i64) * 3 <= STALE_IN_FLIGHT_MS,
+    "LEASE_HEARTBEAT_INTERVAL must heartbeat at least 3x before STALE_IN_FLIGHT_MS"
+);
 pub const INLINE_SINGLE_MAX_BYTES: usize = 300;
 pub const INLINE_COALESCED_MAX_BYTES: usize = 600;
 pub const MAX_POINTER_BYTES: usize = 220;
@@ -213,10 +219,20 @@ fn is_safe_inline_single_line(s: &str) -> bool {
 }
 
 fn mail_reply_hint(mail: &MailMessageSummary, bot_ref: &str) -> String {
+    let from_lower = mail.from_addr.trim().to_ascii_lowercase();
     if mail.msg_type == "group_mention"
         && let Some(gid) = mail.from_addr.strip_prefix("group:")
     {
         return format!("tern-bot group post {gid} --from {bot_ref} --text-file -");
+    }
+    if from_lower.starts_with("auto:")
+        || from_lower == "owner"
+        || from_lower.starts_with("owner:")
+    {
+        return String::new();
+    }
+    if let Some(iid) = mail.from_addr.strip_prefix("item:") {
+        return format!("tern-bot item comment {iid} --text '...'");
     }
     format!("tern-bot mail reply {} --nudge --body-file -", mail.id)
 }
@@ -250,10 +266,15 @@ fn fit_pointer_line(
     subj: &str,
     reply: &str,
 ) -> String {
+    let reply_part = if reply.is_empty() {
+        String::new()
+    } else {
+        format!(" Reply: {reply}")
+    };
     let full_suffix = format!(
-        "Read runtime/mail/{mail_id}.md (or: tern-bot mail read {mail_id}). Reply: {reply}"
+        "Read runtime/mail/{mail_id}.md (or: tern-bot mail read {mail_id}).{reply_part}"
     );
-    let short_suffix = format!("Read runtime/mail/{mail_id}.md. Reply: {reply}");
+    let short_suffix = format!("Read runtime/mail/{mail_id}.md.{reply_part}");
 
     // Tier 1: full line with subject.
     if !subj.is_empty() {
@@ -326,8 +347,13 @@ pub fn format_wake_envelope(mails: &[MailMessageSummary], bot_ref: &str) -> Stri
             } else {
                 format!(" | s='{subj}'")
             };
+            let reply_part = if reply.is_empty() {
+                String::new()
+            } else {
+                format!(" (Reply: {reply})")
+            };
             return format!(
-                "[Mail {} from {} | thread={thread}{subj_part}] {} (Reply: {reply})",
+                "[Mail {} from {} | thread={thread}{subj_part}] {}{reply_part}",
                 m.id, m.from_addr, m.body
             );
         }
@@ -354,11 +380,16 @@ pub fn format_wake_envelope(mails: &[MailMessageSummary], bot_ref: &str) -> Stri
                 )
             })
             .collect();
+        let reply = mail_reply_hint(&mails[mails.len() - 1], bot_ref);
+        let reply_part = if reply.is_empty() {
+            String::new()
+        } else {
+            format!(" (Reply: {reply})")
+        };
         return format!(
-            "[Coalesced {} mails | thread={thread}] {} (Reply: {})",
+            "[Coalesced {} mails | thread={thread}] {}{reply_part}",
             mails.len(),
-            parts.join(" | "),
-            mail_reply_hint(&mails[mails.len() - 1], bot_ref)
+            parts.join(" | ")
         );
     }
 
@@ -383,6 +414,40 @@ pub fn format_wake_envelope(mails: &[MailMessageSummary], bot_ref: &str) -> Stri
         }
         cut
     }
+}
+
+/// Appends a compact single-line ASCII-safe digest of unacked passive FYI notes
+/// so `--no-wake` notes reach the bot on its next turn with zero extra LLM spawns.
+pub fn append_passive_fyi_digest(base_prompt: &str, passive: &[MailMessageSummary]) -> String {
+    if passive.is_empty() {
+        return base_prompt.to_string();
+    }
+    const MAX_SUFFIX_BYTES: usize = 320;
+    let shown = passive.len().min(5);
+    let mut items = Vec::with_capacity(shown);
+    for m in passive.iter().take(shown) {
+        let from_ascii = fit_ascii_bytes(&m.from_addr, 36);
+        items.push(format!("{} from {from_ascii} (runtime/mail/{}.md)", m.id, m.id));
+    }
+    let more = if passive.len() > shown {
+        format!("; +{} more", passive.len() - shown)
+    } else {
+        String::new()
+    };
+    let mut suffix = format!(" [Passive FYI ({}): {}{more}]", passive.len(), items.join("; "));
+    if suffix.len() > MAX_SUFFIX_BYTES {
+        let short_items: Vec<String> = passive
+            .iter()
+            .take(shown)
+            .map(|m| format!("{} (runtime/mail/{}.md)", m.id, m.id))
+            .collect();
+        suffix = format!(" [Passive FYI ({}): {}{more}]", passive.len(), short_items.join("; "));
+    }
+    if suffix.len() > MAX_SUFFIX_BYTES {
+        suffix.truncate(MAX_SUFFIX_BYTES.saturating_sub(1));
+        suffix.push(']');
+    }
+    format!("{base_prompt}{suffix}")
 }
 
 pub fn mail_file_path(bot_home: &Path, mail_id: &str) -> PathBuf {
@@ -724,6 +789,32 @@ pub fn read_lock_info(bot_home: &Path, chat_id: &str) -> Option<HeadlessLockInfo
     })
 }
 
+pub fn list_active_headless_chat_ids(paths: &Paths, slugs: &[String]) -> Vec<String> {
+    let mut active = Vec::new();
+    for slug in slugs {
+        let bot_home = paths.bot_home(slug);
+        let dir = headless_dir(&bot_home);
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("lock") {
+                continue;
+            }
+            let Some(chat_id) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if let Some(lock) = read_lock_info(&bot_home, chat_id)
+                && is_pid_alive(lock.pid)
+            {
+                active.push(chat_id.to_string());
+            }
+        }
+    }
+    active
+}
+
 pub(crate) fn write_lock_info(path: &Path, info: &HeadlessLockInfo) -> Result<(), String> {
     let encoded = serde_json::to_string(info).map_err(|e| format!("encode lock info: {e}"))?;
     atomic_write_text(path, &format!("{encoded}\n"), false)
@@ -1043,6 +1134,7 @@ fn exec_agent_with_timeout(
     spec: &AgentLaunchSpec,
     timeout: Duration,
     stream_ctx: Option<&HeadlessStreamContext>,
+    on_heartbeat: Option<&dyn Fn()>,
 ) -> Result<HeadlessExecOutput, String> {
     let mut cmd = Command::new(&spec.program);
     cmd.args(&spec.args)
@@ -1132,10 +1224,17 @@ fn exec_agent_with_timeout(
     });
 
     let deadline = Instant::now() + timeout;
+    let mut last_heartbeat = Instant::now();
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break st.code().unwrap_or(-1),
             Ok(None) => {
+                if last_heartbeat.elapsed() >= LEASE_HEARTBEAT_INTERVAL {
+                    last_heartbeat = Instant::now();
+                    if let Some(hb) = on_heartbeat {
+                        hb();
+                    }
+                }
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
@@ -1607,6 +1706,86 @@ pub fn run_headless_attach(
     }
 }
 
+pub(crate) struct PreparedHeadlessTurn {
+    pub claimed_ids: Vec<String>,
+    pub passive_ids: Vec<String>,
+    pub ack: bool,
+    pub preamble_path: PathBuf,
+    pub eff_agent: BotAgent,
+    pub is_new_session: bool,
+    pub prompt: String,
+}
+
+pub(crate) fn prepare_headless_turn_payload(
+    engine: &LocalEngine,
+    bot: &crate::db::bots::BotRecord,
+    chat: &mut BotChatSummary,
+    bot_home: &Path,
+    to_addr: &str,
+    bot_ref: &str,
+    claimed: &[MailMessageSummary],
+) -> Result<PreparedHeadlessTurn, String> {
+    let claimed_ids: Vec<String> = claimed.iter().map(|m| m.id.clone()).collect();
+    let _ = engine.db.set_mails_to_chat_id_if_null(&claimed_ids, &chat.id);
+    for m in claimed {
+        let _ = write_mail_file(bot_home, m);
+    }
+    let passive: Vec<MailMessageSummary> = engine
+        .db
+        .list_unacked_passive_notes(to_addr, &format!("bot:local/{}", bot.slug), 5)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|pm| !claimed_ids.iter().any(|cid| cid == &pm.id))
+        .collect();
+    let passive_ids: Vec<String> = passive.iter().map(|m| m.id.clone()).collect();
+    for m in &passive {
+        let _ = write_mail_file(bot_home, m);
+    }
+    let preamble_path = materialize_preamble(bot_home, bot)?;
+    let eff_agent = BotAgent::from_str_lossy(&chat.agent);
+
+    let mut is_new_session = chat.provider_session_id.is_none();
+    if chat.provider_session_id.is_none()
+        && matches!(eff_agent, BotAgent::Omp | BotAgent::Claude)
+    {
+        let new_sid = uuid::Uuid::new_v4().to_string();
+        engine.db.set_chat_provider_session_id(&chat.id, Some(&new_sid))?;
+        chat.provider_session_id = Some(new_sid);
+        is_new_session = true;
+    }
+
+    let prompt = append_passive_fyi_digest(&format_wake_envelope(claimed, bot_ref), &passive);
+    let ack = claimed.iter().all(|m| m.msg_type != "worker_done");
+    Ok(PreparedHeadlessTurn {
+        claimed_ids,
+        passive_ids,
+        ack,
+        preamble_path,
+        eff_agent,
+        is_new_session,
+        prompt,
+    })
+}
+
+pub(crate) fn complete_headless_turn_delivery(
+    engine: &LocalEngine,
+    chat_id: &str,
+    turn: &PreparedHeadlessTurn,
+    delivery_tag: &str,
+) {
+    let _ = engine
+        .db
+        .mark_wakes_delivered(&turn.claimed_ids, delivery_tag, turn.ack);
+    if !turn.passive_ids.is_empty() {
+        let _ = engine
+            .db
+            .mark_passive_mails_acked(&turn.passive_ids, delivery_tag);
+    }
+    let _ = engine
+        .db
+        .set_mails_to_chat_id_if_null(&turn.claimed_ids, chat_id);
+}
+
 pub fn run_headless_turn_loop(
     engine: &LocalEngine,
     slug: &str,
@@ -1704,41 +1883,33 @@ pub fn run_headless_turn_loop(
         if claimed.is_empty() {
             continue;
         }
-        let claimed_ids: Vec<String> = claimed.iter().map(|m| m.id.clone()).collect();
-
-        for m in &claimed {
-            let _ = write_mail_file(&bot_home, m);
-        }
-        let preamble_path = materialize_preamble(&bot_home, &bot)?;
-        let eff_agent = BotAgent::from_str_lossy(&chat.agent);
-
-        let mut is_new_session = chat.provider_session_id.is_none();
-        if chat.provider_session_id.is_none()
-            && matches!(eff_agent, BotAgent::Omp | BotAgent::Claude)
-        {
-            let new_sid = uuid::Uuid::new_v4().to_string();
-            engine.db.set_chat_provider_session_id(&chat.id, Some(&new_sid))?;
-            chat.provider_session_id = Some(new_sid);
-            is_new_session = true;
-        }
+        let turn = prepare_headless_turn_payload(
+            engine,
+            &bot,
+            &mut chat,
+            &bot_home,
+            &to_addr,
+            &bot_ref,
+            &claimed,
+        )?;
+        let mut is_new_session = turn.is_new_session;
 
         turn_num += 1;
         let turn_started = now_unix_ms();
         if let Ok(mut li) = lock_info.lock() {
-            li.agent = eff_agent.as_str().to_string();
+            li.agent = turn.eff_agent.as_str().to_string();
             let _ = write_lock_info(&lock_path, &li);
         }
         let _ = engine.db.mark_headless_started(&chat.id, turn_started);
         notify_local_daemon(&engine.paths);
 
-        let prompt = format_wake_envelope(&claimed, &bot_ref);
         let log_file_opt = prepare_log_file_for_turn(
             &bot_home,
             &chat.id,
             turn_num,
-            eff_agent.as_str(),
+            turn.eff_agent.as_str(),
             thread_key,
-            &prompt,
+            &turn.prompt,
         );
         let db_path_for_sid = engine.paths.db_path();
         let chat_id_for_sid = chat.id.clone();
@@ -1751,7 +1922,7 @@ pub fn run_headless_turn_loop(
             log_file: Arc::clone(lf),
             lock_path: lock_path.clone(),
             lock_info: Arc::clone(&lock_info),
-            agent: eff_agent.clone(),
+            agent: turn.eff_agent.clone(),
             on_session_id: Some(on_sid),
         });
 
@@ -1760,9 +1931,9 @@ pub fn run_headless_turn_loop(
                 &bot,
                 chat_state,
                 &bot_home,
-                &preamble_path,
+                &turn.preamble_path,
                 &engine.paths.root,
-                &prompt,
+                &turn.prompt,
                 new_flag,
                 &LaunchOverrides::default(),
             )?;
@@ -1770,7 +1941,7 @@ pub fn run_headless_turn_loop(
                 let res = exec(&spec, timeout);
                 if let (Ok(out), Some(lf)) = (&res, &log_file_opt) {
                     for l in out.stdout.lines() {
-                        if let Some(fmt) = format_headless_stream_line(&eff_agent, l) {
+                        if let Some(fmt) = format_headless_stream_line(&turn.eff_agent, l) {
                             append_log_line(lf, &fmt);
                         }
                     }
@@ -1782,7 +1953,13 @@ pub fn run_headless_turn_loop(
                 }
                 res
             } else {
-                exec_agent_with_timeout(&spec, timeout, stream_ctx.as_ref())
+                let on_hb = || {
+                    let _ = engine.db.touch_in_flight_wakes(&turn.claimed_ids);
+                    if let Ok(li) = lock_info.lock() {
+                        let _ = write_lock_info(&lock_path, &li);
+                    }
+                };
+                exec_agent_with_timeout(&spec, timeout, stream_ctx.as_ref(), Some(&on_hb))
             }
         };
 
@@ -1793,7 +1970,7 @@ pub fn run_headless_turn_loop(
             && chat.provider_session_id.is_some()
             && is_session_not_found_error(&out.stderr, &out.stdout)
         {
-            let replacement = matches!(eff_agent, BotAgent::Omp | BotAgent::Claude)
+            let replacement = matches!(turn.eff_agent, BotAgent::Omp | BotAgent::Claude)
                 .then(|| uuid::Uuid::new_v4().to_string());
             let _ = engine
                 .db
@@ -1805,13 +1982,13 @@ pub fn run_headless_turn_loop(
 
         match exec_res {
             Ok(out) if out.status == 0 => {
-                if let Some(sid) = extract_provider_session_id(&eff_agent, &out.stdout) {
+                if let Some(sid) = extract_provider_session_id(&turn.eff_agent, &out.stdout) {
                     let _ = engine.db.set_chat_provider_session_id(&chat.id, Some(&sid));
                     summary.provider_session_id = Some(sid);
                 } else {
                     summary.provider_session_id = chat.provider_session_id.clone();
                 }
-                let preview = extract_assistant_preview(&eff_agent, &out.stdout);
+                let preview = extract_assistant_preview(&turn.eff_agent, &out.stdout);
                 let handoff_req = has_handoff_marker(&bot_home, chat_id);
                 let _ = engine.db.mark_headless_finished(
                     &chat.id,
@@ -1819,15 +1996,9 @@ pub fn run_headless_turn_loop(
                     None,
                     preview.as_deref(),
                 );
-                let ack = claimed.iter().all(|m| m.msg_type != "worker_done");
-                let _ = engine
-                    .db
-                    .mark_wakes_delivered(&claimed_ids, &delivery_tag, ack);
-                let _ = engine
-                    .db
-                    .set_mails_to_chat_id_if_null(&claimed_ids, &chat.id);
+                complete_headless_turn_delivery(engine, &chat.id, &turn, &delivery_tag);
                 summary.turns += 1;
-                summary.delivered_mail_ids.extend(claimed_ids);
+                summary.delivered_mail_ids.extend(turn.claimed_ids);
                 if handoff_req {
                     summary.stopped_reason = "gui_handoff".into();
                     break;
@@ -1848,7 +2019,7 @@ pub fn run_headless_turn_loop(
                 );
                 let _ = engine
                     .db
-                    .requeue_or_fail_wakes(&claimed_ids, &err, MAX_WAKE_ATTEMPTS);
+                    .requeue_or_fail_wakes(&turn.claimed_ids, &err, MAX_WAKE_ATTEMPTS);
                 let _ = engine
                     .db
                     .mark_headless_finished(&chat.id, "failed", Some(&err), None);
@@ -1858,7 +2029,7 @@ pub fn run_headless_turn_loop(
             Err(err) => {
                 let _ = engine
                     .db
-                    .requeue_or_fail_wakes(&claimed_ids, &err, MAX_WAKE_ATTEMPTS);
+                    .requeue_or_fail_wakes(&turn.claimed_ids, &err, MAX_WAKE_ATTEMPTS);
                 let _ = engine
                     .db
                     .mark_headless_finished(&chat.id, "failed", Some(&err), None);
@@ -2688,6 +2859,211 @@ mod tests {
         let still_pending = eng.db.get_mail(&unrelated.id).unwrap().unwrap();
         assert_eq!(still_pending.wake_state.as_deref(), Some("pending"));
         assert!(still_pending.acked_at.is_none());
+        let _ = fs::remove_dir_all(&eng.paths.root);
+    }
+
+    #[test]
+    fn touch_and_exclude_protect_active_in_flight_wakes_and_avoid_dup_spawn() {
+        let eng = temp_engine("in_flight_protect");
+        let bot = eng
+            .create_bot(CreateBotInput {
+                host: "TT-PC-2".into(),
+                name: "Worker".into(),
+                slug: Some("worker".into()),
+                purpose: "test".into(),
+                template: None,
+                agent: Some("omp".into()),
+                model: None,
+                effort: None,
+                role: Some(BotRole::WorkerBot),
+                default_cwd: None,
+                working_dirs: Vec::new(),
+            })
+            .unwrap();
+        let active_chat = eng
+            .db
+            .create_thread_chat(&bot.id, "thread", "Active", "omp", Some("bot:worker".into()), Some("item:1"), None)
+            .unwrap();
+        let stale_chat = eng
+            .db
+            .create_thread_chat(&bot.id, "thread", "Stale", "omp", Some("bot:worker".into()), Some("item:2"), None)
+            .unwrap();
+        let bot_home = eng.paths.bot_home(&bot.slug);
+        fs::create_dir_all(headless_dir(&bot_home)).unwrap();
+        write_lock_info(
+            &headless_lock_path(&bot_home, &active_chat.id),
+            &HeadlessLockInfo {
+                pid: std::process::id(),
+                child_pid: None,
+                tern_pane_id: None,
+                tern_session_name: None,
+                started_at: now_unix_ms(),
+                agent: "omp".into(),
+                thread_key: "item:1".into(),
+            },
+        )
+        .unwrap();
+        write_lock_info(
+            &headless_lock_path(&bot_home, &stale_chat.id),
+            &HeadlessLockInfo {
+                pid: 999_999_999,
+                child_pid: None,
+                tern_pane_id: None,
+                tern_session_name: None,
+                started_at: now_unix_ms(),
+                agent: "omp".into(),
+                thread_key: "item:2".into(),
+            },
+        )
+        .unwrap();
+
+        let active_ids = list_active_headless_chat_ids(&eng.paths, &[bot.slug.clone()]);
+        assert_eq!(active_ids, vec![active_chat.id.clone()]);
+
+        // spawn_headless_turn returns existing live lock PID instead of spawning a duplicate.
+        let pid = eng
+            .spawn_headless_turn(&bot.slug, &active_chat.id, "item:1")
+            .unwrap();
+        assert_eq!(pid, std::process::id());
+
+        let m_touch = eng
+            .db
+            .send_mail(crate::db::mail::NewMailInput {
+                from_addr: "owner".into(),
+                from_chat_id: None,
+                to_addr: "bot:TT-PC-2/worker".into(),
+                to_chat_id: Some(stale_chat.id.clone()),
+                run_id: None,
+                dispatch_id: None,
+                item_id: Some(2),
+                msg_type: "note".into(),
+                subject: "Touch".into(),
+                body: "keep alive".into(),
+                payload_json: None,
+                reply_to_id: None,
+                thread_key: Some("item:2".into()),
+                wake_state: Some("pending".into()),
+                wake_mode: Some("headless".into()),
+            })
+            .unwrap();
+        let m_active = eng
+            .db
+            .send_mail(crate::db::mail::NewMailInput {
+                from_addr: "owner".into(),
+                from_chat_id: None,
+                to_addr: "bot:TT-PC-2/worker".into(),
+                to_chat_id: Some(active_chat.id.clone()),
+                run_id: None,
+                dispatch_id: None,
+                item_id: Some(1),
+                msg_type: "note".into(),
+                subject: "Active".into(),
+                body: "still running".into(),
+                payload_json: None,
+                reply_to_id: None,
+                thread_key: Some("item:1".into()),
+                wake_state: Some("pending".into()),
+                wake_mode: Some("headless".into()),
+            })
+            .unwrap();
+        let m_stale = eng
+            .db
+            .send_mail(crate::db::mail::NewMailInput {
+                from_addr: "owner".into(),
+                from_chat_id: None,
+                to_addr: "bot:TT-PC-2/worker".into(),
+                to_chat_id: Some(stale_chat.id.clone()),
+                run_id: None,
+                dispatch_id: None,
+                item_id: Some(2),
+                msg_type: "note".into(),
+                subject: "Stale".into(),
+                body: "lost worker".into(),
+                payload_json: None,
+                reply_to_id: None,
+                thread_key: Some("item:2".into()),
+                wake_state: Some("pending".into()),
+                wake_mode: Some("headless".into()),
+            })
+            .unwrap();
+        let m_null_chat = eng
+            .db
+            .send_mail(crate::db::mail::NewMailInput {
+                from_addr: "owner".into(),
+                from_chat_id: None,
+                to_addr: "bot:TT-PC-2/worker".into(),
+                to_chat_id: None,
+                run_id: None,
+                dispatch_id: None,
+                item_id: None,
+                msg_type: "note".into(),
+                subject: "Null".into(),
+                body: "unassigned stale".into(),
+                payload_json: None,
+                reply_to_id: None,
+                thread_key: Some("home".into()),
+                wake_state: Some("pending".into()),
+                wake_mode: Some("headless".into()),
+            })
+            .unwrap();
+
+        eng.db
+            .claim_pending_wakes(&[
+                m_touch.id.clone(),
+                m_active.id.clone(),
+                m_stale.id.clone(),
+                m_null_chat.id.clone(),
+            ])
+            .unwrap();
+
+        // Backdate leased_at on all four rows beyond the cutoff.
+        let old_ts = now_unix_ms() - STALE_IN_FLIGHT_MS - 60_000;
+        {
+            let conn = eng.db.conn();
+            conn.execute("UPDATE mail_messages SET leased_at = ?1", [old_ts])
+                .unwrap();
+        }
+
+        // Touching refreshes leased_at and protects m_touch from recovery.
+        let touched = eng.db.touch_in_flight_wakes(&[m_touch.id.clone()]).unwrap();
+        assert_eq!(touched, 1);
+
+        let cutoff = now_unix_ms() - STALE_IN_FLIGHT_MS;
+        let recovered = eng
+            .db
+            .recover_stale_in_flight_wakes(cutoff, MAX_WAKE_ATTEMPTS, &active_ids)
+            .unwrap();
+        assert_eq!(recovered, 2);
+
+        assert_eq!(
+            eng.db.get_mail(&m_touch.id).unwrap().unwrap().wake_state.as_deref(),
+            Some("in_flight")
+        );
+        assert_eq!(
+            eng.db.get_mail(&m_active.id).unwrap().unwrap().wake_state.as_deref(),
+            Some("in_flight")
+        );
+        assert_eq!(
+            eng.db.get_mail(&m_stale.id).unwrap().unwrap().wake_state.as_deref(),
+            Some("pending")
+        );
+        assert_eq!(
+            eng.db.get_mail(&m_null_chat.id).unwrap().unwrap().wake_state.as_deref(),
+            Some("pending")
+        );
+
+        // Replying clears prior wake_error on the original message.
+        eng.db
+            .set_mail_wake_state(&m_stale.id, "pending", Some("headless"), Some("headless_timeout: prior"))
+            .unwrap();
+        eng.db
+            .reply_to_mail_with_chat(&m_stale.id, "bot:TT-PC-2/worker", Some(&stale_chat.id), "done")
+            .unwrap();
+        let after_reply = eng.db.get_mail(&m_stale.id).unwrap().unwrap();
+        assert_eq!(after_reply.wake_state.as_deref(), Some("delivered"));
+        assert_eq!(after_reply.wake_error, None);
+        assert!(after_reply.acked_at.is_some());
+
         let _ = fs::remove_dir_all(&eng.paths.root);
     }
 }

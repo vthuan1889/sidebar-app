@@ -81,6 +81,8 @@ pub fn run_daemon(paths: Paths, listen: Option<&str>) -> Result<(), String> {
 
     // Recover any stale in_flight wakes left by a previous daemon process.
     let _ = hub.recover_stale_wakes();
+    // Recover any orphaned remote host installs/updates left behind by a previous daemon process.
+    let _ = hub.recover_orphaned_remote_installs();
 
     // Periodic enabled remote host sync, stale wake recovery & auto-update check.
     let hub_sync = Arc::clone(&hub);

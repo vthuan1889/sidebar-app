@@ -1326,6 +1326,96 @@ function M.reset_overview_widths()
 	M.save()
 end
 
+local function trim_str(s: any): string
+	if type(s) ~= "string" then
+		return ""
+	end
+	return (string.gsub(s, "^%s*(.-)%s*$", "%1"))
+end
+
+local GENERIC_TAB_TITLES: { [string]: boolean } = {
+	[""] = true,
+	["chat"] = true,
+	["shell"] = true,
+	["pwsh"] = true,
+	["pwsh.exe"] = true,
+	["powershell"] = true,
+	["cmd"] = true,
+	["cmd.exe"] = true,
+	["bash"] = true,
+	["zsh"] = true,
+	["fish"] = true,
+	["sh"] = true,
+	["terminal"] = true,
+}
+
+local function is_generic_tab_title(s: string): boolean
+	local lower = string.lower(trim_str(s))
+	if GENERIC_TAB_TITLES[lower] then
+		return true
+	end
+	return string.match(lower, "^tab%s+%d+$") ~= nil
+end
+
+local GENERIC_CHAT_TITLES: { [string]: boolean } = {
+	[""] = true,
+	["new task chat"] = true,
+	["chat"] = true,
+	["home"] = true,
+}
+
+local function is_generic_chat_title(s: any): boolean
+	return GENERIC_CHAT_TITLES[string.lower(trim_str(s))] == true
+end
+
+local function is_placeholder_tab_name(s: any): boolean
+	return string.lower(trim_str(s)) == "new task chat"
+end
+
+M.is_generic_chat_title = is_generic_chat_title
+M.is_placeholder_tab_name = is_placeholder_tab_name
+
+local function pick_primary_pane(panes: any): any?
+	if type(panes) ~= "table" then
+		return nil
+	end
+	for _, p in ipairs(panes) do
+		if type(p) == "table" and p.focused == true then
+			return p
+		end
+	end
+	return if type(panes[1]) == "table" then panes[1] else nil
+end
+
+local function resolve_live_tab_title(tab: any, best_pane: any?, chat_meta: any?): string
+	local t_name = trim_str(tab.name)
+	if t_name ~= "" and not is_placeholder_tab_name(t_name) then
+		return t_name
+	end
+	local t_title = trim_str(tab.title)
+	if t_title ~= "" and not is_generic_tab_title(t_title) and not is_placeholder_tab_name(t_title) then
+		return t_title
+	end
+	local p_title = if best_pane then trim_str(best_pane.title) else ""
+	if p_title ~= "" and not is_generic_tab_title(p_title) and not is_placeholder_tab_name(p_title) then
+		return p_title
+	end
+	local c_title = if chat_meta then trim_str(chat_meta.title) else ""
+	if c_title ~= "" and not is_generic_chat_title(c_title) then
+		return c_title
+	end
+	if t_title ~= "" and not is_placeholder_tab_name(t_title) then
+		return t_title
+	end
+	if p_title ~= "" and not is_placeholder_tab_name(p_title) then
+		return p_title
+	end
+	if c_title ~= "" and not is_placeholder_tab_name(c_title) then
+		return c_title
+	end
+	return "Tab " .. tostring(tonumber(tab.pos) or 1)
+end
+
 local build_bot_sync_context: (snap: any, bots_snap: any) -> any
 
 local function collect_attention_with_ctx(
@@ -1337,6 +1427,7 @@ local function collect_attention_with_ctx(
 	bot_waiting: { any },
 	live_bot_waiting: { any },
 	session_waiting: { any },
+	failed_bot_mail: { any },
 	unread: { any },
 	marked: { any },
 }
@@ -1361,6 +1452,14 @@ local function collect_attention_with_ctx(
 		end
 	end
 
+	local function attention_tab_title(t: any, pane: any?): string
+		local raw_title = if type(t.title) == "string" then t.title else ""
+		if is_placeholder_tab_name(raw_title) or is_placeholder_tab_name(t.name) then
+			return resolve_live_tab_title(t, pane or pick_primary_pane(t.panes), nil)
+		end
+		return raw_title
+	end
+
 	-- Live waiting/unread/marked tabs & panes from Tern window snapshot (passive, native Tern state only)
 	for _, s in ipairs(sessions) do
 		if is_headless_bg_session(s) then
@@ -1382,7 +1481,7 @@ local function collect_attention_with_ctx(
 					session_name = s.name or "",
 					tab_id = t.id or 0,
 					tab_pos = t.pos or 1,
-					tab_title = t.title or "",
+					tab_title = attention_tab_title(t, nil),
 					pane_id = nil,
 					detail = "đánh dấu · " .. stage_meta.label,
 					is_bot = is_bot,
@@ -1409,7 +1508,7 @@ local function collect_attention_with_ctx(
 								session_name = s.name or "",
 								tab_id = t.id or 0,
 								tab_pos = t.pos or 1,
-								tab_title = t.title or "",
+								tab_title = attention_tab_title(t, p),
 								pane_id = pid,
 								detail = "đang chờ",
 								is_bot = effective_is_bot,
@@ -1427,7 +1526,7 @@ local function collect_attention_with_ctx(
 							session_name = s.name or "",
 							tab_id = t.id or 0,
 							tab_pos = t.pos or 1,
-							tab_title = t.title or "",
+							tab_title = attention_tab_title(t, p),
 							pane_id = p.id,
 							detail = "làm xong · chưa xem",
 							is_bot = is_bot,
@@ -1440,11 +1539,31 @@ local function collect_attention_with_ctx(
 		end
 	end
 
+	local failed_bot_mail: { any } = {}
+	if type(bots_snap) == "table" and type(bots_snap.bots) == "table" then
+		for _, b in ipairs(bots_snap.bots) do
+			local fcnt = tonumber(b.failed_mail_count) or 0
+			if fcnt > 0 then
+				local hname = tostring(b.host_name or "local")
+				local slug = tostring(b.slug or "")
+				table.insert(failed_bot_mail, {
+					bot_ref = hname .. "/" .. slug,
+					bot_name = tostring(b.name or slug),
+					host_name = hname,
+					agent = tostring(b.agent or "omp"),
+					failed_mail_count = fcnt,
+					unread_mail_count = tonumber(b.unread_mail_count) or fcnt,
+				})
+			end
+		end
+	end
+
 	return {
 		waiting = waiting,
 		bot_waiting = bot_waiting,
 		live_bot_waiting = live_bot_waiting,
 		session_waiting = session_waiting,
+		failed_bot_mail = failed_bot_mail,
 		unread = unread,
 		marked = marked,
 	}
@@ -1455,6 +1574,7 @@ function M.collect_attention(snap: any, bots_snap: any): {
 	bot_waiting: { any },
 	live_bot_waiting: { any },
 	session_waiting: { any },
+	failed_bot_mail: { any },
 	unread: { any },
 	marked: { any },
 }
@@ -1504,12 +1624,18 @@ local function project_tab(t: any): { [string]: any }
 	for _, p in ipairs(t.panes or {}) do
 		table.insert(panes_out, project_pane(p))
 	end
+	local raw_name = if type(t.name) == "string" then t.name else ""
+	local raw_title = if type(t.title) == "string" then t.title else ""
+	local clean_name = if is_placeholder_tab_name(raw_name) then "" else raw_name
+	local clean_title = if is_placeholder_tab_name(raw_title) or is_placeholder_tab_name(raw_name)
+		then resolve_live_tab_title(t, pick_primary_pane(t.panes), nil)
+		else raw_title
 	local tid_str = tostring(t.id)
 	return {
 		id = t.id,
 		pos = t.pos or 1,
-		title = t.title or "",
-		name = t.name or "",
+		title = clean_title,
+		name = clean_name,
 		cwd = t.cwd or "",
 		active = t.active == true,
 		busy = t.busy == true,
@@ -1986,77 +2112,6 @@ local function sort_bots(list: { any }, standby_group_paused: boolean?, auto_sor
 	end)
 end
 
-local function trim_str(s: any): string
-	if type(s) ~= "string" then
-		return ""
-	end
-	return (string.gsub(s, "^%s*(.-)%s*$", "%1"))
-end
-
-local GENERIC_TAB_TITLES: { [string]: boolean } = {
-	[""] = true,
-	["chat"] = true,
-	["shell"] = true,
-	["pwsh"] = true,
-	["pwsh.exe"] = true,
-	["powershell"] = true,
-	["cmd"] = true,
-	["cmd.exe"] = true,
-	["bash"] = true,
-	["zsh"] = true,
-	["fish"] = true,
-	["sh"] = true,
-	["terminal"] = true,
-}
-
-local function is_generic_tab_title(s: string): boolean
-	local lower = string.lower(trim_str(s))
-	if GENERIC_TAB_TITLES[lower] then
-		return true
-	end
-	return string.match(lower, "^tab%s+%d+$") ~= nil
-end
-
-local GENERIC_CHAT_TITLES: { [string]: boolean } = {
-	[""] = true,
-	["new task chat"] = true,
-	["chat"] = true,
-	["home"] = true,
-}
-
-local function is_generic_chat_title(s: string): boolean
-	return GENERIC_CHAT_TITLES[string.lower(trim_str(s))] == true
-end
-
-local function resolve_live_tab_title(tab: any, best_pane: any?, chat_meta: any?): string
-	local t_name = trim_str(tab.name)
-	if t_name ~= "" then
-		return t_name
-	end
-	local t_title = trim_str(tab.title)
-	if t_title ~= "" and not is_generic_tab_title(t_title) then
-		return t_title
-	end
-	local p_title = if best_pane then trim_str(best_pane.title) else ""
-	if p_title ~= "" and not is_generic_tab_title(p_title) then
-		return p_title
-	end
-	local c_title = if chat_meta then trim_str(chat_meta.title) else ""
-	if c_title ~= "" and not is_generic_chat_title(c_title) then
-		return c_title
-	end
-	if t_title ~= "" then
-		return t_title
-	end
-	if p_title ~= "" then
-		return p_title
-	end
-	if c_title ~= "" then
-		return c_title
-	end
-	return "Tab " .. tostring(tonumber(tab.pos) or 1)
-end
-
 local function project_bot_summary(
 	b: any,
 	live_idx: any?,
@@ -2207,7 +2262,9 @@ local function project_bot_summary(
 		local existing = live_tab_map[tid]
 		local tstatus = tostring(tab.status or "none")
 		local title = resolve_live_tab_title(tab, best_pane, chat_meta)
-		local tab_name = if type(tab.name) == "string" and tab.name ~= "" then tab.name else nil
+		local tab_name = if type(tab.name) == "string" and tab.name ~= "" and not is_placeholder_tab_name(tab.name)
+			then tab.name
+			else nil
 		if existing then
 			if chat_meta and (existing.chat_id == nil or existing.chat_id == "") then
 				existing.chat_id = chat_meta.id
@@ -2626,6 +2683,8 @@ local function project_bot_summary(
 		has_waiting = has_waiting,
 		waiting_badge_count = waiting_badge_count,
 		open_items_count = tonumber(b.open_items_count) or 0,
+		unread_mail_count = tonumber(b.unread_mail_count) or 0,
+		failed_mail_count = tonumber(b.failed_mail_count) or 0,
 		updated_at = tonumber(b.updated_at) or 0,
 		last_activity_at = last_activity_at,
 		-- Live Tern session enrichment
@@ -2906,7 +2965,8 @@ local function build_overview_bots_model(
 	inspected_bot_ref: string?,
 	home_files: { soul: string, memory: string, updated_at: number }?,
 	snap: any?,
-	sb_override: any?
+	sb_override: any?,
+	bot_mail: { messages: { any }, updated_at: number }?
 ): { [string]: any }
 	local base = sb_override or build_sidebar_bots_model(bots_snap, snap)
 	if type(bots_snap) ~= "table" then
@@ -2919,6 +2979,7 @@ local function build_overview_bots_model(
 		base.automation_defaults = {}
 		base.agent_catalog = {}
 		base.home_files = nil
+		base.bot_mail = nil
 		return base
 	end
 
@@ -2951,6 +3012,13 @@ local function build_overview_bots_model(
 			bot_ref = inspected_bot_ref,
 			soul = home_files.soul,
 			memory = home_files.memory,
+		}
+		else nil
+	base.bot_mail = if type(inspected_bot_ref) == "string" and inspected_bot_ref ~= "" and bot_mail
+		then {
+			bot_ref = inspected_bot_ref,
+			messages = bot_mail.messages,
+			updated_at = bot_mail.updated_at,
 		}
 		else nil
 	return base
@@ -2993,7 +3061,8 @@ function M.build_overview_model(
 	snap: any,
 	bots_snap: any,
 	inspected_bot_ref: string?,
-	home_files: { soul: string, memory: string, updated_at: number }?
+	home_files: { soul: string, memory: string, updated_at: number }?,
+	bot_mail: { messages: { any }, updated_at: number }?
 ): { [string]: any }
 	local sync_ctx = build_bot_sync_context(snap, bots_snap)
 	local groups_out, totals = build_groups_payload(snap, bots_snap, sync_ctx)
@@ -3011,7 +3080,7 @@ function M.build_overview_model(
 		groups = groups_out,
 		attention = att,
 		bots_summary = build_bots_summary(bots_snap, snap, sb_bots),
-		bots = build_overview_bots_model(bots_snap, inspected_bot_ref, home_files, snap, sb_bots),
+		bots = build_overview_bots_model(bots_snap, inspected_bot_ref, home_files, snap, sb_bots, bot_mail),
 		now_sec = os.time(),
 	}
 end

@@ -379,6 +379,7 @@ local function render_left_pane(kit: any, parent: any, bdata: any, st: any, redr
 						shared.send(u, "select_bot", {
 							bot_ref = bref,
 							fetch_home = (st.bot_detail_tab == "soul"),
+							fetch_mail = (st.bot_detail_tab == "mail"),
 						})
 						redraw(u)
 					end,
@@ -393,10 +394,16 @@ local function render_left_pane(kit: any, parent: any, bdata: any, st: any, redr
 			kit.el(bi, "sb", "span", { class = "ov-bot-sb", text = tostring(b.host_name) .. " · " .. st_lbl })
 			local wb_cnt = tonumber(b.waiting_badge_count) or 0
 			local wk_cnt = tonumber(b.active_workers_count) or #(b.workers or {})
-			if wb_cnt > 0 then
+			local fm_cnt = tonumber(b.failed_mail_count) or 0
+			local um_cnt = tonumber(b.unread_mail_count) or 0
+			if fm_cnt > 0 then
+				kit.el(row, "fm", "span", { class = "ov-badge bad", text = tostring(fm_cnt) .. " lỗi" })
+			elseif wb_cnt > 0 then
 				kit.el(row, "ny", "span", { class = "ov-badge wait", text = tostring(wb_cnt) })
 			elseif wk_cnt > 0 then
 				kit.el(row, "wk", "span", { class = "ov-badge run", text = tostring(wk_cnt) })
+			elseif um_cnt > 0 then
+				kit.el(row, "um", "span", { class = "ov-badge wait", text = tostring(um_cnt) .. " mail" })
 			end
 			local dot_cls = if live_st == "working"
 				then "st-working pulse"
@@ -682,6 +689,177 @@ local function headless_recent_badge(state: string?): (string, string)
 		return "Đã dừng", "ov-badge"
 	end
 	return "Gần đây", "ov-badge"
+end
+
+local function mail_status_badge(m: any): (string, string)
+	local ws = tostring(m.wake_state or "")
+	if ws == "failed" then
+		return "Lỗi wake", "ov-badge bad"
+	elseif ws == "skipped_paused" then
+		return "Tạm dừng", "ov-badge wait"
+	elseif ws == "hop_capped" then
+		return "Hop capped", "ov-badge wait"
+	elseif ws == "pending" or ws == "in_flight" then
+		return "Đang chờ wake", "ov-badge run"
+	elseif ws == "relayed" then
+		return "Đã chuyển tiếp", "ov-badge ok"
+	elseif m.acked_at ~= nil or ws == "delivered" then
+		return "Đã giao", "ov-badge ok"
+	end
+	return "FYI (không wake)", "ov-badge total"
+end
+
+local function render_mail_tab(kit: any, parent: any, bot: any, bdata: any, st: any, now_sec: number?, redraw: (any) -> ())
+	local bref = tostring(bot.bot_ref or "")
+	local slug = tostring(bot.slug or "")
+	local bot_addr_low = string.lower("bot:" .. bref)
+	local alias_addr_low = string.lower("bot:local/" .. slug)
+
+	local head = kit.el(parent, "mh", "div", { class = "ov-panel-h" })
+	kit.el(head, "t", "span", { class = "ov-panel-t", text = "Hộp thư (Mail) · " .. bref })
+	local ref = kit.el(head, "ref", "button", {
+		class = "ov-pill-btn sm",
+		on = {
+			click = function(u)
+				shared.send(u, "bot_request_mail", { bot_ref = bref, limit = 50 })
+			end,
+		},
+	})
+	kit.el(ref, "i", "span", { class = "ov-ico-sm", icon = "refresh" })
+	kit.el(ref, "t", "span", { text = "Tải lại" })
+
+	local cur_filter = tostring(st.mail_filter or "all")
+	local frow = kit.el(parent, "mfilters", "div", { class = "ov-chip-row" })
+	for _, flt in ipairs({
+		{ id = "all", lbl = "Tất cả" },
+		{ id = "unacked", lbl = "Chưa xử lý" },
+		{ id = "in", lbl = "Đến" },
+		{ id = "out", lbl = "Đã gửi" },
+	}) do
+		kit.el(frow, flt.id, "button", {
+			class = if cur_filter == flt.id then "ov-chip on" else "ov-chip",
+			text = flt.lbl,
+			on = {
+				click = function(u)
+					st.mail_filter = flt.id
+					redraw(u)
+				end,
+			},
+		})
+	end
+
+	local bm = bdata.bot_mail
+	if type(bm) ~= "table" or bm.bot_ref ~= bref then
+		kit.el(parent, "loading", "div", { class = "ov-muted-note", text = "Đang tải hộp thư…" })
+		return
+	end
+
+	local expanded = st.expanded_mail_ids
+	if type(expanded) ~= "table" then
+		expanded = {}
+		st.expanded_mail_ids = expanded
+	end
+
+	local shown = 0
+	for _, m in ipairs(bm.messages or {}) do
+		local mid = tostring(m.id or "")
+		local to_low = string.lower(tostring(m.to_addr or ""))
+		local is_in = (to_low == bot_addr_low or to_low == alias_addr_low)
+		local ws = tostring(m.wake_state or "")
+		local needs_action = is_in and (m.acked_at == nil or ws == "failed" or ws == "skipped_paused" or ws == "hop_capped")
+		local is_passive_fyi = is_in and m.acked_at == nil and ws == ""
+
+		local match = if cur_filter == "unacked"
+			then needs_action
+			elseif cur_filter == "in" then is_in
+			elseif cur_filter == "out" then not is_in
+			else true
+
+		if match then
+			shown += 1
+			local card = kit.el(parent, "m_" .. mid, "div", {
+				class = if needs_action and not is_passive_fyi then "ov-item-card wait" else "ov-item-card",
+			})
+			local top = kit.el(card, "top", "div", { class = "ov-auto-top" })
+			kit.el(top, "dir", "span", {
+				class = if is_in then "ov-badge run" else "ov-badge total",
+				text = if is_in then "ĐẾN" else "ĐI",
+			})
+			kit.el(top, "id", "span", { class = "ov-code-chip", text = mid })
+			local peer = if is_in then ("Từ: " .. tostring(m.from_addr or "")) else ("Tới: " .. tostring(m.to_addr or ""))
+			kit.el(top, "peer", "span", { class = "ov-auto-nm", text = peer })
+			if type(m.thread_key) == "string" and m.thread_key ~= "" then
+				kit.el(top, "tk", "span", { class = "ov-code-chip", text = m.thread_key })
+			end
+			local blbl, bcls = mail_status_badge(m)
+			kit.el(top, "st", "span", { class = bcls, text = blbl })
+			local ago = fmt_ago(m.created_at, now_sec)
+			if ago ~= "" then
+				kit.el(top, "ago", "span", { class = "ov-muted-xs", text = ago })
+			end
+
+			if type(m.subject) == "string" and m.subject ~= "" then
+				kit.el(card, "subj", "div", { class = "ov-auto-meta", text = m.subject })
+			end
+			if type(m.wake_error) == "string" and m.wake_error ~= "" then
+				kit.el(card, "err", "div", { class = "ov-form-err", text = "Lỗi: " .. m.wake_error })
+			end
+
+			local raw_body = tostring(m.body or "")
+			local is_exp = (expanded[mid] == true)
+			local is_long = (#raw_body > 220)
+			local display_body = if is_exp or not is_long then raw_body else truncate_txt(raw_body, 220)
+			kit.el(card, "body", "div", { class = "ov-auto-prompt", text = display_body })
+
+			if is_long or needs_action then
+				local acts = kit.el(card, "acts", "div", { class = "ov-chip-row" })
+				if is_long then
+					kit.el(acts, "exp", "button", {
+						class = "ov-chip",
+						text = if is_exp then "Thu gọn" else "Xem đầy đủ",
+						on = {
+							click = function(u)
+								expanded[mid] = not is_exp
+								redraw(u)
+							end,
+						},
+					})
+				end
+				if needs_action then
+					local is_retry = (ws == "failed" or ws == "skipped_paused" or ws == "hop_capped")
+					kit.el(acts, "wake", "button", {
+						class = "ov-jump-btn",
+						text = if is_retry then "Gửi lại" else "Đánh thức",
+						on = {
+							click = function(u)
+								shared.send(u, "bot_wake_mail", {
+									bot_ref = bref,
+									mail_id = mid,
+									wake_mode = "auto",
+								})
+							end,
+						},
+					})
+					kit.el(acts, "ack", "button", {
+						class = "ov-pill-btn sm",
+						text = "Đánh dấu đã đọc",
+						on = {
+							click = function(u)
+								shared.send(u, "bot_ack_mail", {
+									bot_ref = bref,
+									mail_id = mid,
+								})
+							end,
+						},
+					})
+				end
+			end
+		end
+	end
+
+	if shown == 0 then
+		kit.el(parent, "empty", "div", { class = "ov-muted-note", text = "Không có tin nhắn phù hợp bộ lọc." })
+	end
 end
 
 local function render_workers_tab(kit: any, parent: any, bot: any, bdata: any, now_sec: number?)
@@ -1306,13 +1484,20 @@ function M.render(kit: any, parent: any, model: any, st: any, redraw: (any) -> (
 		},
 	})
 
-	-- 5 detail sub-tabs
+	-- 6 detail sub-tabs
 	local dt = st.bot_detail_tab or "items"
 	local active_wr = #(bot.active_workers or bot.workers or {}) + #(bot.headless_running or {})
 	local workers_lbl = if active_wr > 0 then ("Workers & Runs (" .. tostring(active_wr) .. ")") else "Workers & Runs"
+	local fm_cnt = tonumber(bot.failed_mail_count) or 0
+	local um_cnt = tonumber(bot.unread_mail_count) or 0
+	local mail_lbl = if fm_cnt > 0
+		then ("Hộp thư (" .. tostring(fm_cnt) .. " lỗi)")
+		elseif um_cnt > 0 then ("Hộp thư (" .. tostring(um_cnt) .. ")")
+		else "Hộp thư"
 	local subnav = kit.el(right, "dtabs", "div", { class = "ov-subnav" })
 	for _, tab in ipairs({
 		{ id = "items", label = "Công việc" },
+		{ id = "mail", label = mail_lbl },
 		{ id = "workers", label = workers_lbl },
 		{ id = "automations", label = "Automations" },
 		{ id = "soul", label = "SOUL & MEMORY" },
@@ -1326,6 +1511,8 @@ function M.render(kit: any, parent: any, model: any, st: any, redraw: (any) -> (
 					st.bot_detail_tab = tab.id
 					if tab.id == "soul" then
 						shared.send(u, "bot_request_home_files", { bot_ref = bref })
+					elseif tab.id == "mail" then
+						shared.send(u, "bot_request_mail", { bot_ref = bref, limit = 50 })
 					end
 					redraw(u)
 				end,
@@ -1336,6 +1523,8 @@ function M.render(kit: any, parent: any, model: any, st: any, redraw: (any) -> (
 	local body = kit.el(right, "dbody", "div", { class = "ov-detail-scroll" })
 	if dt == "items" then
 		render_items_tab(kit, body, bot, bdata, st, redraw)
+	elseif dt == "mail" then
+		render_mail_tab(kit, body, bot, bdata, st, now_sec, redraw)
 	elseif dt == "workers" then
 		render_workers_tab(kit, body, bot, bdata, now_sec)
 	elseif dt == "automations" then

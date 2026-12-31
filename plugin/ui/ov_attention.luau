@@ -87,13 +87,41 @@ local function render_item(kit: any, parent: any, item: any, kind: string)
 	})
 end
 
-function M.render(kit: any, parent: any, model: any, _st: any, _cb: any, full_width: boolean)
+local function render_failed_mail_item(kit: any, parent: any, item: any, cb: any)
+	local bref = tostring(item.bot_ref or "")
+	local row = kit.el(parent, "fm_" .. bref, "div", { class = "ov-att-card waiting" })
+	local top = kit.el(row, "top", "div", { class = "ov-att-top" })
+	kit.el(top, "ico", "span", { class = "ov-ico", icon = shared.safe_icon(shared.agent_icon(item.agent), "app-omp") })
+	local info = kit.el(top, "info", "div", { class = "ov-att-info" })
+	kit.el(info, "t", "span", {
+		class = "ov-att-title",
+		text = tostring(item.bot_name or bref) .. " · " .. tostring(item.failed_mail_count or 0) .. " mail lỗi / tạm dừng",
+	})
+	kit.el(info, "s", "span", {
+		class = "ov-att-sub",
+		text = tostring(item.host_name or "local") .. " · " .. tostring(item.unread_mail_count or 0) .. " chưa xử lý",
+	})
+	kit.el(top, "jump", "button", {
+		class = "ov-jump-btn",
+		text = "Mở hộp thư",
+		on = {
+			click = function(u)
+				if cb and cb.open_bot_detail then
+					cb.open_bot_detail(u, bref, "mail")
+				end
+			end,
+		},
+	})
+end
+
+function M.render(kit: any, parent: any, model: any, _st: any, cb: any, full_width: boolean)
 	local att = model.attention or {}
 	local live_ny = att.live_bot_waiting or {}
 	local waiting = att.session_waiting or {}
+	local failed_mail = att.failed_bot_mail or {}
 	local unread = att.unread or {}
 	local marked = att.marked or {}
-	local total = #live_ny + #waiting + #unread + #marked
+	local total = #live_ny + #waiting + #failed_mail + #unread + #marked
 
 	local wrap = kit.el(parent, "att", "aside", {
 		class = if full_width then "ov-att full" else "ov-att",
@@ -124,6 +152,13 @@ function M.render(kit: any, parent: any, model: any, _st: any, _cb: any, full_wi
 		kit.el(sec, "h", "div", { class = "ov-att-sec-h wait", text = "SESSIONS ĐANG CHỜ · " .. tostring(#waiting) })
 		for _, item in ipairs(waiting) do
 			render_item(kit, sec, item, "waiting")
+		end
+	end
+	if #failed_mail > 0 then
+		local sec = kit.el(body, "sfm", "section", { class = "ov-att-sec" })
+		kit.el(sec, "h", "div", { class = "ov-att-sec-h wait", text = "MAIL LỖI / TẠM DỪNG · " .. tostring(#failed_mail) })
+		for _, item in ipairs(failed_mail) do
+			render_failed_mail_item(kit, sec, item, cb)
 		end
 	end
 	if #unread > 0 then

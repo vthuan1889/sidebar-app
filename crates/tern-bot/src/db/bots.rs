@@ -939,6 +939,8 @@ impl Db {
                 chats,
                 workers,
                 open_items_count,
+                unread_mail_count: 0,
+                failed_mail_count: 0,
                 updated_at: rec.updated_at,
             });
         }
@@ -1119,6 +1121,39 @@ impl Db {
         )
         .map_err(|e| format!("update remote_host_install failed: {e}"))?;
         Ok(())
+    }
+
+    pub fn recover_orphaned_remote_installs(
+        &self,
+        active_hosts: &[String],
+        local_build_id: &str,
+    ) -> Result<usize, String> {
+        let now = now_unix_ms();
+        let conn = self.conn();
+        let mut sql = String::from(
+            "UPDATE remote_hosts
+             SET install_state = CASE
+                     WHEN enabled = 0 THEN 'disabled'
+                     WHEN installed_build_id = ? THEN 'ready'
+                     ELSE 'outdated'
+                 END,
+                 install_step = NULL,
+                 updated_at = ?
+             WHERE install_state IN ('installing', 'updating')",
+        );
+        let mut args: Vec<rusqlite::types::Value> = vec![
+            local_build_id.to_string().into(),
+            now.into(),
+        ];
+        if !active_hosts.is_empty() {
+            let placeholders = vec!["?"; active_hosts.len()].join(", ");
+            sql.push_str(&format!(" AND LOWER(name) NOT IN ({placeholders})"));
+            for h in active_hosts {
+                args.push(h.to_ascii_lowercase().into());
+            }
+        }
+        conn.execute(&sql, rusqlite::params_from_iter(args))
+            .map_err(|e| format!("recover orphaned remote installs failed: {e}"))
     }
 
     pub fn update_remote_host_plugin(

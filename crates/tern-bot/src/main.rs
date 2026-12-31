@@ -510,7 +510,11 @@ enum MailCommands {
         item: Option<i64>,
         #[arg(long)]
         to_chat: Option<String>,
+        /// Store passively without waking the target bot (piggybacked on its next turn)
         #[arg(long)]
+        no_wake: bool,
+        /// Deprecated alias: waking bot targets is now the default
+        #[arg(long, hide = true, conflicts_with = "no_wake")]
         nudge: bool,
         #[arg(long, default_value = "auto")]
         wake_mode: String,
@@ -537,7 +541,11 @@ enum MailCommands {
         resume: Option<String>,
         #[arg(long)]
         thread: Option<String>,
+        /// Store passively without waking the target bot (piggybacked on its next turn)
         #[arg(long)]
+        no_wake: bool,
+        /// Deprecated alias: waking bot targets is now the default
+        #[arg(long, hide = true, conflicts_with = "no_wake")]
         nudge: bool,
         #[arg(long, default_value = "auto")]
         wake_mode: String,
@@ -562,7 +570,11 @@ enum MailCommands {
         body_file: Option<String>,
         #[arg(long)]
         from: Option<String>,
+        /// Store passively without waking the target bot (piggybacked on its next turn)
         #[arg(long)]
+        no_wake: bool,
+        /// Deprecated alias: waking bot targets is now the default
+        #[arg(long, hide = true, conflicts_with = "no_wake")]
         nudge: bool,
         #[arg(long, default_value = "auto")]
         wake_mode: String,
@@ -2290,12 +2302,19 @@ fn run(cli: Cli) -> Result<(), String> {
                 thread,
                 item,
                 to_chat,
-                nudge,
+                no_wake,
+                nudge: _,
                 wake_mode,
             } => {
                 let body_text = resolve_text_input(body, body_file, "--body", "--body-file")?;
                 let resolved_from = resolve_cli_from_addr(from, "owner");
                 let (from_chat_id, from_pane_id) = resolve_cli_from_chat_and_pane(&resolved_from);
+                let eff_nudge = !no_wake;
+                let eff_wake_mode = if no_wake {
+                    "passive".to_string()
+                } else {
+                    wake_mode
+                };
                 let params = json!({
                     "from": resolved_from,
                     "from_chat_id": from_chat_id,
@@ -2307,8 +2326,8 @@ fn run(cli: Cli) -> Result<(), String> {
                     "body": body_text,
                     "thread_key": thread,
                     "item_id": item,
-                    "nudge": nudge,
-                    "wake_mode": wake_mode,
+                    "nudge": eff_nudge,
+                    "wake_mode": eff_wake_mode,
                 });
                 let res = if read_daemon_endpoint(&paths).is_some() {
                     call_daemon_rpc(&paths, "hub.mail_send", params)?
@@ -2358,7 +2377,8 @@ fn run(cli: Cli) -> Result<(), String> {
                 timeout_ms,
                 resume,
                 thread,
-                nudge,
+                no_wake,
+                nudge: _,
                 wake_mode,
             } => {
                 let did = resolve_dispatch_id_from_env(&paths, dispatch_id);
@@ -2378,6 +2398,12 @@ fn run(cli: Cli) -> Result<(), String> {
                                 .collect()
                         })
                         .unwrap_or_default();
+                    let eff_nudge = !no_wake;
+                    let eff_wake_mode = if no_wake {
+                        "passive".to_string()
+                    } else {
+                        wake_mode
+                    };
                     let send_params = json!({
                         "from": from_addr,
                         "from_chat_id": from_chat_id,
@@ -2389,8 +2415,8 @@ fn run(cli: Cli) -> Result<(), String> {
                         "body": question,
                         "options": opt_vec,
                         "thread_key": thread,
-                        "nudge": nudge,
-                        "wake_mode": wake_mode,
+                        "nudge": eff_nudge,
+                        "wake_mode": eff_wake_mode,
                     });
                     let sent = if read_daemon_endpoint(&paths).is_some() {
                         call_daemon_rpc(&paths, "hub.mail_send", send_params)?
@@ -2550,7 +2576,8 @@ fn run(cli: Cli) -> Result<(), String> {
                 body,
                 body_file,
                 from,
-                nudge,
+                no_wake,
+                nudge: _,
                 wake_mode,
             } => {
                 let body_text = resolve_text_input(body, body_file, "--body", "--body-file")?;
@@ -2563,6 +2590,12 @@ fn run(cli: Cli) -> Result<(), String> {
                 } else {
                     (None, None)
                 };
+                let eff_nudge = !no_wake;
+                let eff_wake_mode = if no_wake {
+                    "passive".to_string()
+                } else {
+                    wake_mode
+                };
                 let params = json!({
                     "id": id,
                     "body": body_text,
@@ -2570,8 +2603,8 @@ fn run(cli: Cli) -> Result<(), String> {
                     "from_chat_id": from_chat_id,
                     "from_pane_id": from_pane_id,
                     "from_was_default": from_was_default,
-                    "nudge": nudge,
-                    "wake_mode": wake_mode,
+                    "nudge": eff_nudge,
+                    "wake_mode": eff_wake_mode,
                 });
                 let res = if read_daemon_endpoint(&paths).is_some() {
                     call_daemon_rpc(&paths, "hub.mail_reply", params)?

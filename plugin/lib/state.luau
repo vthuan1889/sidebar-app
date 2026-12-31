@@ -27,6 +27,16 @@ local VALID_STAGES: { [string]: boolean } = {
 	done = true,
 }
 
+local VALID_SESSION_TONES: { [string]: boolean } = {
+	white = true,
+	periwinkle = true,
+	teal = true,
+	sky = true,
+	amber = true,
+	rose = true,
+	accent = true,
+}
+
 M.DEFAULT_WIDTH_PX = 340
 M.MIN_WIDTH_PX = 220
 M.MAX_WIDTH_PX = 760
@@ -76,6 +86,7 @@ export type PersistedState = {
 	bot_order: { [string]: number },
 	bots_group_by: string,
 	bots_hide_empty: boolean,
+	session_tone: string,
 	overview_col_widths: { [string]: number },
 	overview_wait_width: number,
 	[string]: any,
@@ -117,6 +128,7 @@ local function default_persisted(): PersistedState
 		bot_order = {},
 		bots_group_by = "status",
 		bots_hide_empty = false,
+		session_tone = "white",
 		overview_col_widths = {},
 		overview_wait_width = M.OVERVIEW_WAIT_DEFAULT_W,
 	}
@@ -170,6 +182,9 @@ local function normalize_persisted(raw: { [string]: any }): PersistedState
 	end
 	if type(p.bots_hide_empty) ~= "boolean" then
 		p.bots_hide_empty = false
+	end
+	if type(p.session_tone) ~= "string" or not VALID_SESSION_TONES[p.session_tone] then
+		p.session_tone = "white"
 	end
 	p.overview_col_widths = ensure_table(p.overview_col_widths)
 
@@ -1138,6 +1153,14 @@ function M.cycle_bot_session_mode()
 	else
 		M.persisted.bot_session_mode = "grouped"
 	end
+	M.save()
+end
+
+function M.set_session_tone(tone: string)
+	if not VALID_SESSION_TONES[tone] then
+		return
+	end
+	M.persisted.session_tone = tone
 	M.save()
 end
 
@@ -2945,6 +2968,7 @@ function M.build_sidebar_model(snap: any, bots_snap: any): { [string]: any }
 		hide_empty = M.persisted.hide_empty,
 		show_cmd_tabs = M.persisted.show_cmd_tabs,
 		bot_session_mode = M.persisted.bot_session_mode,
+		session_tone = M.persisted.session_tone,
 		show_bots_in_sidebar = M.persisted.show_bots_in_sidebar,
 		sidebar_tab = if M.persisted.show_bots_in_sidebar then M.persisted.sidebar_tab else "sessions",
 		badge_vis = M.persisted.badge_vis,

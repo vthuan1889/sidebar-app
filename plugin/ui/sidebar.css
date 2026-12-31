@@ -41,6 +41,7 @@
 	--sb-card-shadow: 0 2px 5px light-dark(rgb(0 0 0 / 6%), rgb(0 0 0 / 34%));
 
 	--sb-sess-ink: light-dark(#0f172a, #f8fafc);
+	--sb-sess-cur-ink: light-dark(#0f172a, #ffffff);
 	--sb-tab-ink: var(--t3);
 	--sb-tab-ink-hover: var(--t2);
 	--sb-tab-cmd-ink: light-dark(#7c7f88, #70727c);
@@ -71,6 +72,14 @@
 .sb-root.auto-hide {
 	--sb-sticky-bg: var(--pop-fill, var(--bg-2));
 }
+
+.sb-root.tone-white { --sb-sess-ink: light-dark(#0f172a, #f8fafc); }
+.sb-root.tone-periwinkle { --sb-sess-ink: light-dark(#27306b, #c7d2fe); }
+.sb-root.tone-teal { --sb-sess-ink: light-dark(#0f766e, #5eead4); }
+.sb-root.tone-sky { --sb-sess-ink: light-dark(#0369a1, #7dd3fc); }
+.sb-root.tone-amber { --sb-sess-ink: light-dark(#92400e, #fde68a); }
+.sb-root.tone-rose { --sb-sess-ink: light-dark(#9d174d, #f9a8d4); }
+.sb-root.tone-accent { --sb-sess-ink: var(--accent-ink); }
 
 .sb-col {
 	display: flex;
@@ -433,6 +442,28 @@
 	background: var(--accent-tint, var(--fill-3));
 	color: var(--accent-ink, var(--t1));
 }
+
+.sb-fchip.sb-tchip {
+	display: inline-flex;
+	align-items: center;
+	gap: 5px;
+}
+
+.sb-tchip-dot {
+	width: 8px;
+	height: 8px;
+	border-radius: 999px;
+	flex: none;
+	box-shadow: inset 0 0 0 1px light-dark(rgb(0 0 0 / 22%), rgb(255 255 255 / 26%));
+}
+
+.sb-tchip-dot.tone-white { background: light-dark(#0f172a, #f8fafc); }
+.sb-tchip-dot.tone-periwinkle { background: light-dark(#3730a3, #a5b4fc); }
+.sb-tchip-dot.tone-teal { background: light-dark(#0f766e, #5eead4); }
+.sb-tchip-dot.tone-sky { background: light-dark(#0369a1, #7dd3fc); }
+.sb-tchip-dot.tone-amber { background: light-dark(#b45309, #fcd34d); }
+.sb-tchip-dot.tone-rose { background: light-dark(#be185d, #f472b6); }
+.sb-tchip-dot.tone-accent { background: var(--accent-ink); }
 
 .sb-frow {
 	display: flex;
@@ -1343,7 +1374,7 @@
 
 .sb-card.cur .sb-card-nm {
 	font-weight: 700;
-	color: var(--sb-sess-ink);
+	color: var(--sb-sess-cur-ink);
 }
 
 .sb-cur-dot {
@@ -2674,7 +2705,7 @@
 
 .sb-bot-card.cur .sb-bot-nm {
 	font-weight: 700;
-	color: var(--sb-sess-ink);
+	color: var(--sb-sess-cur-ink);
 }
 
 .sb-bot-sub {

@@ -15,6 +15,16 @@ M.STAGE_META = {
 	done = { label = "DONE", tone = "success" },
 }
 
+M.SESSION_TONES = {
+	{ id = "white", label = "Trắng" },
+	{ id = "periwinkle", label = "Xanh tím" },
+	{ id = "teal", label = "Xanh ngọc" },
+	{ id = "sky", label = "Xanh dương" },
+	{ id = "amber", label = "Vàng kem" },
+	{ id = "rose", label = "Hồng phấn" },
+	{ id = "accent", label = "Theo theme" },
+}
+
 local JSON_ESC = table.freeze({
 	['"'] = '\\"',
 	["\\"] = "\\\\",

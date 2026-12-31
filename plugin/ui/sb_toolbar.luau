@@ -317,6 +317,22 @@ function M.render(kit: any, parent: any, model: any, st: any, cb: any)
 				},
 			})
 		end
+
+		local cur_tone = if type(model.session_tone) == "string" and model.session_tone ~= "" then model.session_tone else "white"
+		kit.el(drw, "tl", "div", { class = "sb-fdrw-lbl", text = "TONE MÀU CHỮ" })
+		local t_row = kit.el(drw, "tones", "div", { class = "sb-fchips" })
+		for _, t in ipairs(shared.SESSION_TONES) do
+			local btn = kit.el(t_row, t.id, "button", {
+				class = if cur_tone == t.id then "sb-fchip sb-tchip on" else "sb-fchip sb-tchip",
+				on = {
+					click = function(u)
+						shared.send(u, "set_session_tone", { tone = t.id })
+					end,
+				},
+			})
+			kit.el(btn, "d", "span", { class = "sb-tchip-dot tone-" .. t.id })
+			kit.el(btn, "l", "span", { text = t.label })
+		end
 	end
 end
 

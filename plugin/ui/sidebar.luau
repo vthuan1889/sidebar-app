@@ -130,8 +130,11 @@ draw = function(u: any)
 		return
 	end
 	local side = if model.side == "right" then "right" else "left"
+	local tone = if type(model.session_tone) == "string" and model.session_tone ~= "" then model.session_tone else "white"
 	local root_cls = "sb-root side-"
 		.. side
+		.. " tone-"
+		.. tone
 		.. (if model.auto_hide then " auto-hide" else "")
 		.. (if st.resizing then " resizing" else "")
 		.. (if st.resizing and st.resizing.collapsing then " collapsing" else "")

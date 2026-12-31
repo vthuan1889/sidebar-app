@@ -576,6 +576,11 @@ on_ui_event = function(ev: { key: string, ev: string, value: string, [string]: a
 	elseif act == "cycle_bot_mode" then
 		state.cycle_bot_session_mode()
 		sync_views(cx, true)
+	elseif act == "set_session_tone" then
+		if type(p.tone) == "string" then
+			state.set_session_tone(p.tone)
+			sync_views(cx, true)
+		end
 	elseif act == "toggle_group_bots" then
 		if type(p.stage) == "string" then
 			state.toggle_group_bots_expanded(p.stage)

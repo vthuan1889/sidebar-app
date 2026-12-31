@@ -17,7 +17,7 @@ use tern_bot::paths::{Paths, atomic_write_text};
 use tern_bot::remote_install::{
     InstallChannel, PLUGIN_SYNC_FILE, clean_powershell_stderr, combined_target_key,
     compute_plugin_stamp, find_plugin_dir, find_workspace_root, pack_minimal_source_tarball,
-    pack_plugin_tarball, parse_probe_output, windows_swap_script,
+    pack_plugin_tarball, parse_probe_output, windows_relay_install_script, windows_swap_script,
 };
 use tern_bot::transport::ssh::parse_ssh_config_aliases;
 use tern_bot::version;
@@ -647,6 +647,44 @@ fn shift_left_remote_install_invariants() {
         );
         from = idx + needle.len();
     }
+
+    // Defect #1 SSOT: exactly one Windows swap body in remote_install.rs, with Stop-ScheduledTask.
+    let swap_count = ri.matches("Move-Item -Force $new $dst").count();
+    assert_eq!(
+        swap_count, 1,
+        "remote_install.rs must have exactly 1 Windows swap body (`Move-Item -Force $new $dst`) via windows_swap_core_script(), found {swap_count}"
+    );
+    assert!(
+        ri.contains("Stop-ScheduledTask"),
+        "remote_install.rs must call Stop-ScheduledTask before Stop-Process to avoid IgnoreNew restart races"
+    );
+
+    // Defect #2: bounded disk_build_id probe wired through engine.rs -> hub.rs, plus cli_daemon_mismatch.
+    let eng = read_prod("src/engine.rs");
+    assert!(
+        eng.contains("detect_disk_binary_build_id(") && eng.contains("\"disk_build_id\""),
+        "engine.rs must emit \"disk_build_id\" via detect_disk_binary_build_id("
+    );
+    assert!(
+        eng.contains("probe_binary_build_id_with_timeout("),
+        "engine.rs must probe disk binary build-id via bounded probe_binary_build_id_with_timeout("
+    );
+    assert!(
+        hub.contains("\"disk_build_id\""),
+        "hub.rs sync_remote_host must check remote \"disk_build_id\" for disk/RAM drift"
+    );
+    assert!(
+        daemon.contains("cli_daemon_mismatch"),
+        "daemon.rs must warn on cli_daemon_mismatch"
+    );
+
+    // Defect #3: Scoped Gateway must stay present in lib.rs and main.rs.
+    let main_rs = read_prod("src/main.rs");
+    let lib_rs = read_prod("src/lib.rs");
+    assert!(
+        lib_rs.contains("pub mod gateway;") && main_rs.contains("Gateway {"),
+        "lib.rs must export `pub mod gateway;` and main.rs must define `Commands::Gateway`"
+    );
 }
 
 #[test]
@@ -757,23 +795,281 @@ fn disk_build_id_drift_marks_remote_host_outdated() {
     let _ = std::fs::remove_dir_all(&paths.root);
 }
 
+#[cfg(windows)]
 #[test]
-fn windows_swap_script_captures_and_restarts_studio_os_gateways() {
-    let script = windows_swap_script("0.1.0+abcdef123456");
-    assert!(script.contains("build_id mismatch"));
-    assert!(script.contains("0.1.0+abcdef123456"));
-    let capture_idx = script
-        .find("Get-ScheduledTask -TaskName 'StudioOSGateway*'")
-        .expect("must capture running StudioOSGateway* tasks");
-    let stop_idx = script
-        .find("Stop-Process -Force")
-        .expect("must stop old tern-bot processes");
-    let swap_idx = script
-        .find("Move-Item -Force $new $dst")
-        .expect("must swap new binary into place");
-    let restart_idx = script
-        .find("Start-ScheduledTask -TaskName $tn")
-        .expect("must restart captured StudioOSGateway* tasks");
-    assert!(capture_idx < stop_idx, "capture must happen before Stop-Process");
-    assert!(swap_idx < restart_idx, "restart must happen after binary swap");
+fn windows_swap_script_parses_and_restarts_ignore_new_gateway_tasks() {
+    let swap_script = windows_swap_script("0.1.0+abcdef123456");
+    let relay_script = windows_relay_install_script("https://example.invalid/tern-bot.exe", "0".repeat(64).as_str());
+    let start_idx = swap_script
+        .find("$gwTasks=@(")
+        .expect("windows_swap_script must capture $gwTasks");
+    let end_idx = swap_script
+        .find("$up=[Environment]")
+        .expect("windows_swap_script must contain PATH update after restart");
+    let core_slice = &swap_script[start_idx..end_idx];
+
+    // Mock Windows Task Scheduler with MultipleInstances=IgnoreNew:
+    // - Task starts Running with teardownTicks=3
+    // - Stop-ScheduledTask / Stop-Process begin async teardown
+    // - Each Start-Sleep advances teardown by 1 tick until State='Ready'
+    // - Start-ScheduledTask while State='Running' is SILENTLY IGNORED (IgnoreNew!)
+    // - After script ends, drain remaining teardown ticks to model parent powershell.exe exiting
+    let harness = format!(
+        r#"
+$ErrorActionPreference = 'Stop'
+$parseErrs = $null
+[void][System.Management.Automation.Language.Parser]::ParseInput(@'
+{swap_script}
+'@, [ref]$null, [ref]$parseErrs)
+if ($parseErrs -and $parseErrs.Count -gt 0) {{
+    throw ("PowerShell parse error(s) in swap script: " + (($parseErrs | ForEach-Object {{ $_.Message }}) -join ' | '))
+}}
+$relayErrs = $null
+[void][System.Management.Automation.Language.Parser]::ParseInput(@'
+{relay_script}
+'@, [ref]$null, [ref]$relayErrs)
+if ($relayErrs -and $relayErrs.Count -gt 0) {{
+    throw ("PowerShell parse error(s) in relay script: " + (($relayErrs | ForEach-Object {{ $_.Message }}) -join ' | '))
+}}
+
+$script:tasks = @{{
+    'StudioOSGatewayTTKK1' = @{{ State = 'Running'; Stopping = $false; TeardownTicks = 3; IgnoredStarts = 0; Started = 0 }}
+}}
+$tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("tern_swap_test_" + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+try {{
+    $dst = Join-Path $tmp 'tern-bot.exe'
+    $new = Join-Path $tmp 'tern-bot.new.exe'
+    $old = Join-Path $tmp 'tern-bot.old.exe'
+    Set-Content -Path $dst -Value 'old' -NoNewline
+    Set-Content -Path $new -Value 'new' -NoNewline
+
+    function Test-Path {{ param([string]$Path) return $false }}
+    function Get-Process {{ [CmdletBinding()] param([string]$Name) return @() }}
+    function Remove-Item {{ [CmdletBinding()] param([switch]$Force, [switch]$Recurse, [string]$Path) }}
+    function Move-Item {{ [CmdletBinding()] param([switch]$Force, [string]$Path, [string]$Destination) }}
+    function Get-ScheduledTask {{
+        [CmdletBinding()]
+        param([string]$TaskName)
+        $out = @()
+        foreach ($k in $script:tasks.Keys) {{
+            if ($k -like $TaskName) {{
+                $out += [pscustomobject]@{{ TaskName = $k; State = $script:tasks[$k].State }}
+            }}
+        }}
+        return $out
+    }}
+    function Stop-ScheduledTask {{
+        [CmdletBinding()]
+        param([string]$TaskName)
+        if ($script:tasks.ContainsKey($TaskName)) {{
+            $script:tasks[$TaskName].Stopping = $true
+        }}
+    }}
+    function Stop-Process {{
+        [CmdletBinding()]
+        param([switch]$Force, [Parameter(ValueFromPipeline=$true)]$InputObject)
+        process {{
+            foreach ($k in $script:tasks.Keys) {{
+                $script:tasks[$k].Stopping = $true
+            }}
+        }}
+    }}
+    function Start-Sleep {{
+        param([int]$Milliseconds)
+        foreach ($k in $script:tasks.Keys) {{
+            $t = $script:tasks[$k]
+            if ($t.Stopping -and $t.State -eq 'Running') {{
+                $t.TeardownTicks--
+                if ($t.TeardownTicks -le 0) {{
+                    $t.State = 'Ready'
+                    $t.Stopping = $false
+                }}
+            }}
+        }}
+    }}
+    function Start-ScheduledTask {{
+        [CmdletBinding()]
+        param([string]$TaskName)
+        if ($script:tasks.ContainsKey($TaskName)) {{
+            $t = $script:tasks[$TaskName]
+            if ($t.State -eq 'Running') {{
+                $t.IgnoredStarts++
+            }} else {{
+                $t.State = 'Running'
+                $t.Stopping = $false
+                $t.TeardownTicks = 3
+                $t.Started++
+            }}
+        }}
+    }}
+
+    {core_body}
+
+    # Model async teardown completing after the swap script exits.
+    for ($d = 0; $d -lt 5; $d++) {{ Start-Sleep -Milliseconds 100 }}
+
+    $final = $script:tasks['StudioOSGatewayTTKK1']
+    Write-Output ("FINAL State=" + $final.State + " Started=" + $final.Started + " IgnoredStarts=" + $final.IgnoredStarts)
+    if ($final.State -ne 'Running' -or $final.Started -lt 1 -or $final.IgnoredStarts -ne 0) {{
+        exit 2
+    }}
+}} finally {{
+    Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
+}}
+"#,
+        swap_script = swap_script,
+        relay_script = relay_script,
+        core_body = core_slice
+            .replace("Test-Path $old", "$false")
+            .replace("Test-Path $dst", "$false")
+            .replace("& $dst init --json | Out-Null;", "")
+            .replace("Move-Item -Force $dst $old", "")
+            .replace("Move-Item -Force $new $dst", "")
+            .replace("Get-Process tern-bot -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue;", "Stop-Process -Force -InputObject $null;"),
+    );
+
+    let out = Command::new("powershell")
+        .args(["-NoProfile", "-Command", &harness])
+        .output()
+        .expect("spawn powershell for swap harness");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "IgnoreNew gateway restart harness failed (exit {:?}):\nstdout: {stdout}\nstderr: {stderr}",
+        out.status.code()
+    );
+}
+
+#[test]
+fn probe_binary_build_id_times_out_and_kills_hung_binary() {
+    let paths = temp_paths("probe_timeout");
+    let script = if cfg!(windows) {
+        let p = paths.root.join("hung_probe.cmd");
+        std::fs::write(&p, "@echo off\r\nping -n 10 127.0.0.1 >nul\r\n").unwrap();
+        p
+    } else {
+        let p = paths.root.join("hung_probe.sh");
+        std::fs::write(&p, "#!/bin/sh\nsleep 10\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755));
+        }
+        p
+    };
+
+    let t0 = Instant::now();
+    let res = LocalEngine::probe_binary_build_id_with_timeout(&script, Duration::from_millis(250));
+    let elapsed = t0.elapsed();
+    assert_eq!(res, None, "hung binary probe must return None on timeout");
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "hung binary probe took too long: {elapsed:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&paths.root);
+}
+
+#[test]
+fn detect_disk_binary_build_id_detects_swap_and_caches_per_path() {
+    let paths = temp_paths("disk_swap_cache");
+    let bin_dir = paths.root.join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let bin_name = if cfg!(windows) {
+        "tern-bot.exe"
+    } else {
+        "tern-bot"
+    };
+    let bin_path = bin_dir.join(bin_name);
+    std::fs::copy(env!("CARGO_BIN_EXE_tern-bot"), &bin_path).unwrap();
+
+    let first = LocalEngine::detect_disk_binary_build_id(&paths);
+    assert_eq!(first.as_deref(), Some(version::BUILD_ID));
+    let second = LocalEngine::detect_disk_binary_build_id(&paths);
+    assert_eq!(second.as_deref(), Some(version::BUILD_ID));
+
+    // Overwrite with invalid content of a different length to bust (len, mtime) cache key.
+    std::fs::write(&bin_path, b"not-a-valid-binary-at-all").unwrap();
+    let after_corrupt = LocalEngine::detect_disk_binary_build_id(&paths);
+    assert_eq!(
+        after_corrupt, None,
+        "swapping binary on disk must invalidate cache and re-probe"
+    );
+
+    let _ = std::fs::remove_dir_all(&paths.root);
+}
+
+#[test]
+fn cli_daemon_mismatch_warns_stderr_and_flags_status_json() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    let paths = temp_paths("cli_mismatch");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let token = "test_mismatch_token_123456";
+    let stale_bid = "0.1.0+stale0000000";
+
+    let ep_json = json!({
+        "pid": std::process::id(),
+        "addr": addr,
+        "token": token,
+        "version": "0.1.0",
+        "build_id": stale_bid,
+    });
+    atomic_write_text(
+        &paths.daemon_endpoint_path(),
+        &serde_json::to_string(&ep_json).unwrap(),
+        true,
+    )
+    .unwrap();
+
+    let server = std::thread::spawn(move || {
+        if let Ok((stream, _)) = listener.accept() {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut writer = stream;
+            let mut auth_line = String::new();
+            let _ = reader.read_line(&mut auth_line);
+            let mut req_line = String::new();
+            let _ = reader.read_line(&mut req_line);
+            let req: RpcRequest = serde_json::from_str(req_line.trim()).unwrap();
+            let resp = json!({
+                "id": req.id,
+                "ok": true,
+                "result": {
+                    "daemon_running": true,
+                    "local_build_id": stale_bid,
+                    "hosts": 1,
+                    "bots": 0,
+                },
+            });
+            let _ = writeln!(writer, "{}", serde_json::to_string(&resp).unwrap());
+            let _ = writer.flush();
+        }
+    });
+
+    let out = Command::new(env!("CARGO_BIN_EXE_tern-bot"))
+        .args(["--data-dir", paths.root.to_str().unwrap(), "status", "--json"])
+        .output()
+        .expect("spawn tern-bot status");
+    let _ = server.join();
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "status --json failed: stdout={stdout} stderr={stderr}"
+    );
+    let v: serde_json::Value = serde_json::from_str(stdout.trim()).expect("valid status JSON");
+    assert_eq!(v["cli_daemon_mismatch"].as_bool(), Some(true));
+    assert_eq!(v["cli_build_id"].as_str(), Some(version::BUILD_ID));
+    assert_eq!(v["local_build_id"].as_str(), Some(stale_bid));
+    assert!(
+        stderr.contains("cli_daemon_mismatch"),
+        "expected cli_daemon_mismatch warning on stderr, got: {stderr}"
+    );
+
+    let _ = std::fs::remove_dir_all(&paths.root);
 }

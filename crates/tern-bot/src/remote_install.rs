@@ -1561,7 +1561,30 @@ fn install_ssh_posix(addr: &str, local_bin: &Path, _target_bin: &str) -> Result<
     Ok(())
 }
 
+pub fn windows_swap_core_script() -> &'static str {
+    "$gwTasks=@(Get-ScheduledTask -TaskName 'StudioOSGateway*' -ErrorAction SilentlyContinue | Where-Object { $_.State -eq 'Running' } | Select-Object -ExpandProperty TaskName);\
+foreach($tn in $gwTasks){ Stop-ScheduledTask -TaskName $tn -ErrorAction SilentlyContinue };\
+if(Test-Path $dst){ & $dst rpc --method daemon.shutdown 2>$null | Out-Null; Start-Sleep -Milliseconds 250 };\
+Get-Process tern-bot -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue;\
+if(Test-Path $old){ Remove-Item -Force $old -ErrorAction SilentlyContinue };\
+if(Test-Path $dst){ Move-Item -Force $dst $old };\
+Move-Item -Force $new $dst;\
+& $dst init --json | Out-Null;\
+foreach($tn in $gwTasks){\
+  for($i=0;$i -lt 25;$i++){\
+    $st=(Get-ScheduledTask -TaskName $tn -ErrorAction SilentlyContinue).State;\
+    if($st -ne 'Running'){ break };\
+    Start-Sleep -Milliseconds 200\
+  };\
+  Start-ScheduledTask -TaskName $tn -ErrorAction SilentlyContinue;\
+  Start-Sleep -Milliseconds 500;\
+  $st2=(Get-ScheduledTask -TaskName $tn -ErrorAction SilentlyContinue).State;\
+  if($st2 -ne 'Running'){ Start-ScheduledTask -TaskName $tn -ErrorAction SilentlyContinue }\
+};"
+}
+
 pub fn windows_swap_script(build_id: &str) -> String {
+    let core = windows_swap_core_script();
     format!(
         "$ErrorActionPreference='Stop';\
          $dir=Join-Path $env:USERPROFILE '.tern-bots\\bin';\
@@ -1570,18 +1593,27 @@ pub fn windows_swap_script(build_id: &str) -> String {
          $old=Join-Path $dir 'tern-bot.old.exe';\
          Remove-Item -Force (Join-Path $dir 'tern-bot.exe.new') -ErrorAction SilentlyContinue;\
          $bid=(& $new build-id 2>$null);\
-         if($bid -ne '{bid}'){{ Remove-Item -Force $new -ErrorAction SilentlyContinue; throw \"build_id mismatch: $bid\" }};\
-         $gwTasks=@(Get-ScheduledTask -TaskName 'StudioOSGateway*' -ErrorAction SilentlyContinue | Where-Object {{ $_.State -eq 'Running' }} | Select-Object -ExpandProperty TaskName);\
-         if(Test-Path $dst){{ & $dst rpc --method daemon.shutdown 2>$null | Out-Null; Start-Sleep -Milliseconds 250 }};\
-         Get-Process tern-bot -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue;\
-         if(Test-Path $old){{ Remove-Item -Force $old -ErrorAction SilentlyContinue }};\
-         if(Test-Path $dst){{ Move-Item -Force $dst $old }};\
-         Move-Item -Force $new $dst;\
-         & $dst init --json | Out-Null;\
-         foreach($tn in $gwTasks){{ Start-ScheduledTask -TaskName $tn -ErrorAction SilentlyContinue }};\
+         if($bid -ne '{build_id}'){{ Remove-Item -Force $new -ErrorAction SilentlyContinue; throw \"build_id mismatch: $bid\" }};\
+         {core}\
          $up=[Environment]::GetEnvironmentVariable('Path','User');\
-         if(-not ($up -like ('*' + $dir + '*'))){{ [Environment]::SetEnvironmentVariable('Path', $(if($up){{ $dir + ';' + $up }}else{{ $dir }}), 'User') }}",
-        bid = build_id
+         if(-not ($up -like ('*' + $dir + '*'))){{ [Environment]::SetEnvironmentVariable('Path', $(if($up){{ $dir + ';' + $up }}else{{ $dir }}), 'User') }}"
+    )
+}
+
+pub fn windows_relay_install_script(url: &str, expected_sha: &str) -> String {
+    let core = windows_swap_core_script();
+    format!(
+        "$ErrorActionPreference='Stop';\
+         $dir=Join-Path $env:USERPROFILE '.tern-bots\\bin';\
+         New-Item -ItemType Directory -Force -Path $dir|Out-Null;\
+         $new=Join-Path $dir 'tern-bot.new.exe';\
+         $dst=Join-Path $dir 'tern-bot.exe';\
+         $old=Join-Path $dir 'tern-bot.old.exe';\
+         Invoke-WebRequest -UseBasicParsing '{url}' -OutFile $new;\
+         $h=(Get-FileHash $new -Algorithm SHA256).Hash.ToLower();\
+         if($h -ne '{expected_sha}'){{Remove-Item -Force $new;throw 'sha256 mismatch'}};\
+         {core}\
+         Write-Output '{INSTALL_OK_MARKER}'"
     )
 }
 
@@ -1607,7 +1639,7 @@ fn install_ssh_windows(addr: &str, local_bin: &Path) -> Result<(), String> {
     let (scode, _so, se) = run_ssh_capture(
         addr,
         &powershell_encoded_command(&swap_script),
-        Duration::from_secs(25),
+        Duration::from_secs(45),
     )?;
     if scode != 0 {
         return Err(format!(
@@ -1626,9 +1658,7 @@ fn install_via_relay(
     expected_sha: &str,
 ) -> Result<(), String> {
     let cmd = if probe.os == "windows" {
-        let script = format!(
-            "$ErrorActionPreference='Stop';$dir=Join-Path $env:USERPROFILE '.tern-bots\\bin';New-Item -ItemType Directory -Force -Path $dir|Out-Null;$new=Join-Path $dir 'tern-bot.new.exe';$dst=Join-Path $dir 'tern-bot.exe';$old=Join-Path $dir 'tern-bot.old.exe';Invoke-WebRequest -UseBasicParsing '{url}' -OutFile $new;$h=(Get-FileHash $new -Algorithm SHA256).Hash.ToLower();if($h -ne '{expected_sha}'){{Remove-Item -Force $new;throw 'sha256 mismatch'}};$gwTasks=@(Get-ScheduledTask -TaskName 'StudioOSGateway*' -ErrorAction SilentlyContinue|Where-Object{{$_.State -eq 'Running'}}|Select-Object -ExpandProperty TaskName);if(Test-Path $dst){{& $dst rpc --method daemon.shutdown 2>$null|Out-Null;Start-Sleep -Milliseconds 250}};Get-Process tern-bot -ErrorAction SilentlyContinue|Stop-Process -Force -ErrorAction SilentlyContinue;if(Test-Path $old){{Remove-Item -Force $old -ErrorAction SilentlyContinue}};if(Test-Path $dst){{Move-Item -Force $dst $old}};Move-Item -Force $new $dst;& $dst init --json|Out-Null;foreach($tn in $gwTasks){{Start-ScheduledTask -TaskName $tn -ErrorAction SilentlyContinue}};Write-Output '{INSTALL_OK_MARKER}'"
-        );
+        let script = windows_relay_install_script(url, expected_sha);
         powershell_encoded_command(&script)
     } else {
         format!(

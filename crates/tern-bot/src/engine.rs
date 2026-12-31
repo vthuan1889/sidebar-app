@@ -1,7 +1,10 @@
+use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock, RwLock};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -252,9 +255,73 @@ impl LocalEngine {
         }
     }
 
+    pub fn probe_binary_build_id_with_timeout(bin: &Path, timeout: Duration) -> Option<String> {
+        let mut cmd = Command::new(bin);
+        cmd.arg("build-id")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let mut child = cmd.spawn().ok()?;
+        let stdout_pipe = child.stdout.take();
+        let reader = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut p) = stdout_pipe {
+                let _ = p.read_to_end(&mut buf);
+            }
+            buf
+        });
+        let deadline = Instant::now() + timeout;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break st,
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        #[cfg(windows)]
+                        {
+                            use std::os::windows::process::CommandExt;
+                            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                            let _ = Command::new("taskkill")
+                                .args(["/T", "/F", "/PID", &child.id().to_string()])
+                                .stdin(Stdio::null())
+                                .stdout(Stdio::null())
+                                .stderr(Stdio::null())
+                                .creation_flags(CREATE_NO_WINDOW)
+                                .status();
+                        }
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        drop(reader);
+                        return None;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    drop(reader);
+                    return None;
+                }
+            }
+        };
+        let buf = reader.join().ok()?;
+        if !status.success() {
+            return None;
+        }
+        let s = String::from_utf8_lossy(&buf);
+        let trimmed = s.trim();
+        crate::version::parse_build_id(trimmed)
+            .or_else(|| (!trimmed.is_empty()).then(|| trimmed.to_string()))
+    }
+
     pub fn detect_disk_binary_build_id(paths: &Paths) -> Option<String> {
-        type DiskCache = (PathBuf, u64, Option<SystemTime>, Option<String>);
-        static CACHE: OnceLock<Mutex<Option<DiskCache>>> = OnceLock::new();
+        type DiskCacheEntry = (u64, Option<SystemTime>, Option<String>);
+        static CACHE: OnceLock<Mutex<HashMap<PathBuf, DiskCacheEntry>>> = OnceLock::new();
         let bin_name = if cfg!(windows) {
             "tern-bot.exe"
         } else {
@@ -273,36 +340,17 @@ impl LocalEngine {
         let meta = fs::metadata(&bin).ok()?;
         let len = meta.len();
         let mtime = meta.modified().ok();
-        let mutex = CACHE.get_or_init(|| Mutex::new(None));
+        let mutex = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
         if let Ok(guard) = mutex.lock()
-            && let Some((ref cp, clen, cmtime, ref cval)) = *guard
-            && cp == &bin
-            && clen == len
-            && cmtime == mtime
+            && let Some((clen, cmtime, cval)) = guard.get(&bin)
+            && *clen == len
+            && *cmtime == mtime
         {
             return cval.clone();
         }
-        let mut cmd = std::process::Command::new(&bin);
-        cmd.arg("build-id");
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-        let parsed = cmd
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .and_then(|o| {
-                let s = String::from_utf8_lossy(&o.stdout);
-                let trimmed = s.trim();
-                crate::version::parse_build_id(trimmed).or_else(|| {
-                    (!trimmed.is_empty()).then(|| trimmed.to_string())
-                })
-            });
+        let parsed = Self::probe_binary_build_id_with_timeout(&bin, Duration::from_secs(3));
         if let Ok(mut guard) = mutex.lock() {
-            *guard = Some((bin, len, mtime, parsed.clone()));
+            guard.insert(bin, (len, mtime, parsed.clone()));
         }
         parsed
     }

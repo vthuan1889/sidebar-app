@@ -3389,6 +3389,36 @@ fn shift_left_wake_architecture_invariants() {
         ov_bots.contains("FYI (không wake)") && ov_bots.contains("\"ov-badge total\""),
         "ov_bots.luau must render passive FYI with 'FYI (không wake)' and neutral 'ov-badge total'"
     );
+
+    // 6. Defect #3 SSOT: all mail wake resolution funnels through LocalEngine::resolve_mail_wake_requested,
+    //    and CLI mail commands must always forward `"no_wake": no_wake`.
+    let hub_get_nudge = hub.matches(".get(\"nudge\")").count();
+    let hub_resolve = hub.matches("resolve_mail_wake_requested(").count();
+    assert_eq!(
+        hub_get_nudge, 0,
+        "hub.rs must not read .get(\"nudge\") directly (found {hub_get_nudge}); use LocalEngine::resolve_mail_wake_requested("
+    );
+    assert!(
+        hub_resolve >= 2,
+        "hub.rs must call LocalEngine::resolve_mail_wake_requested( in both hub.mail_send and hub.mail_reply (found {hub_resolve})"
+    );
+    let eng_rs = read_prod("src/engine.rs");
+    let eng_get_nudge = eng_rs.matches(".get(\"nudge\")").count();
+    let eng_resolve = eng_rs.matches("resolve_mail_wake_requested(").count();
+    assert_eq!(
+        eng_get_nudge, 1,
+        "engine.rs must only read .get(\"nudge\") inside resolve_mail_wake_requested (found {eng_get_nudge})"
+    );
+    assert!(
+        eng_resolve >= 2,
+        "engine.rs must call resolve_mail_wake_requested( in mail.send and mail.reply (found {eng_resolve})"
+    );
+    let main_rs = read_prod("src/main.rs");
+    let no_wake_forwards = main_rs.matches("\"no_wake\": no_wake").count();
+    assert!(
+        no_wake_forwards >= 3,
+        "main.rs must forward \"no_wake\": no_wake in Mail Send/Ask/Reply (found {no_wake_forwards})"
+    );
 }
 
 #[test]

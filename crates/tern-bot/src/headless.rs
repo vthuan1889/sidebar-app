@@ -20,6 +20,10 @@ use crate::preamble::materialize_preamble;
 pub const MAX_WAKE_ATTEMPTS: u32 = 5;
 pub const MAX_HEADLESS_CONCURRENT_PER_BOT: u32 = 3;
 pub const DEFAULT_HEADLESS_TIMEOUT_SECS: u64 = 900;
+const _: () = assert!(
+    DEFAULT_HEADLESS_TIMEOUT_SECS >= 600,
+    "DEFAULT_HEADLESS_TIMEOUT_SECS must stay >= 600s to avoid premature timeouts on heavy turns"
+);
 pub const STALE_IN_FLIGHT_MS: i64 = 10 * 60 * 1000;
 pub const LEASE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(60);
 

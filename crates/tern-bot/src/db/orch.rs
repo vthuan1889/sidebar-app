@@ -676,6 +676,36 @@ impl Db {
                      VALUES (?1,?2,'dispatch',?3,?4,?5)",
                     params![lid, item_id, input.id, input.target_host, now],
                 );
+                let run_bot_id: Option<String> = conn
+                    .query_row(
+                        "SELECT bot_id FROM runs WHERE id=?1",
+                        [&input.run_id],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .unwrap_or(None);
+                if let Some(run_bot_id) = run_bot_id {
+                    let has_open_ask: i64 = conn
+                        .query_row(
+                            "SELECT
+                               EXISTS(SELECT 1 FROM item_comments
+                                      WHERE item_id=?1 AND ask_json IS NOT NULL AND answered_at IS NULL)
+                               OR EXISTS(SELECT 1 FROM mail_messages q
+                                      WHERE q.item_id=?1 AND q.msg_type='question'
+                                        AND NOT EXISTS(SELECT 1 FROM mail_messages r WHERE r.reply_to_id=q.id))",
+                            [item_id],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or(0);
+                    let _ = conn.execute(
+                        "UPDATE work_items
+                         SET status='in_progress', wait_note=NULL, version=version+1, updated_at=?1,
+                             waiting_since=NULL, check_back_at=NULL
+                         WHERE id=?2 AND owner_bot_id=?3 AND assignee_kind='bot'
+                           AND (status='planned' OR (status='waiting' AND ?4=0))",
+                        params![now, item_id, run_bot_id, has_open_ask],
+                    );
+                }
             }
         }
         self.get_dispatch(&input.id)?

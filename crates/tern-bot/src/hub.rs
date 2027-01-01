@@ -4501,11 +4501,14 @@ impl Hub {
             }
             BridgeToHub::BotTogglePause { bot_ref, paused } => {
                 if let Ok(br) = tern_bot_proto::BotRef::parse(&bot_ref) {
-                    let _ = self.route_rpc(
+                    let res = self.route_rpc(
                         &br.host,
                         "bots.set_paused",
                         json!({ "slug": br.slug, "paused": paused }),
                     );
+                    if res.is_ok() && !paused {
+                        self.flush_pending_wakes();
+                    }
                     if !self.is_local_target(&br.host) {
                         let _ = self.sync_remote_host(&br.host);
                     }
@@ -7578,6 +7581,14 @@ impl Hub {
                                 | "groups.deliver_mention"
                         ) {
                             self.notify_mail_change();
+                        }
+                        if inner_method == "bots.set_paused"
+                            && v.get("bot")
+                                .and_then(|b| b.get("paused"))
+                                .and_then(Value::as_bool)
+                                == Some(false)
+                        {
+                            self.flush_pending_wakes();
                         }
                         if inner_method == "items.reassign"
                             && v.get("unchanged").and_then(Value::as_bool) != Some(true)

@@ -1108,6 +1108,23 @@ fn resolve_cli_from_chat_and_pane(resolved_from: &str) -> (Option<String>, Optio
     (env_chat, env_pane)
 }
 
+fn default_mail_ask_target(paths: &Paths, dispatch_id: Option<&str>) -> String {
+    if let Some(did) = dispatch_id
+        && let Ok(eng) = LocalEngine::open(paths.clone())
+        && let Ok(Some(disp)) = eng.db.get_dispatch(did)
+        && let Some(parent_id) = disp.creator_dispatch_id
+        && let Ok(Some(parent)) = eng.db.get_dispatch(&parent_id)
+        && parent.run_id == disp.run_id
+        && matches!(
+            parent.status.as_str(),
+            "spawning" | "running" | "waiting_reply"
+        )
+    {
+        return format!("dispatch:{}", parent.id);
+    }
+    "bot:local/orch".into()
+}
+
 fn resolve_dispatch_id_from_env(paths: &Paths, explicit: Option<String>) -> Option<String> {
     if let Some(d) = explicit.filter(|s| !s.trim().is_empty()) {
         return Some(d);
@@ -1513,7 +1530,11 @@ fn run(cli: Cli) -> Result<(), String> {
                 "bots.set_paused",
                 json!({ "slug": br.slug, "paused": true }),
             )?;
-            let out = json!({ "ok": true, "bot": res["bot"] });
+            let warnings = res.get("warnings").cloned().unwrap_or_else(|| json!([]));
+            for warning in warnings.as_array().into_iter().flatten().filter_map(Value::as_str) {
+                eprintln!("warning: {warning}");
+            }
+            let out = json!({ "ok": true, "bot": res["bot"], "warnings": warnings });
             print_val(&out, cli.json, || format!("Paused {br}"));
             Ok(())
         }
@@ -1525,7 +1546,11 @@ fn run(cli: Cli) -> Result<(), String> {
                 "bots.set_paused",
                 json!({ "slug": br.slug, "paused": false }),
             )?;
-            let out = json!({ "ok": true, "bot": res["bot"] });
+            let warnings = res.get("warnings").cloned().unwrap_or_else(|| json!([]));
+            for warning in warnings.as_array().into_iter().flatten().filter_map(Value::as_str) {
+                eprintln!("warning: {warning}");
+            }
+            let out = json!({ "ok": true, "bot": res["bot"], "warnings": warnings });
             print_val(&out, cli.json, || format!("Resumed {br}"));
             Ok(())
         }
@@ -2499,7 +2524,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     .or_else(|| did.as_ref().map(|d| format!("dispatch:{d}")))
                     .unwrap_or_else(|| resolve_cli_from_addr(None, "worker"));
                 let (from_chat_id, from_pane_id) = resolve_cli_from_chat_and_pane(&from_addr);
-                let to_addr = to.unwrap_or_else(|| "bot:local/orch".into());
+                let to_addr = to.unwrap_or_else(|| default_mail_ask_target(&paths, did.as_deref()));
                 let msg_id = if let Some(rid) = resume {
                     rid
                 } else {

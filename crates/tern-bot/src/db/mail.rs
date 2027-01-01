@@ -11,6 +11,9 @@ const MAIL_SELECT_COLS: &str = "id, from_addr, to_addr, to_chat_id, run_id, disp
     msg_type, subject, body, reply_to_id, thread_key, wake_state, wake_mode, wake_attempts, \
     wake_error, delivery_id, acked_at, created_at, from_chat_id, urgency";
 
+/// Marks a mail already redriven once after a bot resume, so it is not redriven again.
+pub const PAUSE_REDRIVE_MARKER: &str = "pause_redrive_once";
+
 #[derive(Clone, Debug, Default)]
 pub struct NewMailInput {
     pub from_addr: String,
@@ -137,7 +140,13 @@ impl Db {
             "UPDATE mail_messages
              SET wake_state = ?1,
                  wake_mode = COALESCE(?2, wake_mode),
-                 wake_error = ?3
+                 wake_error = CASE
+                     WHEN wake_error GLOB 'pause_redrive_once*' AND ?3 IS NULL AND ?1 = 'skipped_paused'
+                         THEN wake_error
+                     WHEN wake_error GLOB 'pause_redrive_once*' AND ?3 IS NOT NULL
+                         THEN 'pause_redrive_once: ' || ?3
+                     ELSE ?3
+                 END
              WHERE id = ?4",
             params![state, mode, error, mail_id],
         )
@@ -158,7 +167,10 @@ impl Db {
                 "UPDATE mail_messages
                  SET wake_state = 'pending',
                      wake_mode = COALESCE(?1, wake_mode),
-                     wake_error = NULL
+                     wake_error = CASE
+                         WHEN wake_error GLOB 'pause_redrive_once*' THEN wake_error
+                         ELSE NULL
+                     END
                  WHERE id = ?2
                    AND acked_at IS NULL
                    AND (wake_state IS NULL OR wake_state = 'pending')",
@@ -470,6 +482,67 @@ impl Db {
         Ok(count.max(0) as usize)
     }
 
+    /// Resets a bounded number of paused mails for `to_addrs` back to pending, at most once each.
+    pub fn redrive_skipped_paused_for_addrs(
+        &self,
+        to_addrs: &[String],
+        limit: usize,
+    ) -> Result<usize, String> {
+        if to_addrs.is_empty() || limit == 0 {
+            return Ok(0);
+        }
+        let mut conn = self.conn();
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("begin paused redrive tx failed: {e}"))?;
+        let placeholders = vec!["LOWER(?)"; to_addrs.len()].join(",");
+        let sql = format!(
+            "SELECT id FROM mail_messages
+             WHERE wake_state = 'skipped_paused'
+               AND acked_at IS NULL
+               AND COALESCE(wake_error, '') NOT GLOB 'pause_redrive_once*'
+               AND LOWER(to_addr) IN ({placeholders})
+             ORDER BY created_at ASC
+             LIMIT ?"
+        );
+        let mut args: Vec<rusqlite::types::Value> = to_addrs
+            .iter()
+            .map(|addr| addr.to_lowercase().into())
+            .collect();
+        args.push((limit as i64).into());
+        let ids: Vec<String> = {
+            let mut stmt = tx
+                .prepare(&sql)
+                .map_err(|e| format!("prepare paused redrive failed: {e}"))?;
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(args.iter()), |r| r.get(0))
+                .map_err(|e| format!("query paused redrive failed: {e}"))?;
+            let mut ids = Vec::new();
+            for row in rows {
+                ids.push(row.map_err(|e| format!("read paused redrive id failed: {e}"))?);
+            }
+            ids
+        };
+        let mut total = 0usize;
+        for id in ids {
+            let n = tx
+                .execute(
+                    "UPDATE mail_messages
+                     SET wake_state = 'pending',
+                         wake_attempts = 0,
+                         wake_error = ?1,
+                         leased_at = NULL
+                     WHERE id = ?2 AND wake_state = 'skipped_paused' AND acked_at IS NULL",
+                    params![PAUSE_REDRIVE_MARKER, id],
+                )
+                .map_err(|e| format!("redrive paused mail failed: {e}"))?;
+            total += n;
+        }
+        tx.commit()
+            .map_err(|e| format!("commit paused redrive tx failed: {e}"))?;
+        Ok(total)
+    }
+
     pub fn sqlite_data_version(&self) -> Result<i64, String> {
         let conn = self.conn();
         conn.query_row("PRAGMA data_version", [], |r| r.get(0))
@@ -614,7 +687,11 @@ impl Db {
                 .execute(
                     "UPDATE mail_messages
                      SET wake_state = CASE WHEN wake_attempts >= ?1 THEN 'failed' ELSE 'pending' END,
-                         wake_error = ?2
+                         wake_error = CASE
+                             WHEN wake_error GLOB 'pause_redrive_once*'
+                                 THEN 'pause_redrive_once: ' || ?2
+                             ELSE ?2
+                         END
                      WHERE id = ?3 AND acked_at IS NULL",
                     params![max_attempts as i64, error, mid],
                 )
@@ -941,7 +1018,10 @@ impl Db {
                  SET wake_state = 'pending',
                      wake_mode = ?1,
                      wake_attempts = 0,
-                     wake_error = NULL,
+                     wake_error = CASE
+                         WHEN wake_error GLOB 'pause_redrive_once*' THEN wake_error
+                         ELSE NULL
+                     END,
                      acked_at = NULL
                  WHERE id = ?2",
                 params![wake_mode, mail_id],

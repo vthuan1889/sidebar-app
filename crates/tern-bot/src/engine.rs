@@ -1899,8 +1899,50 @@ impl LocalEngine {
                     .get("paused")
                     .and_then(Value::as_bool)
                     .unwrap_or(true);
-                self.db.set_bot_paused(slug, paused)?;
-                Ok(json!({ "bot": self.show_bot(slug)? }))
+                let rec = self.db.set_bot_paused(slug, paused)?;
+                let mut warnings = Vec::new();
+                if paused {
+                    let bot_home = self.paths.bot_home(&rec.slug);
+                    match self.db.list_chats(&rec.id, true) {
+                        Ok(chats) => {
+                            for chat in chats {
+                                let running = matches!(
+                                    chat.headless_state.as_deref(),
+                                    Some("running" | "handoff")
+                                ) || chat.status == "working"
+                                    || crate::headless::read_lock_info(&bot_home, &chat.id)
+                                        .is_some();
+                                if running
+                                    && let Err(err) = crate::headless::stop_headless_chat(
+                                        self, &rec.slug, &chat.id,
+                                    )
+                                {
+                                    warnings.push(format!(
+                                        "failed to stop chat {}: {err}",
+                                        chat.id
+                                    ));
+                                }
+                            }
+                        }
+                        Err(err) => warnings.push(format!("failed to list chats: {err}")),
+                    }
+                } else {
+                    let local_host = self.local_host_name();
+                    let mut addrs = vec![
+                        format!("bot:{}/{}", local_host, rec.slug),
+                        format!("bot:{}/{}", rec.host_name, rec.slug),
+                        format!("bot:local/{}", rec.slug),
+                    ];
+                    addrs.sort();
+                    addrs.dedup();
+                    if let Err(err) = self
+                        .db
+                        .redrive_skipped_paused_for_addrs(&addrs, 50)
+                    {
+                        warnings.push(format!("failed to redrive paused mail: {err}"));
+                    }
+                }
+                Ok(json!({ "bot": self.show_bot(slug)?, "warnings": warnings }))
             }
             "bots.delete" => {
                 let slug = req_str(&params, "slug")?;
@@ -2647,7 +2689,15 @@ impl LocalEngine {
                 Ok(json!({ "dispatch": dispatch }))
             }
             "workers.list" => {
-                let run_id = params.get("run_id").and_then(Value::as_str);
+                let run_id = params
+                    .get("run_id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty());
+                if let Some(rid) = run_id
+                    && self.db.get_run_detail(rid)?.is_none()
+                {
+                    return Err(format!("run_not_found: '{rid}'"));
+                }
                 let active_only = params
                     .get("active_only")
                     .and_then(Value::as_bool)

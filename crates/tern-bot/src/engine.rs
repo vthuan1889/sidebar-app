@@ -1,5 +1,7 @@
 use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
 use std::fs;
+use std::hash::{Hash, Hasher};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -1731,10 +1733,25 @@ impl LocalEngine {
                 for a in &mut automations {
                     normalize_automation_bot_ref(a, &cur);
                 }
+                automations.retain(|a| !a.is_finished_once());
                 let pending_wakes =
                     self.db
                         .list_pending_wakes(None, None, max_attempts, wake_limit)?;
+                let mut hasher = DefaultHasher::new();
+                serde_json::to_vec(&(&bots, &items, &automations))
+                    .unwrap_or_default()
+                    .hash(&mut hasher);
+                let rev = format!("{:016x}", hasher.finish());
                 let ping = self.build_ping_payload();
+                if params.get("known_rev").and_then(Value::as_str) == Some(rev.as_str()) {
+                    return Ok(json!({
+                        "ping": ping,
+                        "pending_wakes": pending_wakes,
+                        "cleared_stale_panes": cleared_stale_panes,
+                        "rev": rev,
+                        "unchanged": true,
+                    }));
+                }
                 Ok(json!({
                     "ping": ping,
                     "bots": bots,
@@ -1742,6 +1759,7 @@ impl LocalEngine {
                     "automations": automations,
                     "pending_wakes": pending_wakes,
                     "cleared_stale_panes": cleared_stale_panes,
+                    "rev": rev,
                 }))
             }
             "bots.list" => Ok(json!({ "bots": self.list_bots()? })),

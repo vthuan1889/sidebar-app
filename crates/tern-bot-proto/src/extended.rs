@@ -572,6 +572,15 @@ pub struct AutomationSummary {
     pub last_orch_run_id: Option<String>,
 }
 
+impl AutomationSummary {
+    pub fn is_finished_once(&self) -> bool {
+        self.trigger_kind == "once"
+            && !self.enabled
+            && self.last_run_at.is_some()
+            && !matches!(self.last_status.as_deref(), Some("running" | "failed"))
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct AutomationRunSummary {
     pub id: String,

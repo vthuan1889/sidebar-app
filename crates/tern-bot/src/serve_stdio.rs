@@ -66,7 +66,6 @@ pub fn run_serve_stdio(engine: &LocalEngine) -> Result<(), String> {
                             .map(|v| v != 0)
                             .unwrap_or(false)
                         };
-                        last_dv = dv;
                         let throttle = if has_immediate {
                             Duration::from_millis(200)
                         } else {
@@ -77,6 +76,9 @@ pub fn run_serve_stdio(engine: &LocalEngine) -> Result<(), String> {
                                 break;
                             }
                             last_emit = Some(Instant::now());
+                            last_dv = dv;
+                        } else if !has_pending {
+                            last_dv = dv;
                         }
                     }
                     for _ in 0..2 {

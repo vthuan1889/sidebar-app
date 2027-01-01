@@ -55,6 +55,7 @@ pub struct RemoteHostCache {
     pub pending_wakes: Vec<MailMessageSummary>,
     pub last_error: Option<String>,
     pub synced_at: i64,
+    pub rev: Option<String>,
 }
 
 pub const MAX_WAKE_HOPS: u32 = 4;
@@ -225,6 +226,7 @@ impl Hub {
                         pending_wakes: Vec::new(),
                         last_error: None,
                         synced_at: 0,
+                        rev: None,
                     },
                 );
             }
@@ -2720,6 +2722,7 @@ impl Hub {
             entry.items.clear();
             entry.automations.clear();
             entry.pending_wakes.clear();
+            entry.rev = None;
         }
     }
 
@@ -2949,6 +2952,7 @@ impl Hub {
                 a.bot_ref = format!("{local_name}/{slug}");
             }
         }
+        automations.retain(|a| !a.is_finished_once());
 
         let db_remotes: HashMap<String, crate::db::bots::RemoteHostRecord> = self
             .engine
@@ -3610,21 +3614,69 @@ impl Hub {
             None
         };
 
+        let known_rev: Option<String> = {
+            let cache = self.remote_cache.read().unwrap();
+            cache.get(&hkey).and_then(|c| c.rev.clone())
+        };
+        let fetch_full_bundle = || {
+            self.route_rpc_with_options(
+                &canonical,
+                "host.sync_bundle",
+                json!({
+                    "reconcile_live_panes": &reconcile_live_panes,
+                    "grace_ms": 10_000,
+                    "max_wake_attempts": MAX_WAKE_ATTEMPTS,
+                    "wake_limit": 50,
+                }),
+                allow_relay_pane_fallback,
+            )
+        };
         let bundle_res = self.route_rpc_with_options(
             &canonical,
             "host.sync_bundle",
             json!({
-                "reconcile_live_panes": reconcile_live_panes,
+                "reconcile_live_panes": &reconcile_live_panes,
                 "grace_ms": 10_000,
                 "max_wake_attempts": MAX_WAKE_ATTEMPTS,
                 "wake_limit": 50,
+                "known_rev": &known_rev,
             }),
             allow_relay_pane_fallback,
         );
+        let mut keep_cached_data = false;
+        let mut bundle_rev: Option<String> = None;
         let (ping_val, bundle_data) = match bundle_res {
             Ok(bv) if bv.get("ping").is_some() && bv.get("bots").is_some() => {
                 let pv = bv.get("ping").cloned().unwrap_or_else(|| json!({}));
+                bundle_rev = bv.get("rev").and_then(Value::as_str).map(ToString::to_string);
                 (pv, Some(bv))
+            }
+            Ok(bv)
+                if bv.get("ping").is_some()
+                    && bv.get("unchanged").and_then(Value::as_bool) == Some(true) =>
+            {
+                let pv = bv.get("ping").cloned().unwrap_or_else(|| json!({}));
+                let reply_rev = bv.get("rev").and_then(Value::as_str).map(ToString::to_string);
+                if reply_rev.is_some() && reply_rev.as_deref() == known_rev.as_deref() {
+                    keep_cached_data = true;
+                    bundle_rev = reply_rev;
+                    (pv, Some(bv))
+                } else {
+                    let full = match fetch_full_bundle() {
+                        Ok(v) => v,
+                        Err(err) => {
+                            mark_err(&err);
+                            return Err(err);
+                        }
+                    };
+                    if full.get("ping").is_some() && full.get("bots").is_some() {
+                        let pv = full.get("ping").cloned().unwrap_or_else(|| json!({}));
+                        bundle_rev = full.get("rev").and_then(Value::as_str).map(ToString::to_string);
+                        (pv, Some(full))
+                    } else {
+                        (pv, None)
+                    }
+                }
             }
             Ok(_) => {
                 let pv = match self.route_rpc_with_options(
@@ -3822,28 +3874,13 @@ impl Hub {
             }
         }
 
-        let (mut bots, mut items, mut automations, pending_wakes) = if let Some(bv) = bundle_data {
-            let bots: Vec<BotSummary> = bv
-                .get("bots")
-                .cloned()
-                .and_then(|v| serde_json::from_value(v).ok())
-                .unwrap_or_default();
-            let items: Vec<WorkItemSummary> = bv
-                .get("items")
-                .cloned()
-                .and_then(|v| serde_json::from_value(v).ok())
-                .unwrap_or_default();
-            let automations: Vec<AutomationSummary> = bv
-                .get("automations")
-                .cloned()
-                .and_then(|v| serde_json::from_value(v).ok())
-                .unwrap_or_default();
-            let pending_wakes: Vec<MailMessageSummary> = bv
-                .get("pending_wakes")
-                .cloned()
-                .and_then(|v| serde_json::from_value(v).ok())
-                .unwrap_or_default();
-            (bots, items, automations, pending_wakes)
+        let (mut bots, mut items, mut automations, mut pending_wakes) = if let Some(bv) = bundle_data {
+            let (bots, items, automations, pending_wakes) = parse_remote_bundle_lists(&bv);
+            if keep_cached_data {
+                (Vec::new(), Vec::new(), Vec::new(), pending_wakes)
+            } else {
+                (bots, items, automations, pending_wakes)
+            }
         } else {
             let bots_val = match self.route_rpc_with_options(
                 &canonical,
@@ -3881,7 +3918,7 @@ impl Hub {
                 .and_then(|v| serde_json::from_value(v).ok())
                 .unwrap_or_default();
 
-            let automations: Vec<AutomationSummary> = self
+            let mut automations: Vec<AutomationSummary> = self
                 .route_rpc_with_options(
                     &canonical,
                     "auto.list",
@@ -3892,6 +3929,7 @@ impl Hub {
                 .and_then(|v| v.get("automations").cloned())
                 .and_then(|v| serde_json::from_value(v).ok())
                 .unwrap_or_default();
+            automations.retain(|a| !a.is_finished_once());
             let pending_wakes: Vec<MailMessageSummary> = if ping_pending_wakes > 0 {
                 self.route_rpc_with_options(
                     &canonical,
@@ -3909,32 +3947,44 @@ impl Hub {
             (bots, items, automations, pending_wakes)
         };
 
-        for b in &mut bots {
-            b.host_name = canonical.clone();
-            b.working_dirs =
-                crate::paths::prune_working_dirs_lexical(&b.working_dirs, b.home_dir.as_deref());
-        }
-        for it in &mut items {
-            it.host_name = canonical.clone();
-            if let Some((_, slug)) = it.bot_ref.split_once('/') {
-                it.bot_ref = format!("{canonical}/{slug}");
-            }
-        }
-        for a in &mut automations {
-            if let Some((_, slug)) = a.bot_ref.split_once('/') {
-                a.bot_ref = format!("{canonical}/{slug}");
-            }
-        }
-        let has_remote_wakes = !pending_wakes.is_empty() || ping_pending_wakes > 0;
+        normalize_remote_sync_lists(&canonical, &mut bots, &mut items, &mut automations);
+        let mut has_remote_wakes = !pending_wakes.is_empty() || ping_pending_wakes > 0;
 
-        {
+        loop {
             let mut cache = self.remote_cache.write().unwrap();
             let entry = cache
-                .entry(hkey)
+                .entry(hkey.clone())
                 .or_insert_with(|| RemoteHostCache {
                     host_name: canonical.clone(),
                     ..Default::default()
                 });
+            if keep_cached_data && entry.rev.as_deref() != known_rev.as_deref() {
+                drop(cache);
+                // Cache changed while the bundle RPC was in flight; refetch full once.
+                let full = match fetch_full_bundle() {
+                    Ok(v) => v,
+                    Err(err) => {
+                        mark_err(&err);
+                        return Err(err);
+                    }
+                };
+                if full.get("ping").is_some() && full.get("bots").is_some() {
+                    let (b, it, a, pw) = parse_remote_bundle_lists(&full);
+                    bots = b;
+                    items = it;
+                    automations = a;
+                    pending_wakes = pw;
+                    normalize_remote_sync_lists(&canonical, &mut bots, &mut items, &mut automations);
+                    has_remote_wakes = !pending_wakes.is_empty() || ping_pending_wakes > 0;
+                    bundle_rev = full.get("rev").and_then(Value::as_str).map(ToString::to_string);
+                } else {
+                    let err = "invalid_sync_bundle_reply: full refetch missing bots".to_string();
+                    mark_err(&err);
+                    return Err(err);
+                }
+                keep_cached_data = false;
+                continue;
+            }
             entry.host_name = canonical.clone();
             entry.online = true;
             entry.daemon_version = version;
@@ -3943,12 +3993,16 @@ impl Hub {
                 entry.has_tern = has_tern;
             }
             entry.plugin_linked = plugin_linked;
-            entry.bots = bots;
-            entry.items = items;
-            entry.automations = automations;
-            entry.pending_wakes = pending_wakes;
+            if !keep_cached_data {
+                entry.bots = std::mem::take(&mut bots);
+                entry.items = std::mem::take(&mut items);
+                entry.automations = std::mem::take(&mut automations);
+            }
+            entry.pending_wakes = std::mem::take(&mut pending_wakes);
+            entry.rev = bundle_rev;
             entry.last_error = None;
             entry.synced_at = now_unix_ms();
+            break;
         }
         if has_remote_wakes {
             self.dirty_wake_targets
@@ -7677,10 +7731,69 @@ fn is_pane_waiting(p: &FleetPane) -> bool {
 fn snapshot_fingerprint(snap: &BotsSnapshot) -> u64 {
     let mut normalized = snap.clone();
     normalized.generated_at = 0;
+    for h in &mut normalized.hosts {
+        h.rtt_ms = None;
+    }
     let bytes = serde_json::to_vec(&normalized).unwrap_or_default();
     let mut hasher = DefaultHasher::new();
     bytes.hash(&mut hasher);
     hasher.finish()
+}
+
+fn parse_remote_bundle_lists(
+    bv: &Value,
+) -> (
+    Vec<BotSummary>,
+    Vec<WorkItemSummary>,
+    Vec<AutomationSummary>,
+    Vec<MailMessageSummary>,
+) {
+    let bots: Vec<BotSummary> = bv
+        .get("bots")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    let items: Vec<WorkItemSummary> = bv
+        .get("items")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    let mut automations: Vec<AutomationSummary> = bv
+        .get("automations")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    automations.retain(|a| !a.is_finished_once());
+    let pending_wakes: Vec<MailMessageSummary> = bv
+        .get("pending_wakes")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    (bots, items, automations, pending_wakes)
+}
+
+fn normalize_remote_sync_lists(
+    canonical: &str,
+    bots: &mut [BotSummary],
+    items: &mut [WorkItemSummary],
+    automations: &mut [AutomationSummary],
+) {
+    for b in bots {
+        b.host_name = canonical.to_string();
+        b.working_dirs =
+            crate::paths::prune_working_dirs_lexical(&b.working_dirs, b.home_dir.as_deref());
+    }
+    for it in items {
+        it.host_name = canonical.to_string();
+        if let Some((_, slug)) = it.bot_ref.split_once('/') {
+            it.bot_ref = format!("{canonical}/{slug}");
+        }
+    }
+    for a in automations {
+        if let Some((_, slug)) = a.bot_ref.split_once('/') {
+            a.bot_ref = format!("{canonical}/{slug}");
+        }
+    }
 }
 
 fn normalize_routed_host_value(method: &str, canonical_host: &str, val: &mut Value) {

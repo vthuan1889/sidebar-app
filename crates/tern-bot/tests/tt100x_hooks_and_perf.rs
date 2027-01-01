@@ -3908,3 +3908,372 @@ fn hub_mail_wake_resolution_protects_against_legacy_cli_downgrade() {
     drop(hub);
     let _ = std::fs::remove_dir_all(&paths.root);
 }
+
+#[test]
+fn sync_bundle_unchanged_reuses_cache_and_refetches_on_change_disable_or_race() {
+    type Hook = Arc<dyn Fn(&str, &serde_json::Value) + Send + Sync>;
+    struct ForwardHost {
+        eng: Arc<LocalEngine>,
+        methods: Arc<Mutex<Vec<String>>>,
+        sync_params: Arc<Mutex<Vec<serde_json::Value>>>,
+        hook: Arc<Mutex<Option<Hook>>>,
+    }
+    impl HostTransport for ForwardHost {
+        fn transport_kind(&self) -> tern_bot_proto::HostTransportKind {
+            tern_bot_proto::HostTransportKind::Ssh
+        }
+        fn is_online(&self) -> bool {
+            true
+        }
+        fn call(
+            &self,
+            method: &str,
+            params: serde_json::Value,
+            _t: Duration,
+        ) -> Result<serde_json::Value, String> {
+            self.methods.lock().unwrap().push(method.to_string());
+            if method == "host.sync_bundle" {
+                self.sync_params.lock().unwrap().push(params.clone());
+            }
+            if let Some(hook) = self.hook.lock().unwrap().clone() {
+                hook(method, &params);
+            }
+            let r = self.eng.handle_rpc(RpcRequest {
+                id: "rt".into(),
+                method: method.into(),
+                params,
+            });
+            if r.ok {
+                Ok(r.result.unwrap_or(serde_json::Value::Null))
+            } else {
+                let e = r.error.unwrap();
+                Err(format!("{}: {}", e.code, e.message))
+            }
+        }
+    }
+
+    let local_paths = temp_paths("sync_rev_local");
+    let remote_paths = temp_paths("sync_rev_remote");
+    let remote_eng = Arc::new(LocalEngine::open(remote_paths.clone()).unwrap());
+    remote_eng.set_local_host_name("TTKK1");
+    create_bot(&remote_eng, "TTKK1", "studio", "Studio", BotRole::WorkerBot);
+
+    let local_eng = Arc::new(LocalEngine::open(local_paths.clone()).unwrap());
+    local_eng.set_local_host_name("TT-PC-2");
+    local_eng
+        .db
+        .upsert_remote_host(
+            "TTKK1",
+            Some("mock"),
+            Some(5),
+            tern_bot_proto::HostTransportKind::Ssh,
+            "connected",
+        )
+        .unwrap();
+    local_eng.db.set_remote_host_enabled("TTKK1", true).unwrap();
+    let hub = Arc::new(Hub::new(Arc::clone(&local_eng)));
+    hub.apply_fleet_snapshot(FleetSnapshot {
+        hosts: vec![
+            FleetHost {
+                id: 1,
+                name: "TT-PC-2".into(),
+                kind: "local".into(),
+                state: "connected".into(),
+                ..Default::default()
+            },
+            FleetHost {
+                id: 5,
+                name: "TTKK1".into(),
+                kind: "remote".into(),
+                address: Some("mock".into()),
+                state: "connected".into(),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    });
+
+    let methods = Arc::new(Mutex::new(Vec::new()));
+    let sync_params = Arc::new(Mutex::new(Vec::new()));
+    let hook_slot: Arc<Mutex<Option<Hook>>> = Arc::new(Mutex::new(None));
+    let transport: Arc<dyn HostTransport> = Arc::new(ForwardHost {
+        eng: Arc::clone(&remote_eng),
+        methods: Arc::clone(&methods),
+        sync_params: Arc::clone(&sync_params),
+        hook: Arc::clone(&hook_slot),
+    });
+    hub.register_transport("TTKK1", Arc::clone(&transport));
+
+    hub.sync_remote_host("TTKK1").unwrap();
+    assert_eq!(sync_params.lock().unwrap().len(), 1);
+    assert!(sync_params.lock().unwrap()[0].get("known_rev").unwrap().is_null());
+    let snap = hub.build_bots_snapshot();
+    assert!(snap.bots.iter().any(|b| b.slug == "studio" && b.host_name == "TTKK1"));
+
+    remote_eng
+        .db
+        .send_mail(tern_bot::db::mail::NewMailInput {
+            from_addr: "owner".into(),
+            from_chat_id: None,
+            to_addr: "owner".into(),
+            to_chat_id: None,
+            run_id: None,
+            dispatch_id: None,
+            item_id: None,
+            msg_type: "note".into(),
+            subject: "".into(),
+            body: "pending wake".into(),
+            payload_json: None,
+            reply_to_id: None,
+            thread_key: Some("home".into()),
+            wake_state: Some("pending".into()),
+            wake_mode: Some("auto".into()),
+            urgency: tern_bot_proto::MailUrgency::Normal,
+        })
+        .unwrap();
+    hub.sync_remote_host("TTKK1").unwrap();
+    assert_eq!(sync_params.lock().unwrap().len(), 2);
+    let rev1 = sync_params.lock().unwrap()[1]
+        .get("known_rev")
+        .and_then(serde_json::Value::as_str)
+        .expect("second sync must send known_rev")
+        .to_string();
+    let snap = hub.build_bots_snapshot();
+    assert!(
+        snap.bots.iter().any(|b| b.slug == "studio"),
+        "unchanged reply must keep cached bots"
+    );
+    let flush_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < flush_deadline
+        && !methods
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|m| m == "mail.pending_wakes")
+    {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        methods
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|m| m == "mail.pending_wakes"),
+        "pending_wakes from unchanged reply must reach flush_pending_wakes"
+    );
+
+    create_bot(&remote_eng, "TTKK1", "render", "Render", BotRole::WorkerBot);
+    hub.sync_remote_host("TTKK1").unwrap();
+    assert_eq!(sync_params.lock().unwrap().len(), 3);
+    assert_eq!(
+        sync_params.lock().unwrap()[2]["known_rev"].as_str(),
+        Some(rev1.as_str())
+    );
+    let snap = hub.build_bots_snapshot();
+    assert!(
+        snap.bots.iter().any(|b| b.slug == "render"),
+        "changed payload must replace cache"
+    );
+
+    hub.set_host_enabled("TTKK1", false).unwrap();
+    assert!(hub.build_bots_snapshot().bots.is_empty());
+    hub.engine.db.set_remote_host_enabled("TTKK1", true).unwrap();
+    hub.register_transport("TTKK1", Arc::clone(&transport));
+    hub.sync_remote_host("TTKK1").unwrap();
+    assert_eq!(sync_params.lock().unwrap().len(), 4);
+    assert!(sync_params.lock().unwrap()[3].get("known_rev").unwrap().is_null());
+    let snap = hub.build_bots_snapshot();
+    assert_eq!(snap.bots.len(), 2);
+
+    let hub_weak = Arc::downgrade(&hub);
+    let fired = Arc::new(Mutex::new(false));
+    let fired_bg = Arc::clone(&fired);
+    *hook_slot.lock().unwrap() = Some(Arc::new(move |method, params| {
+        if method == "host.sync_bundle"
+            && params
+                .get("known_rev")
+                .and_then(serde_json::Value::as_str)
+                .is_some()
+            && !*fired_bg.lock().unwrap()
+        {
+            *fired_bg.lock().unwrap() = true;
+            if let Some(h) = hub_weak.upgrade() {
+                h.clear_remote_cache_disabled("TTKK1");
+            }
+        }
+    }));
+    let before = sync_params.lock().unwrap().len();
+    hub.sync_remote_host("TTKK1").unwrap();
+    let after = sync_params.lock().unwrap().len();
+    assert_eq!(after, before + 2, "race must trigger one full refetch");
+    assert!(
+        sync_params.lock().unwrap()[after - 1]
+            .get("known_rev")
+            .and_then(serde_json::Value::as_str)
+            .is_none(),
+        "full refetch must not send known_rev"
+    );
+    let snap = hub.build_bots_snapshot();
+    assert_eq!(snap.bots.len(), 2, "full refetch must restore cached bots");
+    assert!(snap.hosts.iter().any(|h| h.host_name == "TTKK1" && h.online));
+    *hook_slot.lock().unwrap() = None;
+
+    drop(hub);
+    let _ = std::fs::remove_dir_all(&local_paths.root);
+    let _ = std::fs::remove_dir_all(&remote_paths.root);
+}
+
+#[test]
+fn rtt_only_change_does_not_rebroadcast_snapshot() {
+    let paths = temp_paths("rtt_dedup");
+    let eng = Arc::new(LocalEngine::open(paths.clone()).unwrap());
+    eng.set_local_host_name("TT-PC-2");
+    let hub = Arc::new(Hub::new(Arc::clone(&eng)));
+    let rx = hub.add_observer_subscriber();
+    let fleet = |rtt: f64| FleetSnapshot {
+        hosts: vec![
+            FleetHost {
+                id: 1,
+                name: "TT-PC-2".into(),
+                kind: "local".into(),
+                state: "connected".into(),
+                ..Default::default()
+            },
+            FleetHost {
+                id: 2,
+                name: "vpsmain".into(),
+                kind: "remote".into(),
+                address: Some("root@vpsmain".into()),
+                state: "connected".into(),
+                rtt_ms: Some(rtt),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    hub.apply_fleet_snapshot(fleet(10.0));
+    match rx.recv_timeout(Duration::from_secs(1)).expect("initial snapshot") {
+        HubToBridge::BotsSnapshot { snapshot } => {
+            assert_eq!(snapshot.hosts[1].rtt_ms, Some(10.0));
+        }
+        other => panic!("expected BotsSnapshot, got {other:?}"),
+    }
+
+    hub.apply_fleet_snapshot(fleet(25.0));
+    assert!(
+        rx.recv_timeout(Duration::from_millis(200)).is_err(),
+        "rtt-only change must not rebroadcast"
+    );
+
+    create_bot(&eng, "TT-PC-2", "orch", "Orch", BotRole::Orchestrator);
+    hub.broadcast_snapshot();
+    match rx.recv_timeout(Duration::from_secs(1)).expect("real change snapshot") {
+        HubToBridge::BotsSnapshot { snapshot } => {
+            assert_eq!(
+                snapshot.hosts[1].rtt_ms,
+                Some(25.0),
+                "rtt must still be sent in payload"
+            );
+            assert!(snapshot.bots.iter().any(|b| b.slug == "orch"));
+        }
+        other => panic!("expected BotsSnapshot, got {other:?}"),
+    }
+
+    drop(hub);
+    let _ = std::fs::remove_dir_all(&paths.root);
+}
+
+#[test]
+fn serve_stdio_wake_pending_is_reannounced_after_throttle() {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+
+    let paths = temp_paths("stdio_wake_throttle");
+    paths.ensure_base_dirs().unwrap();
+    {
+        let eng = LocalEngine::open(paths.clone()).unwrap();
+        eng.set_local_host_name("TTKK1");
+        create_bot(&eng, "TTKK1", "studio", "Studio", BotRole::WorkerBot);
+    }
+
+    let bin = env!("CARGO_BIN_EXE_tern-bot");
+    let mut cmd = Command::new(bin);
+    cmd.arg("--data-dir")
+        .arg(&paths.root)
+        .arg("serve-stdio")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = cmd.spawn().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            let _ = tx.send(line);
+        }
+    });
+
+    let writer = LocalEngine::open(paths.clone()).unwrap();
+    writer.set_local_host_name("TTKK1");
+    let send = |body: &str| {
+        writer
+            .db
+            .send_mail(tern_bot::db::mail::NewMailInput {
+                from_addr: "owner".into(),
+                from_chat_id: None,
+                to_addr: "bot:TTKK1/studio".into(),
+                to_chat_id: None,
+                run_id: None,
+                dispatch_id: None,
+                item_id: None,
+                msg_type: "note".into(),
+                subject: "".into(),
+                body: body.into(),
+                payload_json: None,
+                reply_to_id: None,
+                thread_key: Some("home".into()),
+                wake_state: Some("pending".into()),
+                wake_mode: Some("auto".into()),
+                urgency: tern_bot_proto::MailUrgency::Normal,
+            })
+            .unwrap();
+    };
+    let wait_wake = |timeout: Duration| -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            match rx.recv_timeout(remaining) {
+                Ok(line) => {
+                    if line.contains(r#""event":"wake_pending""#) {
+                        return true;
+                    }
+                }
+                Err(_) => return false,
+            }
+        }
+    };
+
+    send("first wake");
+    assert!(wait_wake(Duration::from_secs(3)), "first wake_pending not announced");
+    std::thread::sleep(Duration::from_millis(100));
+    send("second wake");
+    let t0 = Instant::now();
+    assert!(
+        wait_wake(Duration::from_millis(1300)),
+        "second wake_pending must be announced within 1.3s of commit"
+    );
+    assert!(
+        t0.elapsed() < Duration::from_millis(1300),
+        "second wake took {:?}",
+        t0.elapsed()
+    );
+
+    drop(child.stdin.take());
+    let _ = child.kill();
+    let _ = child.wait();
+    drop(writer);
+    let _ = std::fs::remove_dir_all(&paths.root);
+}

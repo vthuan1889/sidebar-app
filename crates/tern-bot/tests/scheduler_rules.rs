@@ -298,3 +298,83 @@ fn run_history_keeps_newest_hundred_finished_runs_and_every_running_one() {
     kept.sort();
     assert_eq!(kept, (10..110).collect::<Vec<_>>());
 }
+
+#[test]
+fn finished_once_automations_are_hidden_from_bundle_and_snapshot() {
+    let fx = Fixture::new("once_visibility");
+    let make = |name: &str, run_status: &str, disable: bool| -> AutomationSummary {
+        let res = fx.hub.engine.handle_rpc(RpcRequest {
+            id: name.into(),
+            method: "auto.create".into(),
+            params: json!({
+                "slug": "keeper",
+                "name": name,
+                "trigger_kind": "once",
+                "trigger_spec": { "in": "10s" },
+                "prompt": "Do it",
+            }),
+        });
+        assert!(res.ok, "{:?}", res.error);
+        let auto: AutomationSummary =
+            serde_json::from_value(res.result.unwrap()["automation"].clone()).unwrap();
+        fx.hub
+            .engine
+            .db
+            .insert_automation_run(&auto.id, run_status, None, None)
+            .unwrap();
+        fx.hub
+            .engine
+            .db
+            .mark_automation_ran(&auto.id, None, disable)
+            .unwrap();
+        auto
+    };
+    let finished = make("finished-once", "succeeded", true);
+    let failed = make("failed-once", "failed", true);
+    let running = make("running-once", "running", true);
+    let enabled = make("enabled-once", "succeeded", false);
+
+    let bundle = fx.hub.engine.handle_rpc(RpcRequest {
+        id: "sb".into(),
+        method: "host.sync_bundle".into(),
+        params: json!({}),
+    });
+    assert!(bundle.ok, "{:?}", bundle.error);
+    let bundle_ids: Vec<String> = bundle.result.unwrap()["automations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["id"].as_str().unwrap().to_string())
+        .collect();
+    assert!(!bundle_ids.contains(&finished.id));
+    for auto in [&failed, &running, &enabled] {
+        assert!(bundle_ids.contains(&auto.id), "missing {} in bundle", auto.name);
+    }
+
+    let snap_ids: Vec<String> = fx
+        .hub
+        .build_bots_snapshot()
+        .automations
+        .into_iter()
+        .map(|a| a.id)
+        .collect();
+    assert!(!snap_ids.contains(&finished.id));
+    for auto in [&failed, &running, &enabled] {
+        assert!(snap_ids.contains(&auto.id), "missing {} in snapshot", auto.name);
+    }
+
+    let list = fx.hub.engine.handle_rpc(RpcRequest {
+        id: "al".into(),
+        method: "auto.list".into(),
+        params: json!({}),
+    });
+    let list_ids: Vec<String> = list.result.unwrap()["automations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["id"].as_str().unwrap().to_string())
+        .collect();
+    for auto in [&finished, &failed, &running, &enabled] {
+        assert!(list_ids.contains(&auto.id), "auto.list must keep {}", auto.name);
+    }
+}

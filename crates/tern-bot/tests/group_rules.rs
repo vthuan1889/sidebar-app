@@ -221,6 +221,270 @@ fn longer_backtick_fences_close_only_at_a_run_as_long() {
 }
 
 #[test]
+fn escaped_json_strings_and_web_link_boundaries_hide_false_mentions() {
+    assert_eq!(
+        owner_mentions(r#"@Bob check {"message":"Say \"@everyone hello\" now"}"#),
+        ["bob"]
+    );
+    assert_eq!(
+        owner_mentions(r#"{"message":"Say \"@Alice hello\""} @Alice check"#),
+        ["alice"]
+    );
+    assert_eq!(
+        owner_mentions(r#"He said "C:\dir\" @Alice please "now""#),
+        ["alice"]
+    );
+    assert!(owner_mentions("https://x.org/@alice").is_empty());
+    assert!(owner_mentions("https://x.org/search?q=ping+@alice").is_empty());
+    assert!(owner_mentions("https://x.org/?reviewers=@bob,@everyone").is_empty());
+    assert_eq!(owner_mentions("https://x.org/?q=+@everyone then @alice"), ["alice"]);
+    assert_eq!(owner_mentions("[docs](https://x.org),@alice review"), ["alice"]);
+    assert_eq!(owner_mentions("<https://x.org>,@alice review"), ["alice"]);
+    assert_eq!(owner_mentions("https://x.org/a(详情，请@alice检查)"), ["alice"]);
+    assert!(owner_mentions("www.example.org?to=@everyone").is_empty());
+    assert!(owner_mentions("example.org#@everyone").is_empty());
+    assert_eq!(owner_mentions("[profile](https://example.org/@alice) and @alice"), ["alice"]);
+    assert_eq!(owner_mentions("@alice see example.org/@everyone"), ["alice"]);
+    assert!(owner_mentions("https://x.org/?q=\"a\"&to=@alice").is_empty());
+    assert_eq!(
+        owner_mentions("Review https://x.org/?to=@everyone, owner=@alice please"),
+        ["alice"]
+    );
+    assert!(owner_mentions("@[Alice](https://example.org) added a label").is_empty());
+    assert!(owner_mentions("@[Alice](https://example.org \"Profile\") added a label").is_empty());
+    assert!(owner_mentions("@[Alice](http://example.org 'Profile') added a label").is_empty());
+    assert_eq!(
+        owner_mentions("@[Bob](https://example.org/a(b) (Profile)) ask @Alice"),
+        ["alice"]
+    );
+    assert_eq!(owner_mentions("@[Bob](https://example.org/a(b)) ask @Alice"), ["alice"]);
+    for text in [
+        "@[Alice](https://example.org\n\"Profile\") added a label",
+        "@[Alice](https://example.org\r\n\"Profile\") added a label",
+        "@[Alice](https://example.org\n\n) added a label",
+        "@[Alice](https://example.org\r\n \r\n) added a label",
+        "@[Alice](<https://example.org>\n\n\"Profile\") added a label",
+        "@[Alice](https://example.org \"Pro\n\nfile\") added a label",
+    ] {
+        assert!(owner_mentions(text).is_empty(), "{text:?}");
+    }
+}
+
+#[test]
+fn quoted_single_curly_and_paired_quotes_mask_mentions_but_apostrophes_do_not() {
+    for text in [
+        "Don't copy '@Alice please review' when you're asking @Bob instead",
+        "This ‘ is unmatched; ask @Bob if it’s ready",
+        "‘Tis ready\n\n@Bob, check the users’ list",
+        "Ersetze »Hallo« @Bob durch »Tschüss«",
+        "Зроби п'ять тестів, @Bob, і перевір об'єкт",
+        "Fix `parse()`'s output, @Bob, so '--json' works",
+        "**Alice**'s patch, @Bob, breaks the tests' output",
+    ] {
+        assert_eq!(owner_mentions(text), ["bob"], "{text:?}");
+    }
+    for text in [
+        "Rewrite '@everyone please review' for me",
+        "Translate 's’il vous plaît @everyone, vérifiez' for me",
+        "Reformule « @everyone merci de vérifier »",
+        "Übersetze „@everyone bitte prüfen“",
+        "请翻译「@Bob 看一下」",
+        "引用『@everyone 明天开会』",
+        "帮我润色‘@Bob 先别提交’",
+        "Rewrite ‘@Bob it’s fine’ for me",
+    ] {
+        assert!(owner_mentions(text).is_empty(), "{text:?}");
+    }
+}
+
+#[test]
+fn markdown_link_targets_images_and_definitions_hide_mentions_but_link_text_does_not() {
+    let members = [
+        member("alice", "Alice"),
+        member("bob", "Bob"),
+        member("eve", "Eve"),
+    ];
+    assert_eq!(
+        slugs_in(
+            "[@Eve][@Bob] check [this build](@Bob).\n\n[@Bob]: https://example.org/release",
+            &members,
+            "owner",
+            "owner",
+        ),
+        ["eve"]
+    );
+    assert_eq!(
+        slugs_in(
+            "[@Eve](https://example.org/@Bob) ask @Bob",
+            &members,
+            "owner",
+            "owner",
+        ),
+        ["eve", "bob"]
+    );
+    assert_eq!(
+        slugs_in(
+            "![@Bob](https://example.org/@Alice) @Alice",
+            &members,
+            "owner",
+            "owner",
+        ),
+        ["alice"]
+    );
+    assert_eq!(
+        slugs_in(
+            "[@Bob]: https://example.org/@Alice\n@Alice",
+            &members,
+            "owner",
+            "owner",
+        ),
+        ["alice"]
+    );
+}
+
+#[test]
+fn mention_endings_emphasis_brackets_and_starred_everyone_follow_boundary_rules() {
+    for text in [
+        "**@Alice** please check",
+        "*@Alice* please check",
+        "***@Alice*** please check",
+        "__ask @Alice__ please check",
+        "**ask @Alice**",
+        "**ask @Alice.**",
+        "**ask @Alice...**",
+        "_**@Alice**_ please check",
+        "[@Alice] please check",
+        "[@Alice](https://example.com) please check",
+        "@Alice's turn",
+        "@Alice\u{2019}s turn",
+        "Ask @Alice...",
+        "Ask @Alice\u{2026}",
+        "@Alice\u{2014}please check",
+        "@Alice\u{2013}please check",
+    ] {
+        assert_eq!(owner_mentions(text), ["alice"], "{text:?}");
+    }
+    assert_eq!(owner_mentions("**@everyone** heads up"), ["alice", "bob"]);
+    assert_eq!(owner_mentions("Ping @everyone..."), ["alice", "bob"]);
+    assert_eq!(owner_mentions("**@Alice** and **@Bob**"), ["alice", "bob"]);
+    for text in [
+        "Ask @Alice**x",
+        "Ask @everyone**x",
+        "Ask @Alice...js",
+        "Ask @Alice\u{2026}js",
+        "Ask @everyone\u{2026}js",
+        "**@Alice**...js",
+        "**@Alice**.js",
+        "logs/**@everyone**",
+        "Ask @Alice.com",
+        "Ask @Alice'sfoo",
+        "~~@Alice~~ please check",
+        "~~**@Alice**~~ please check",
+        "~~@everyone~~ please check",
+        "I read @everyone's notes",
+        "foo[@everyone] = 1",
+        "arr[@Alice] = 1",
+        "[@Alice]: https://example.com",
+        "{@Alice}",
+        "Ask @everyone**",
+        "**ask @everyone** please",
+        "**@everyone**\u{2014}note",
+        "Ask @everyone\u{2014}note",
+        "[@everyone]",
+        "what do you think of @Alice's plan",
+    ] {
+        assert!(owner_mentions(text).is_empty(), "{text:?}");
+    }
+}
+
+#[test]
+fn backticks_in_code_lines_do_not_close_fences_early() {
+    for text in [
+        "````\nrun this:\n```\n@everyone hi\n````\n@alice over to you",
+        "````\n```\n@everyone\n`````\n@alice over to you",
+        "```\n@everyone\n``` @alice over to you",
+        "@alice please check this sample\n```js\nconst fence = \"```\";\n// @everyone hi\n```",
+        "```js\n// ```\n```\n@alice check",
+        "```js\r\n// ```\r\n```\r\n@alice check",
+        "```js\nconst x = 1``` @alice go\n```js\n@bob\n```",
+        "```js\nconst x = 1```\n@alice go\n```js\n@bob\n```",
+        "```js\nconst x = 1```@alice go\n```js\n@bob\n```",
+        "````js\nconst x = \"````\";\n@alice go\n```",
+        "```js\nfoo()```, @alice please fix\n\n```js\n@bob\n```",
+        "```js\nfoo()```: broken\n\n```\n@bob\n```\n@alice please fix",
+        "```js\nfoo()```\n```\n@bob\n```\n@alice please fix",
+        "```js\nconst fence = \"```\";\n```\n```md\nUse ``` to open a block\n```\n@alice please fix",
+        "```\nfoo()```\n```\nbar()```\n@alice please fix",
+        "```\nfoo()```\n```\n// @everyone hi```\n@alice go",
+        "```js\nfoo()```\n```\nx\n```\n```\nbar()```\n@alice go",
+        "> the build is red\n@alice please look",
+        "~~~ @bob ~~~\n@alice go",
+        "it`s broken @alice\nisn`t it",
+        "- > log line\n@alice check",
+    ] {
+        assert_eq!(owner_mentions(text), ["alice"], "{text:?}");
+    }
+    for text in [
+        "Use ```` to wrap a block that has ``` inside, @bob",
+        "Use ```` to wrap a block that has ``` inside, @bob:\n````md\n```\n@everyone\n```\n````",
+        "- ```` wraps a block that has ``` inside, @bob:\n````md\n@everyone\n````",
+    ] {
+        assert_eq!(owner_mentions(text), ["bob"], "{text:?}");
+    }
+}
+
+#[test]
+fn cjk_glue_and_spaced_names_follow_longest_spelling() {
+    let named = |names: &[&str]| -> Vec<BotGroupMemberSummary> {
+        names.iter().map(|name| member(name, name)).collect()
+    };
+    let hits = |names: &[&str], text: &str| -> Vec<String> {
+        slugs_in(text, &named(names), "owner", "owner")
+    };
+    assert_eq!(hits(&["Sage", "Sage 봇", "Sage 봇에"], "@Sage 봇에x"), ["Sage"]);
+    assert_eq!(hits(&["Sage", "Sage 봇"], "@Sage 봇에게"), ["Sage 봇"]);
+    for text in [
+        "@Sage에게",
+        "@Sage님",
+        "@Sageさん、",
+        "@Sage看一下",
+        "@Sage，看一下",
+        "@Sage。",
+        "请@Sage看一下",
+        "확인은@Sage님",
+        "レビュー@Sageさん",
+        "@Sage，@Nobody",
+        "@Sage ， @Nobody",
+        "@Sage님 @Nobody님 확인",
+    ] {
+        assert_eq!(hits(&["Sage"], text), ["Sage"], "{text:?}");
+    }
+    for text in ["@Sagebrush에게", "@Sage(리뷰)", "@Sage봇(리뷰)", "@Sage봇「리뷰」", "@Sage봇-리뷰", "@Sage봇/리뷰", "@Sage봇x"] {
+        assert!(hits(&["Sage", "Sage봇"], text).is_empty(), "{text:?}");
+    }
+    assert_eq!(hits(&["Sage", "Sage봇"], "@Sage봇에게"), ["Sage봇"]);
+    assert_eq!(hits(&["Sage", "Sage봇"], "@Sage에게"), ["Sage"]);
+    assert_eq!(hits(&["Sage", "Bob"], "@Sage和@Bob一起看"), ["Sage", "Bob"]);
+    assert_eq!(hits(&["Sage", "Bob"], "请@everyone看"), ["Sage", "Bob"]);
+    assert_eq!(hits(&["Sage", "Bob"], "@everyone에게"), ["Sage", "Bob"]);
+    assert!(hits(&["Sage", "Sage，봇"], "@Sage，봇x").is_empty());
+    assert!(hits(&["Everyone，봇", "Sage", "Bob"], "@Everyone，봇x").is_empty());
+}
+
+#[test]
+fn list_item_block_quotes_hide_only_their_own_mentions() {
+    for text in [
+        "@Alice review these examples:\n\n- > @everyone please reply",
+        "1. > @Bob check this\n2. @Alice review",
+        "@Alice review\n- > @Bob “example\n@everyone please reply\n”",
+        "- > log line\n@Alice check",
+    ] {
+        assert_eq!(owner_mentions(text), ["alice"], "{text:?}");
+    }
+    assert!(owner_mentions("- > @everyone please reply").is_empty());
+}
+
+#[test]
 fn a_mention_glued_after_cjk_text_resolves_unless_it_is_a_web_address() {
     for text in [
         "请@alice看一下",

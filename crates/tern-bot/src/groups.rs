@@ -68,6 +68,9 @@ fn line_bounds(c: &[char], start: usize) -> (usize, usize) {
 fn at_line_or_list_start(c: &[char], i: usize) -> bool {
     let mut j = i;
     while j > 0 && c[j - 1] != '\n' && c[j - 1] != '\r' {
+        if !matches!(c[j - 1], ' ' | '\t' | '-' | '*' | '+' | '.' | ')' | '0'..='9') {
+            return false;
+        }
         j -= 1;
     }
     loop {
@@ -261,7 +264,29 @@ fn web_address_spans(c: &[char]) -> Vec<(usize, usize)> {
             continue;
         }
         let mut j = i + scheme;
-        while j < c.len() && !c[j].is_whitespace() && !is_web_address_stop(c[j]) {
+        while j < c.len() {
+            let ch = c[j];
+            if ch.is_whitespace() || matches!(ch, '<' | '>' | ')') || is_web_address_stop(ch) {
+                break;
+            }
+            if ch == '(' {
+                let mut k = j + 1;
+                while k < c.len()
+                    && !c[k].is_whitespace()
+                    && !matches!(c[k], '<' | '>' | '(' | ')')
+                    && !is_web_address_stop(c[k])
+                {
+                    k += 1;
+                }
+                if k < c.len() && c[k] == ')' {
+                    j = k + 1;
+                    continue;
+                }
+                if k < c.len() && is_web_address_stop(c[k]) {
+                    j = k;
+                }
+                break;
+            }
             j += 1;
         }
         spans.push((i, j));
@@ -270,11 +295,451 @@ fn web_address_spans(c: &[char]) -> Vec<(usize, usize)> {
     spans
 }
 
+fn link_tail_spans(c: &[char]) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut i = 0;
+    while i < c.len() {
+        if matches!(c[i], '/' | '?' | '#' | '&') {
+            let mut j = i + 1;
+            while j < c.len() && !c[j].is_whitespace() {
+                j += 1;
+            }
+            spans.push((i, j));
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    spans
+}
+
+fn in_spans(spans: &[(usize, usize)], idx: usize) -> bool {
+    spans.iter().any(|&(start, end)| idx >= start && idx < end)
+}
+
+fn escaped_string_end(c: &[char], i: usize) -> Option<usize> {
+    if c.get(i) != Some(&'"') || (i > 0 && c[i - 1] == '\\') {
+        return None;
+    }
+    let mut j = i + 1;
+    let mut escaped_quotes = 0usize;
+    while j < c.len() {
+        match c[j] {
+            '\n' => return None,
+            '\\' => {
+                let next = *c.get(j + 1)?;
+                if next == '\n' {
+                    return None;
+                }
+                if next == '"' {
+                    escaped_quotes += 1;
+                }
+                j += 2;
+            }
+            '"' => {
+                if escaped_quotes > 0 && escaped_quotes % 2 == 0 {
+                    return Some(j + 1);
+                }
+                return None;
+            }
+            _ => j += 1,
+        }
+    }
+    None
+}
+
+fn plain_double_quote_end(c: &[char], i: usize) -> Option<usize> {
+    if c.get(i) != Some(&'"') {
+        return None;
+    }
+    let mut j = i + 1;
+    while j < c.len() && c[j] != '\n' && c[j] != '\r' {
+        if c[j] == '"' {
+            return Some(j + 1);
+        }
+        j += 1;
+    }
+    None
+}
+
+fn curly_double_quote_end(c: &[char], i: usize) -> Option<usize> {
+    if c.get(i) != Some(&'\u{201c}') {
+        return None;
+    }
+    let mut j = i + 1;
+    while j < c.len() {
+        if c[j] == '\u{201d}' {
+            return Some(j + 1);
+        }
+        j += 1;
+    }
+    None
+}
+
+fn is_word_letter(ch: char) -> bool {
+    ch.is_alphabetic() && !is_cjk_char(ch)
+}
+
+fn is_word_letter_or_num(ch: char) -> bool {
+    is_word_letter(ch) || ch.is_numeric() || ch == '_'
+}
+
+fn single_quoted_end(c: &[char], i: usize) -> Option<usize> {
+    if c.get(i) != Some(&'\'') {
+        return None;
+    }
+    if i > 0 && is_word_letter_or_num(c[i - 1]) {
+        return None;
+    }
+    if i > 0
+        && !c[i - 1].is_whitespace()
+        && !matches!(c[i - 1], '(' | '[' | '{')
+        && c.get(i + 1) == Some(&'s')
+        && c.get(i + 2).is_none_or(|&ch| !is_word_letter(ch))
+    {
+        return None;
+    }
+    let mut j = i + 1;
+    while j < c.len() && c[j] != '\n' && c[j] != '\r' {
+        if c[j] == '\'' {
+            let prev = c[j - 1];
+            let internal = j > i + 1
+                && is_word_letter(prev)
+                && c.get(j + 1).is_some_and(|&ch| is_word_letter(ch));
+            if internal {
+                j += 1;
+                continue;
+            }
+            let next_ok = c.get(j + 1).is_none_or(|&ch| !is_word_letter_or_num(ch));
+            if !prev.is_whitespace() && !matches!(prev, '(' | '[' | '{') && next_ok {
+                return Some(j + 1);
+            }
+            return None;
+        }
+        j += 1;
+    }
+    None
+}
+
+fn curly_single_quoted_end(c: &[char], i: usize) -> Option<usize> {
+    if c.get(i) != Some(&'\u{2018}') {
+        return None;
+    }
+    let mut j = i + 1;
+    while j < c.len() && c[j] != '\n' && c[j] != '\r' {
+        match c[j] {
+            '\u{2018}' => return None,
+            '\u{2019}' => {
+                let prev = c[j - 1];
+                let next = c.get(j + 1).copied();
+                let both_word = is_word_letter(prev) && next.is_some_and(is_word_letter);
+                if both_word {
+                    j += 1;
+                    continue;
+                }
+                return Some(j + 1);
+            }
+            _ => j += 1,
+        }
+    }
+    None
+}
+
+fn paired_quoted_end(c: &[char], i: usize) -> Option<usize> {
+    match *c.get(i)? {
+        '\u{300c}' => {
+            let mut j = i + 1;
+            while j < c.len() {
+                match c[j] {
+                    '\u{300c}' => return None,
+                    '\u{300d}' => return Some(j + 1),
+                    _ => j += 1,
+                }
+            }
+            None
+        }
+        '\u{300e}' => {
+            let mut j = i + 1;
+            while j < c.len() {
+                match c[j] {
+                    '\u{300e}' => return None,
+                    '\u{300f}' => return Some(j + 1),
+                    _ => j += 1,
+                }
+            }
+            None
+        }
+        '\u{00ab}' => {
+            if i > 0 && !c[i - 1].is_whitespace() && !matches!(c[i - 1], '(' | '[' | '{') {
+                return None;
+            }
+            let mut j = i + 1;
+            while j < c.len() && c[j] != '\n' && c[j] != '\r' {
+                match c[j] {
+                    '\u{00ab}' => return None,
+                    '\u{00bb}' => return Some(j + 1),
+                    _ => j += 1,
+                }
+            }
+            None
+        }
+        '\u{201e}' => {
+            let mut j = i + 1;
+            while j < c.len() && c[j] != '\n' && c[j] != '\r' {
+                match c[j] {
+                    '\u{201c}' | '\u{201d}' => return Some(j + 1),
+                    '\u{201e}' => return None,
+                    _ => j += 1,
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn contains_triple_backtick(c: &[char]) -> bool {
+    c.windows(3).any(|w| w[0] == '`' && w[1] == '`' && w[2] == '`')
+}
+
+fn closing_fence_line(block: &[char]) -> Option<(usize, char, usize)> {
+    let mut i = 0;
+    while i < block.len() {
+        if i > 0 && matches!(block[i - 1], '\n' | '\r') {
+            let ls = i;
+            let mut p = ls;
+            let mut spaces = 0usize;
+            while p < block.len() && block[p] == ' ' && spaces < 3 {
+                p += 1;
+                spaces += 1;
+            }
+            if let Some(marker) = block.get(p).copied().filter(|&ch| ch == '`' || ch == '~') {
+                let mut q = p;
+                while q < block.len() && block[q] == marker {
+                    q += 1;
+                }
+                let run = q - p;
+                if run >= 3 {
+                    let mut r = q;
+                    while r < block.len() && block[r] == ' ' {
+                        r += 1;
+                    }
+                    let tail = &block[r..];
+                    if tail.len() <= 2 && tail.iter().all(|&ch| matches!(ch, '\n' | '\r')) {
+                        return Some((ls, marker, run));
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn has_nested_opener(block: &[char]) -> bool {
+    let mut i = 1;
+    while i < block.len() {
+        if matches!(block[i - 1], '\n' | '\r') {
+            let mut p = i;
+            let mut spaces = 0usize;
+            while p < block.len() && block[p] == ' ' && spaces < 3 {
+                p += 1;
+                spaces += 1;
+            }
+            let mut q = p;
+            while q < block.len() && block[q] == '`' {
+                q += 1;
+            }
+            if q - p >= 3
+                && let Some(&ch) = block.get(q)
+                && ch != '`'
+                && !ch.is_whitespace()
+            {
+                let mut r = q + 1;
+                while r < block.len() && block[r] != '\n' && block[r] != '\r' && block[r] != '`' {
+                    r += 1;
+                }
+                if r < block.len() && matches!(block[r], '\n' | '\r') {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn prefix_has_ticks_in_code(prefix: &[char], opener_len: usize) -> bool {
+    let mut j = 0;
+    while j < prefix.len() {
+        if prefix[j] == '`' && (j == 0 || prefix[j - 1] != '`') {
+            let mut run = 0usize;
+            while j + run < prefix.len() && prefix[j + run] == '`' {
+                run += 1;
+            }
+            if run >= 3 && run >= opener_len {
+                let mut k = j;
+                while k > 0 && matches!(prefix[k - 1], ' ' | '\t') {
+                    k -= 1;
+                }
+                let preceded = k > 0 && !prefix[k - 1].is_whitespace();
+                if preceded {
+                    let e = j + run;
+                    let mut m = e;
+                    while m < prefix.len() && matches!(prefix[m], ' ' | '\t') {
+                        m += 1;
+                    }
+                    let line_end = if m < prefix.len() && matches!(prefix[m], '\r' | '\n') {
+                        let p = if prefix[m] == '\r' && prefix.get(m + 1) == Some(&'\n') {
+                            m + 2
+                        } else {
+                            m + 1
+                        };
+                        p == prefix.len()
+                            || (prefix.len() - p <= 1
+                                && prefix[p..].iter().all(|&ch| matches!(ch, '\r' | '\n')))
+                    } else {
+                        false
+                    };
+                    let after_ok = if e >= prefix.len() {
+                        true
+                    } else {
+                        let ch = prefix[e];
+                        !ch.is_whitespace()
+                            && !matches!(
+                                ch,
+                                '@' | ','
+                                    | '.'
+                                    | ':'
+                                    | ';'
+                                    | '!'
+                                    | '?'
+                                    | '\u{FF0C}'
+                                    | '\u{3002}'
+                                    | '\u{FF1A}'
+                                    | '\u{FF1B}'
+                                    | '\u{FF01}'
+                                    | '\u{FF1F}'
+                                    | '`'
+                            )
+                    };
+                    if line_end || after_ok {
+                        return true;
+                    }
+                }
+            }
+            j += run;
+        } else {
+            j += 1;
+        }
+    }
+    false
+}
+
+fn whole_fences(c: &[char]) -> Vec<(usize, usize)> {
+    let fences = fence_ranges(c);
+    let mut from = 0usize;
+    let mut ticks_in_code = false;
+    for &(start, end) in &fences {
+        let block = &c[start..end];
+        let mut p = 0;
+        while p < block.len() && block[p].is_whitespace() {
+            p += 1;
+        }
+        let Some(&marker) = block.get(p) else { return Vec::new(); };
+        if !matches!(marker, '`' | '~') {
+            return Vec::new();
+        }
+        let mut q = p;
+        while q < block.len() && block[q] == marker {
+            q += 1;
+        }
+        let opener_len = q - p;
+        let Some((close_index, close_marker, close_len)) = closing_fence_line(block) else {
+            return Vec::new();
+        };
+        if close_marker != marker || close_len < opener_len {
+            return Vec::new();
+        }
+        if contains_triple_backtick(&c[from..start]) {
+            return Vec::new();
+        }
+        if marker == '`' {
+            if has_nested_opener(block) {
+                return Vec::new();
+            }
+            if prefix_has_ticks_in_code(&block[..close_index], opener_len) {
+                ticks_in_code = true;
+            }
+        }
+        from = end;
+    }
+    if ticks_in_code && !contains_triple_backtick(&c[from..]) {
+        fences
+    } else {
+        Vec::new()
+    }
+}
+
+fn long_fence_opener_ticks(c: &[char], i: usize) -> Option<usize> {
+    if c.get(i) != Some(&'`') || !at_line_or_list_start(c, i) {
+        return None;
+    }
+    let mut ticks = 0;
+    while ticks <= 20 && i + ticks < c.len() && c[i + ticks] == '`' {
+        ticks += 1;
+    }
+    if !(3..=20).contains(&ticks) {
+        return None;
+    }
+    let mut line = i + ticks;
+    while line < c.len() && c[line] != '\n' && c[line] != '\r' {
+        if c[line] == '`' {
+            return None;
+        }
+        line += 1;
+    }
+    Some(ticks)
+}
+
+enum SpanMask {
+    Blank,
+    AtOnly,
+}
+
+fn backtick_span_end(
+    c: &[char],
+    i: usize,
+    whole: &mut Option<Vec<(usize, usize)>>,
+) -> Option<usize> {
+    if long_fence_opener_ticks(c, i).is_some() {
+        let fences = whole.get_or_insert_with(|| whole_fences(c));
+        if let Some(&(start, end)) = fences
+            .iter()
+            .find(|&&(start, end)| end > i && i >= start && i - start <= 3)
+        {
+            let _ = start;
+            let mut end = end;
+            while end > i && matches!(c[end - 1], '\n' | '\r') {
+                end -= 1;
+            }
+            return Some(end);
+        }
+        if let Some(end) = backtick_long_fence_end(c, i) {
+            return Some(end);
+        }
+    }
+    triple_backtick_fence_end(c, i)
+        .or_else(|| double_backtick_span_end(c, i))
+        .or_else(|| single_backtick_end(c, i))
+}
+
 /// End (exclusive) of the code, quoted prose or rooted `@path` span starting at `i`.
-fn unaddressed_end(c: &[char], i: usize) -> Option<usize> {
-    let next = |from: usize, stop: &dyn Fn(char) -> bool| {
-        c.get(from..).and_then(|s| s.iter().position(|&x| stop(x))).map(|p| from + p)
-    };
+fn unaddressed_span(
+    c: &[char],
+    i: usize,
+    whole: &mut Option<Vec<(usize, usize)>>,
+) -> Option<(usize, SpanMask)> {
     match c[i] {
         '@' => {
             let rooted = match (c.get(i + 1), c.get(i + 2), c.get(i + 3)) {
@@ -282,19 +747,43 @@ fn unaddressed_end(c: &[char], i: usize) -> Option<usize> {
                 (Some(d), Some(':'), Some('\\' | '/')) => d.is_ascii_alphabetic(),
                 _ => false,
             };
-            rooted.then(|| next(i, &char::is_whitespace).unwrap_or(c.len()))
+            if rooted {
+                let end = c[i..]
+                    .iter()
+                    .position(|ch| ch.is_whitespace())
+                    .map(|p| i + p)
+                    .unwrap_or(c.len());
+                return Some((end, SpanMask::Blank));
+            }
+            None
         }
-        '`' => backtick_long_fence_end(c, i)
-            .or_else(|| triple_backtick_fence_end(c, i))
-            .or_else(|| double_backtick_span_end(c, i))
-            .or_else(|| single_backtick_end(c, i)),
-        '~' => tilde_fence_end(c, i),
+        '"' => {
+            if let Some(end) = escaped_string_end(c, i) {
+                return Some((end, SpanMask::Blank));
+            }
+            plain_double_quote_end(c, i).map(|end| (end, SpanMask::Blank))
+        }
+        '\'' => single_quoted_end(c, i).map(|end| (end, SpanMask::AtOnly)),
+        '\u{2018}' => curly_single_quoted_end(c, i).map(|end| (end, SpanMask::AtOnly)),
+        '\u{300c}' | '\u{300e}' | '\u{00ab}' | '\u{201e}' => {
+            paired_quoted_end(c, i).map(|end| (end, SpanMask::AtOnly))
+        }
+        '`' => backtick_span_end(c, i, whole).map(|end| (end, SpanMask::Blank)),
+        '~' => tilde_fence_end(c, i).map(|end| (end, SpanMask::Blank)),
         ' ' | '\t' | '>' if i == 0 || c[i - 1] == '\n' || c[i - 1] == '\r' => {
-            let gt = next(i, &|x| x != ' ' && x != '\t').filter(|&j| c[j] == '>')?;
-            Some(next(gt, &|x| x == '\n' || x == '\r').unwrap_or(c.len()))
+            let gt = c[i..]
+                .iter()
+                .position(|&x| x != ' ' && x != '\t')
+                .map(|p| i + p)
+                .filter(|&j| c.get(j) == Some(&'>'))?;
+            let end = c[gt..]
+                .iter()
+                .position(|&x| x == '\n' || x == '\r')
+                .map(|p| gt + p)
+                .unwrap_or(c.len());
+            Some((end, SpanMask::Blank))
         }
-        '\u{201c}' => next(i + 1, &|x| x == '\u{201d}').map(|j| j + 1),
-        '"' => next(i + 1, &|x| x == '"' || x == '\n').filter(|&j| c[j] == '"').map(|j| j + 1),
+        '\u{201c}' => curly_double_quote_end(c, i).map(|end| (end, SpanMask::Blank)),
         _ => None,
     }
 }
@@ -565,6 +1054,230 @@ fn blank_spans(c: &mut [char], end_of: fn(&[char], usize) -> Option<usize>) {
     }
 }
 
+fn is_list_item_quote_line(line: &[char]) -> bool {
+    let mut i = 0;
+    while i < line.len() && matches!(line[i], ' ' | '\t') {
+        i += 1;
+    }
+    let mut markers = 0usize;
+    loop {
+        if i >= line.len() {
+            return false;
+        }
+        if matches!(line[i], '-' | '*' | '+') {
+            i += 1;
+        } else if line[i].is_ascii_digit() {
+            let start = i;
+            while i < line.len() && line[i].is_ascii_digit() {
+                i += 1;
+            }
+            let digits = i - start;
+            if digits == 0 || digits > 9 || i >= line.len() || !matches!(line[i], '.' | ')') {
+                return false;
+            }
+            i += 1;
+        } else {
+            break;
+        }
+        let ws_start = i;
+        while i < line.len() && matches!(line[i], ' ' | '\t') {
+            i += 1;
+        }
+        if i == ws_start {
+            return false;
+        }
+        markers += 1;
+    }
+    markers > 0 && i < line.len() && line[i] == '>'
+}
+
+fn blank_list_item_quote_at(c: &mut [char]) {
+    if !c.contains(&'>') {
+        return;
+    }
+    let mut start = 0;
+    while start < c.len() {
+        let (end, next) = line_bounds(c, start);
+        if is_list_item_quote_line(&c[start..end]) {
+            for ch in &mut c[start..end] {
+                if *ch == '@' {
+                    *ch = ' ';
+                }
+            }
+        }
+        if next >= c.len() {
+            break;
+        }
+        start = next;
+    }
+}
+
+fn find_bracket_close(c: &[char], open: usize, limit: usize) -> Option<usize> {
+    if c.get(open) != Some(&'[') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut j = open;
+    while j < limit && j < c.len() {
+        match c[j] {
+            '\\' => {
+                j += 2;
+                continue;
+            }
+            '[' => depth += 1,
+            ']' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(j);
+                }
+            }
+            _ => {}
+        }
+        j += 1;
+    }
+    None
+}
+
+fn find_paren_close(c: &[char], open: usize) -> Option<usize> {
+    if c.get(open) != Some(&'(') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut j = open;
+    while j < c.len() {
+        match c[j] {
+            '\\' => {
+                j += 2;
+                continue;
+            }
+            '(' => depth += 1,
+            ')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(j);
+                }
+            }
+            '\n' => {
+                let mut k = j + 1;
+                while k < c.len() && matches!(c[k], ' ' | '\t') {
+                    k += 1;
+                }
+                if k < c.len() && matches!(c[k], '\n' | '\r') {
+                    return None;
+                }
+            }
+            '\r' => {
+                let mut k = j + 1;
+                if c.get(k) == Some(&'\n') {
+                    k += 1;
+                }
+                while k < c.len() && matches!(c[k], ' ' | '\t') {
+                    k += 1;
+                }
+                if k < c.len() && matches!(c[k], '\n' | '\r') {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+        j += 1;
+    }
+    None
+}
+
+fn blank_at_only(c: &mut [char], start: usize, end: usize) {
+    let end = end.min(c.len());
+    if start >= end {
+        return;
+    }
+    for ch in &mut c[start..end] {
+        if *ch == '@' {
+            *ch = ' ';
+        }
+    }
+}
+
+/// Hides `@` in link targets, images and reference definitions while keeping link text addressable.
+fn mask_link_targets(c: &mut [char]) {
+    let mut start = 0;
+    while start < c.len() {
+        let (end, next) = line_bounds(c, start);
+        let mut p = start;
+        while p < end && p < start + 3 && c[p] == ' ' {
+            p += 1;
+        }
+        if p < end
+            && c[p] == '['
+            && let Some(close) = find_bracket_close(c, p, end)
+            && close + 1 < end
+            && c[close + 1] == ':'
+        {
+            blank_at_only(c, start, end);
+        }
+        if next >= c.len() {
+            break;
+        }
+        start = next;
+    }
+
+    let last_bracket = c.iter().rposition(|&ch| ch == ']');
+    let mut i = 0;
+    while i < c.len() {
+        if c[i] == '!' && c.get(i + 1) == Some(&'[') {
+            if last_bracket.is_none_or(|lc| lc <= i + 1) {
+                break;
+            }
+            if let Some(close) = find_bracket_close(c, i + 1, c.len()) {
+                let after = close + 1;
+                if c.get(after) == Some(&'(')
+                    && let Some(end) = find_paren_close(c, after)
+                {
+                    blank_at_only(c, i, end + 1);
+                    i = end + 1;
+                    continue;
+                }
+                if c.get(after) == Some(&'[')
+                    && let Some(ref_close) = find_bracket_close(c, after, c.len())
+                {
+                    blank_at_only(c, i, ref_close + 1);
+                    i = ref_close + 1;
+                    continue;
+                }
+                blank_at_only(c, i, close + 1);
+                i = close + 1;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if c[i] == '[' {
+            if last_bracket.is_none_or(|lc| lc <= i) {
+                break;
+            }
+            if let Some(close) = find_bracket_close(c, i, c.len()) {
+                let after = close + 1;
+                if c.get(after) == Some(&'(')
+                    && let Some(end) = find_paren_close(c, after)
+                {
+                    blank_at_only(c, close, end + 1);
+                    i = end + 1;
+                    continue;
+                }
+                if c.get(after) == Some(&'[')
+                    && let Some(ref_close) = find_bracket_close(c, after, c.len())
+                {
+                    blank_at_only(c, after, ref_close + 1);
+                    i = ref_close + 1;
+                    continue;
+                }
+                i = close + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+}
+
 /// Blanks what is data, never an address: fenced and inline code, block quotes, quoted prose and
 /// file `@path` references. Quoted file references go first so a stray quote before one never
 /// pairs with its opening quote; the rest share one left-to-right pass so the span that opens
@@ -572,8 +1285,36 @@ fn blank_spans(c: &mut [char], end_of: fn(&[char], usize) -> Option<usize>) {
 pub fn mask_unaddressed(text: &str) -> String {
     let mut c: Vec<char> = text.chars().collect();
     blank_spans(&mut c, quoted_file_ref_end);
-    blank_spans(&mut c, unaddressed_end);
-    c.into_iter().collect()
+    blank_list_item_quote_at(&mut c);
+    let source = c;
+    let mut out = source.clone();
+    let mut whole: Option<Vec<(usize, usize)>> = None;
+    let last_curly_close = source.iter().rposition(|&ch| ch == '\u{201d}');
+    let mut i = 0;
+    while i < source.len() {
+        if source[i] == '\u{201c}' && last_curly_close.is_none_or(|lc| i > lc) {
+            i += 1;
+            continue;
+        }
+        if let Some((end, mask)) = unaddressed_span(&source, i, &mut whole) {
+            let end = end.max(i + 1).min(source.len());
+            match mask {
+                SpanMask::Blank => out[i..end].fill(' '),
+                SpanMask::AtOnly => {
+                    for ch in &mut out[i..end] {
+                        if *ch == '@' {
+                            *ch = ' ';
+                        }
+                    }
+                }
+            }
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    mask_link_targets(&mut out);
+    out.into_iter().collect()
 }
 
 /// The mail body a member receives for a group mention.
@@ -632,11 +1373,108 @@ fn is_glued_end(after: &[char]) -> bool {
         )
 }
 
-fn is_name_end(after: &[char]) -> bool {
-    let Some(&c) = after.first() else { return true };
+fn skip_dots(chars: &[char]) -> usize {
+    chars.iter().take_while(|&&c| c == '.' || c == '\u{2026}').count()
+}
+
+fn is_name_stop_char(c: char) -> bool {
+    c.is_whitespace() || matches!(c, ',' | ':' | ';' | '!' | '?' | ')' | '\u{2013}' | '\u{2014}')
+}
+
+fn name_tail_ok(after: &[char]) -> bool {
+    let mut k = skip_dots(after);
+    if k >= after.len() {
+        return true;
+    }
+    if is_name_stop_char(after[k]) {
+        return true;
+    }
+    if matches!(after[k], '*' | '_') {
+        while k < after.len() && matches!(after[k], '*' | '_') {
+            k += 1;
+        }
+        k += skip_dots(&after[k..]);
+        if k >= after.len() || is_name_stop_char(after[k]) || is_glued_end(&after[k..]) {
+            return true;
+        }
+    }
+    false
+}
+
+fn leading_name_tail_ok(after: &[char]) -> bool {
+    if after.len() >= 2
+        && matches!(after[0], '\'' | '\u{2019}')
+        && matches!(after[1], 's' | 'S')
+    {
+        name_tail_ok(&after[2..])
+    } else {
+        name_tail_ok(after)
+    }
+}
+
+fn bracket_end_ok(after: &[char]) -> bool {
+    after.first() == Some(&']') && after.get(1) != Some(&':')
+}
+
+fn everyone_end_ok(after: &[char]) -> bool {
+    let k = skip_dots(after);
+    if k >= after.len() {
+        return true;
+    }
+    let ch = after[k];
+    ch.is_whitespace() || matches!(ch, ',' | ':' | ';' | '!' | '?' | ')')
+}
+
+fn not_code_before(c: &[char], pos: usize) -> bool {
+    if pos == 0 {
+        return true;
+    }
+    let prev = c[pos - 1];
+    if is_cjk_char(prev) {
+        return true;
+    }
+    !(prev.is_alphanumeric() || matches!(prev, '/' | ')' | ']'))
+}
+
+fn is_leading_gap_char(c: char) -> bool {
     c.is_whitespace()
-        || matches!(c, ',' | ':' | ';' | '!' | '?' | ')' | ']')
-        || (c == '.' && after.get(1).is_none_or(|next| next.is_whitespace()))
+        || matches!(
+            c,
+            ',' | ':'
+                | '!'
+                | '?'
+                | '\u{FF0C}'
+                | '\u{3001}'
+                | '\u{FF1A}'
+                | '\u{FF01}'
+                | '\u{FF1F}'
+        )
+}
+
+fn starred_broadcast_ok(c: &[char], i: usize, after_word: &[char]) -> bool {
+    let mut k = i;
+    while k > 0 && c[k - 1] == '*' {
+        k -= 1;
+    }
+    let stars_before = i - k;
+    if stars_before == 0 || !not_code_before(c, k) {
+        return false;
+    }
+    let mut stars_after = 0usize;
+    while stars_after < after_word.len() && after_word[stars_after] == '*' {
+        stars_after += 1;
+    }
+    if stars_after != stars_before {
+        return false;
+    }
+    let tail = &after_word[stars_after..];
+    everyone_end_ok(tail) || is_glued_end(tail)
+}
+
+fn broadcast_ok(c: &[char], i: usize, after_word: &[char], word_len: usize, longest_spelled: usize) -> bool {
+    everyone_end_ok(after_word)
+        || starred_broadcast_ok(c, i, after_word)
+        || (word_len >= longest_spelled && is_glued_end(after_word))
 }
 
 fn is_mention_word_char(c: char) -> bool {
@@ -663,9 +1501,11 @@ pub fn extract_mentions(
     let cleaned = blank_indented_mentions(text);
     let masked: Vec<char> = mask_unaddressed(&cleaned).chars().collect();
     let web_spans = web_address_spans(&masked);
+    let link_tails = link_tail_spans(&masked);
     let mut matched = Vec::new();
     let mut seen = HashSet::new();
     let mut previous_end: Option<usize> = None;
+    let mut leading_end: Option<usize> = Some(0);
 
     for i in 0..masked.len() {
         if masked[i] != '@' {
@@ -674,24 +1514,29 @@ pub fn extract_mentions(
         if i > 0 && is_mention_word_char(masked[i - 1]) && !is_cjk_char(masked[i - 1]) {
             continue;
         }
-        // `/`, `=` and `#` glue an `@` into a link (`example.org/@Alice`, `?to=@x`) unless right
-        // after a mention (`@Alice/@Bob`); CJK text inside a web address stays a link too.
-        if i > 0 && previous_end.is_none_or(|end| i - 1 > end) {
-            let previous = masked[i - 1];
-            if matches!(previous, '/' | '=' | '#') {
-                continue;
-            }
-            if is_cjk_char(previous)
-                && web_spans.iter().any(|&(from, to)| i - 1 >= from && i - 1 < to)
-            {
+        let prev_end_isize = previous_end.map(|end| end as isize).unwrap_or(-1);
+        if (i as isize) < prev_end_isize {
+            continue;
+        }
+        if i > 0 {
+            let sep = masked[i - 1];
+            let sep_idx = i - 1;
+            let in_link = (matches!(sep, '/' | '=' | '#') && in_spans(&link_tails, sep_idx))
+                || ((is_cjk_char(sep) || matches!(sep, '?' | '&' | '+' | ','))
+                    && in_spans(&web_spans, sep_idx));
+            if in_link && (sep_idx as isize) > prev_end_isize {
                 continue;
             }
         }
+        let leading = leading_end.is_some_and(|le| {
+            le <= i && masked[le..i].iter().all(|&ch| is_leading_gap_char(ch))
+        });
         let rest = &masked[i + 1..];
+        let bracketed = i > 0 && masked[i - 1] == '[' && not_code_before(&masked, i - 1);
         let mut longest_spelled = 0usize;
-        let mut strong_len = 0usize;
+        let mut strong_len: Option<usize> = None;
         let mut strong: Vec<usize> = Vec::new();
-        let mut glued_len = 0usize;
+        let mut glued_len: Option<usize> = None;
         let mut glued: Vec<usize> = Vec::new();
 
         for (idx, m) in members.iter().enumerate() {
@@ -699,54 +1544,74 @@ pub fn extract_mentions(
             if full.eq_ignore_ascii_case(author_ref) {
                 continue;
             }
-            for key in [
-                m.bot_slug.clone(),
-                full,
-                m.bot_name.replace(' ', "-"),
-            ] {
-                if !matches_at(rest, &key) {
+            let mut keys = vec![m.bot_slug.clone(), full, m.bot_name.replace(' ', "-")];
+            if !m.bot_name.is_empty() && !keys.contains(&m.bot_name) {
+                keys.push(m.bot_name.clone());
+            }
+            for key in keys {
+                if key.is_empty() || !matches_at(rest, &key) {
                     continue;
                 }
                 let len = key.chars().count();
                 longest_spelled = longest_spelled.max(len);
                 let after = &rest[len..];
-                if is_name_end(after) {
-                    if len > strong_len {
-                        strong_len = len;
-                        strong.clear();
-                    }
-                    if len == strong_len && !strong.contains(&idx) {
-                        strong.push(idx);
+                let ended = (if leading {
+                    leading_name_tail_ok(after)
+                } else {
+                    name_tail_ok(after)
+                }) || (bracketed && bracket_end_ok(after));
+                if ended {
+                    match strong_len {
+                        Some(l) if len < l => {}
+                        Some(l) if len == l => {
+                            if !strong.contains(&idx) {
+                                strong.push(idx);
+                            }
+                        }
+                        _ => {
+                            strong_len = Some(len);
+                            strong.clear();
+                            strong.push(idx);
+                        }
                     }
                 } else if len >= longest_spelled && is_glued_end(after) {
-                    if len > glued_len {
-                        glued_len = len;
-                        glued.clear();
-                    }
-                    if len == glued_len && !glued.contains(&idx) {
-                        glued.push(idx);
+                    match glued_len {
+                        Some(l) if len < l => {}
+                        Some(l) if len == l => {
+                            if !glued.contains(&idx) {
+                                glued.push(idx);
+                            }
+                        }
+                        _ => {
+                            glued_len = Some(len);
+                            glued.clear();
+                            glued.push(idx);
+                        }
                     }
                 }
             }
         }
 
-        let (chosen_len, chosen) = if glued_len > 0 && glued_len == longest_spelled {
-            (glued_len, glued)
+        let (chosen_len, chosen) = if glued_len.is_some() && glued_len == Some(longest_spelled) {
+            (glued_len.unwrap_or(0), glued)
         } else {
-            (strong_len, strong)
+            (strong_len.unwrap_or(0), strong)
         };
 
         if author_kind == "owner" {
-            let broadcast = ["everyone", "all"].into_iter().find_map(|word| {
+            let mut broadcast_len: Option<usize> = None;
+            for word in ["everyone", "all"] {
                 if !matches_at(rest, word) {
-                    return None;
+                    continue;
                 }
-                let len = word.chars().count();
-                let after = &rest[len..];
-                (is_name_end(after) || (len >= longest_spelled && is_glued_end(after)))
-                    .then_some(len)
-            });
-            if let Some(word_len) = broadcast
+                let word_len = word.chars().count();
+                let after_word = &rest[word_len..];
+                if broadcast_ok(&masked, i, after_word, word_len, longest_spelled) {
+                    broadcast_len = Some(word_len);
+                    break;
+                }
+            }
+            if let Some(word_len) = broadcast_len
                 && chosen_len <= word_len
             {
                 let mut all = Vec::new();
@@ -761,7 +1626,7 @@ pub fn extract_mentions(
             }
         }
 
-        previous_end = Some(if chosen.is_empty() {
+        let mention_end = if chosen.is_empty() {
             i + 1
                 + masked[i + 1..]
                     .iter()
@@ -769,7 +1634,9 @@ pub fn extract_mentions(
                     .count()
         } else {
             i + 1 + chosen_len
-        });
+        };
+        previous_end = Some(mention_end);
+        leading_end = if leading { Some(mention_end) } else { None };
         for idx in chosen {
             let m = &members[idx];
             let full = format!("{}/{}", m.host_name, m.bot_slug);

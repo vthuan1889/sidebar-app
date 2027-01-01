@@ -3,7 +3,7 @@
 TTbot (`crates/tern-bot`, `crates/tern-bot-proto`) is a Rust port of the bot core of [Orca](https://github.com/stablyai/orca).
 This file pins the last upstream commit that was triaged and records what each sync ported or skipped.
 
-Synced upstream: `aecfd83594b`
+Synced upstream: `941c070c837`
 
 ## Checking for new upstream changes
 
@@ -31,6 +31,20 @@ Slack/Linear/Google/Composio/MCP tool relay, harness specifics (Antigravity, Cod
 native-chat journal, i18n, and TypeScript-only performance work.
 
 ## Log
+
+### 2027-01-01 — `aecfd83594b` → `941c070c837`
+
+Group mention parser commits ported from the triaged range:
+
+| Upstream | TTbot behavior |
+| --- | --- |
+| 3726fab605 | `~~~` opens a fence only at a line or list-item start; inline `thanks~~~ @Alice` keeps the mention, and a `~~~` run closes on the same line or at a line-leading run at least as long. |
+| 87d42864b6 | Double-backtick code spans hide mentions inside them while names beside them still resolve. |
+| 62b42e1227 | Top-level indented code blocks hide mentions after a blank line, heading, fence or rule; the first words after leading whitespace or a reply quote are never code. |
+| 511ba497cf | Longer backtick fences (3-20) close only at a run at least as long; a run that opens no fence never hides a mention behind it. |
+| 6ba908e386 | A mention glued after CJK text (`请@Sage`, `@Sage和@Bob`) resolves, while CJK text inside a web address stays a link. |
+
+Files: `crates/tern-bot/src/groups.rs`, `crates/tern-bot/tests/group_rules.rs`.
 
 ### 2026-12-23 — `06f4abc5eb3` → `aecfd83594b`
 

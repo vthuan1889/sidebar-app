@@ -72,6 +72,26 @@ pub fn slugify(name: &str) -> String {
     let mut out = String::with_capacity(name.len().min(BOT_SLUG_MAX_LEN));
     let mut prev_dash = true;
     for ch in name.chars() {
+        if let Some(mapped) = match ch {
+            'ß' | 'ẞ' => Some("ss"),
+            'Æ' | 'æ' => Some("ae"),
+            'Œ' | 'œ' => Some("oe"),
+            'Þ' | 'þ' => Some("th"),
+            'Ð' | 'ð' => Some("d"),
+            'Ł' | 'ł' => Some("l"),
+            'Ø' | 'ø' => Some("o"),
+            'Ħ' | 'ħ' => Some("h"),
+            'ı' => Some("i"),
+            _ => None,
+        } {
+            for out_ch in mapped.chars() {
+                if out.len() < BOT_SLUG_MAX_LEN {
+                    out.push(out_ch);
+                }
+            }
+            prev_dash = false;
+            continue;
+        }
         let mapped = match ch {
             'á' | 'à' | 'ả' | 'ã' | 'ạ' | 'ă' | 'ắ' | 'ằ' | 'ẳ' | 'ẵ' | 'ặ' | 'â' | 'ấ'
             | 'ầ' | 'ẩ' | 'ẫ' | 'ậ' | 'Á' | 'À' | 'Ả' | 'Ã' | 'Ạ' | 'Ă' | 'Ắ' | 'Ằ' | 'Ẳ'

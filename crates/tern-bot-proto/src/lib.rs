@@ -24,6 +24,9 @@ mod tests {
         assert!(BotRef::parse("host/Bad_Slug").is_err());
         assert!(BotRef::parse("/orch").is_err());
         assert_eq!(slugify("Điều phối đa tác vụ #1"), "dieu-phoi-da-tac-vu-1");
+        assert_eq!(slugify("Nguyễn Văn Ơn"), "nguyen-van-on");
+        assert_eq!(slugify("Søren Łukasz Weiß"), "soren-lukasz-weiss");
+        assert_eq!(slugify("Ægir Œuvre Þór Ðor Ħalı"), "aegir-oeuvre-thor-dor-hali");
         assert!(is_valid_slug(&slugify("Orchestrator Bot")));
     }
 

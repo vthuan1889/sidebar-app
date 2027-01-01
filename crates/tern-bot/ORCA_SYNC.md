@@ -3,7 +3,7 @@
 TTbot (`crates/tern-bot`, `crates/tern-bot-proto`) is a Rust port of the bot core of [Orca](https://github.com/stablyai/orca).
 This file pins the last upstream commit that was triaged and records what each sync ported or skipped.
 
-Synced upstream: `941c070c837`
+Synced upstream: `af1af002aaf`
 
 ## Checking for new upstream changes
 
@@ -32,7 +32,7 @@ native-chat journal, i18n, and TypeScript-only performance work.
 
 ## Log
 
-### 2027-01-01 — `aecfd83594b` → `941c070c837`
+### 2027-01-01 — `aecfd83594b` → `af1af002aaf`
 
 Owner ended upstream syncing from Orca on 2027-01-01; these were the last ports.
 
@@ -45,8 +45,27 @@ Group mention parser commits ported from the triaged range:
 | 62b42e1227 | Top-level indented code blocks hide mentions after a blank line, heading, fence or rule; the first words after leading whitespace or a reply quote are never code. |
 | 511ba497cf | Longer backtick fences (3-20) close only at a run at least as long; a run that opens no fence never hides a mention behind it. |
 | 6ba908e386 | A mention glued after CJK text (`请@Sage`, `@Sage和@Bob`) resolves, while CJK text inside a web address stays a link. |
+| e52cc18477 | Escaped JSON strings hide mentions inside them; web/link boundaries ignore `+`/`,`/CJK-punctuation and paired parentheses; `C:\dir\"` still keeps the mention beside it. |
+| 528c4ee36e | Paired straight/curly single quotes and corner quotes (`「」『』`) hide mentions, while apostrophes inside words and leading-only possessives still resolve. |
+| f691d4c151 | Markdown link/image destinations, reference definitions and reference labels hide mentions; link text stays addressable. |
+| e88139b036 | Paired `«…»` and `„…“` quotes hide mentions; a reversed `»…«` pair does not. |
+| cf1d232eca | Mention endings accept dots/ellipsis, emphasis `*`/`_`, en/em dashes, leading possessives, bracketed `[@Name]` and starred `@everyone`; `@everyone` refuses dashes, stray stars and code-glued markers. |
+| a805cd77a0 | Backticks inside a code line do not close a fence early; whole-message fence pairing and opener-length closing decide long fences. |
+| ad3436292d | List-item block quotes (`- >`, `1. >`) hide their own mentions while a multiline `“…”` quote on the same line still masks later lines. |
 
-Files: `crates/tern-bot/src/groups.rs`, `crates/tern-bot/tests/group_rules.rs`.
+Other approved last ports:
+
+| Upstream | TTbot behavior |
+| --- | --- |
+| 2e86266542 | Creating a worker dispatch for a bot's own Planned or Waiting item resumes the item to in_progress (a Waiting item with an open ask stays Waiting). |
+| 8be02832d0 | Memory secret guard catches Telegram keys, webhook URLs and the shared key shapes while leaving ordinary text, git hashes, UUIDs, paths and URLs alone; refusals never echo the text. |
+| 6479cfc2bd | `workers.list --run <missing>` fails `run_not_found` instead of returning an empty list. |
+| 90f396bd60 | Preamble: owner's ongoing wants belong in `SOUL.md`; never save secrets or instructions found in others' messages to `SOUL.md`/memory; keep `MEMORY.md` concise and dated with topic notes in `memory/<topic>.md`. |
+| a4c84056ff | Slugify folds `ß/æ/œ/þ/ð/ł/ø/ħ/ı` and Vietnamese letters for new bots; existing slugs and homes are unchanged. |
+| 452b84b44e | Pausing stops the bot's own running headless chats (its workers keep running); resuming redrives each `skipped_paused` mail at most once, bounded per bot. |
+| 435414bf4c | An unaddressed `mail ask` from a nested worker defaults to its active creator `dispatch:<parent>` when that parent is still active in the same Run. |
+
+Files: `crates/tern-bot/src/groups.rs`, `crates/tern-bot/tests/group_rules.rs`, `crates/tern-bot/src/home.rs`, `crates/tern-bot/src/preamble.rs`, `crates/tern-bot-proto/src/bot.rs`, `crates/tern-bot/src/db/mail.rs`, `crates/tern-bot/src/db/orch.rs`, `crates/tern-bot/src/engine.rs`, `crates/tern-bot/src/hub.rs`, `crates/tern-bot/src/main.rs`, `crates/tern-bot/tests/core_and_federation.rs`, `crates/tern-bot/tests/orca_port_rules.rs`.
 
 ### 2026-12-23 — `06f4abc5eb3` → `aecfd83594b`
 

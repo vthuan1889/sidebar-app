@@ -100,6 +100,73 @@ pub fn tern_headless_idle_ttl() -> Duration {
     Duration::from_secs(secs)
 }
 
+const AGY_LOGIN_SCREEN_MARKERS: &[&str] = &[
+    "You are currently not signed in",
+    "Select login method:",
+    "Waiting for you to sign in",
+    "Completing authentication",
+    "Authentication expired",
+    "Open the following URL in your local browser to authenticate",
+    "Click here to authenticate",
+    "Sign in required",
+    "Signing in...",
+    "Continue with Google",
+    "Use enterprise SSO",
+];
+
+const AGY_LOGIN_SCREEN_STRONG_LINES: &[&str] = &[
+    "You are currently not signed in.",
+    "Welcome to the Antigravity CLI. You are currently not signed in.",
+    "Welcome back! You are currently not signed in.",
+    "Select login method:",
+    "Waiting for you to sign in...",
+    "Completing authentication...",
+    "Authentication expired. Please log back in.",
+    "Open the following URL in your local browser to authenticate:",
+    "Click here to authenticate",
+    "Sign in required",
+];
+
+fn is_agy_login_or_refresh_screen(raw_text: &str) -> bool {
+    let marker_count = AGY_LOGIN_SCREEN_MARKERS
+        .iter()
+        .filter(|marker| raw_text.contains(**marker))
+        .count();
+    if marker_count >= 2 {
+        return true;
+    }
+    raw_text
+        .lines()
+        .map(str::trim)
+        .any(|line| AGY_LOGIN_SCREEN_STRONG_LINES.contains(&line))
+}
+
+fn status_idle_turn_outcome(
+    agent: &BotAgent,
+    saw_working: bool,
+    outcome: Option<&str>,
+    elapsed: Duration,
+    on_login_screen: bool,
+) -> Option<(&'static str, Option<String>)> {
+    let explicit = matches!(outcome, Some("done" | "error"));
+    let done_fast = explicit && elapsed >= Duration::from_millis(1500);
+    // agy's login/token-refresh screen can surface as a bare idle after working,
+    // or leave a stale done outcome; only a real done/error ends the turn.
+    let finished = if *agent == BotAgent::Agy {
+        explicit && !(outcome == Some("done") && on_login_screen)
+    } else {
+        saw_working || done_fast
+    };
+    if !finished {
+        return None;
+    }
+    if outcome == Some("error") {
+        Some(("failed", Some("headless_turn_error".into())))
+    } else {
+        Some(("completed", None))
+    }
+}
+
 pub fn backend_disabled_by_env() -> bool {
     std::env::var("TERN_BOT_HEADLESS_BACKEND")
         .ok()
@@ -1002,16 +1069,18 @@ pub fn run_tern_headless_turn_loop(
                                 notify_local_daemon(&engine.paths);
                             }
                             Some("idle") => {
-                                let outcome = ev.outcome.as_deref();
-                                let done_fast = matches!(outcome, Some("done" | "error"))
-                                    && turn_start_inst.elapsed() >= Duration::from_millis(1500);
-                                if saw_working || done_fast {
-                                    if outcome == Some("error") {
-                                        turn_outcome =
-                                            Some(("failed", Some("headless_turn_error".into())));
-                                    } else {
-                                        turn_outcome = Some(("completed", None));
-                                    }
+                                let on_login_screen = turn.eff_agent == BotAgent::Agy
+                                    && ev.outcome.as_deref() == Some("done")
+                                    && capture_block_text(tern_exe, block_id)
+                                        .is_some_and(|text| is_agy_login_or_refresh_screen(&text));
+                                if let Some(result) = status_idle_turn_outcome(
+                                    &turn.eff_agent,
+                                    saw_working,
+                                    ev.outcome.as_deref(),
+                                    turn_start_inst.elapsed(),
+                                    on_login_screen,
+                                ) {
+                                    turn_outcome = Some(result);
                                     break;
                                 }
                             }
@@ -1515,5 +1584,57 @@ mod tests {
         assert!(h1.is_some());
         assert_eq!(h1, h2);
         assert_ne!(h1, h3);
+    }
+
+    #[test]
+    fn agy_login_screen_and_bare_idle_do_not_complete_turn() {
+        let elapsed = Duration::from_secs(5);
+        let login_screen = "\
+Welcome to the Antigravity CLI. You are currently not signed in.
+
+Select login method:
+> 1. Continue with Google
+2. Use enterprise SSO
+
+Signing in...";
+        assert!(is_agy_login_or_refresh_screen(login_screen));
+        assert!(is_agy_login_or_refresh_screen("Select login method:"));
+        assert!(is_agy_login_or_refresh_screen(
+            "You are currently not signed in."
+        ));
+        assert!(!is_agy_login_or_refresh_screen(
+            "? for shortcuts\nOrchestrator · Gemini Neon · xhigh"
+        ));
+        // Ordinary answer text mentioning one generic phrase must not look like the login screen.
+        assert!(!is_agy_login_or_refresh_screen(
+            "Updated the login copy: Continue with Google now signs in.\n? for shortcuts"
+        ));
+        assert!(!is_agy_login_or_refresh_screen(
+            "The CLI prints Signing in... while refreshing tokens.\n? for shortcuts"
+        ));
+        // A bare idle after working (e.g. login/token-refresh screen clearing) is not completion.
+        assert_eq!(
+            status_idle_turn_outcome(&BotAgent::Agy, true, None, elapsed, false),
+            None
+        );
+        // Even a done outcome must not complete while the login/refresh screen is visible.
+        assert_eq!(
+            status_idle_turn_outcome(&BotAgent::Agy, true, Some("done"), elapsed, true),
+            None
+        );
+        // Real completion and failure carry Tern's done/error outcome.
+        assert_eq!(
+            status_idle_turn_outcome(&BotAgent::Agy, true, Some("done"), elapsed, false),
+            Some(("completed", None))
+        );
+        assert_eq!(
+            status_idle_turn_outcome(&BotAgent::Agy, true, Some("error"), elapsed, false),
+            Some(("failed", Some("headless_turn_error".into())))
+        );
+        // Other agents keep the existing idle-after-working behavior.
+        assert_eq!(
+            status_idle_turn_outcome(&BotAgent::Omp, true, None, elapsed, false),
+            Some(("completed", None))
+        );
     }
 }

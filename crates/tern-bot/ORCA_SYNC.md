@@ -34,6 +34,8 @@ native-chat journal, i18n, and TypeScript-only performance work.
 
 ### 2027-01-01 — `aecfd83594b` → `941c070c837`
 
+Owner ended upstream syncing from Orca on 2027-01-01; these were the last ports.
+
 Group mention parser commits ported from the triaged range:
 
 | Upstream | TTbot behavior |

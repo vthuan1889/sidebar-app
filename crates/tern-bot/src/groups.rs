@@ -50,16 +50,230 @@ fn quoted_file_ref_end(c: &[char], i: usize) -> Option<usize> {
     }
 }
 
+fn line_bounds(c: &[char], start: usize) -> (usize, usize) {
+    let mut end = start;
+    while end < c.len() && c[end] != '\n' && c[end] != '\r' {
+        end += 1;
+    }
+    let next = if end >= c.len() {
+        c.len()
+    } else if c[end] == '\r' && c.get(end + 1) == Some(&'\n') {
+        end + 2
+    } else {
+        end + 1
+    };
+    (end, next)
+}
+
+fn at_line_or_list_start(c: &[char], i: usize) -> bool {
+    let mut j = i;
+    while j > 0 && c[j - 1] != '\n' && c[j - 1] != '\r' {
+        j -= 1;
+    }
+    loop {
+        while j < i && matches!(c[j], ' ' | '\t') {
+            j += 1;
+        }
+        if j == i {
+            return true;
+        }
+        if matches!(c[j], '-' | '*' | '+') {
+            j += 1;
+        } else {
+            let digits = j;
+            while j < i && c[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j == digits || j >= i || !matches!(c[j], '.' | ')') {
+                return false;
+            }
+            j += 1;
+        }
+        let whitespace = j;
+        while j < i && matches!(c[j], ' ' | '\t') {
+            j += 1;
+        }
+        if j == whitespace {
+            return false;
+        }
+    }
+}
+
+/// A line-leading backtick fence (3-20 ticks, nothing else on the opener line) closes only at a
+/// run at least as long; anything else reads as a plain triple-backtick span.
+fn backtick_long_fence_end(c: &[char], i: usize) -> Option<usize> {
+    if c.get(i) != Some(&'`') || !at_line_or_list_start(c, i) {
+        return None;
+    }
+    let mut ticks = 0;
+    while i + ticks < c.len() && c[i + ticks] == '`' {
+        ticks += 1;
+    }
+    if !(3..=20).contains(&ticks) {
+        return None;
+    }
+    let mut line = i + ticks;
+    while line < c.len() && c[line] != '\n' && c[line] != '\r' {
+        if c[line] == '`' {
+            return None;
+        }
+        line += 1;
+    }
+    let mut j = i + ticks;
+    while j < c.len() {
+        if c[j] == '`' && (j == 0 || c[j - 1] != '`') {
+            let mut run = 0;
+            while j + run < c.len() && c[j + run] == '`' {
+                run += 1;
+            }
+            if run >= ticks {
+                let mut end = j + ticks;
+                if run > ticks && c.get(j + run).is_none_or(|ch| ch.is_whitespace()) {
+                    end = j + run;
+                }
+                return Some(end);
+            }
+            j += run;
+            continue;
+        }
+        j += 1;
+    }
+    None
+}
+
+fn triple_backtick_fence_end(c: &[char], i: usize) -> Option<usize> {
+    if c.get(i) != Some(&'`') || c.get(i + 1) != Some(&'`') || c.get(i + 2) != Some(&'`') {
+        return None;
+    }
+    let mut j = i + 3;
+    while j + 2 < c.len() {
+        if c[j] == '`' && c[j + 1] == '`' && c[j + 2] == '`' {
+            return Some(j + 3);
+        }
+        j += 1;
+    }
+    Some(c.len())
+}
+
+fn double_backtick_span_end(c: &[char], i: usize) -> Option<usize> {
+    if c.get(i) != Some(&'`') || c.get(i + 1) != Some(&'`') {
+        return None;
+    }
+    if (i > 0 && c[i - 1] == '`') || c.get(i + 2) == Some(&'`') {
+        return None;
+    }
+    let mut j = i + 2;
+    while j < c.len() && c[j] != '\n' && c[j] != '\r' {
+        if c[j] == '`'
+            && c.get(j + 1) == Some(&'`')
+            && c[j - 1] != '`'
+            && c.get(j + 2) != Some(&'`')
+        {
+            return Some(j + 2);
+        }
+        j += 1;
+    }
+    None
+}
+
+fn single_backtick_end(c: &[char], i: usize) -> Option<usize> {
+    if c.get(i) != Some(&'`') {
+        return None;
+    }
+    let mut j = i + 1;
+    while j < c.len() && c[j] != '\n' && c[j] != '\r' {
+        if c[j] == '`' {
+            return Some(j + 1);
+        }
+        j += 1;
+    }
+    None
+}
+
+fn tilde_fence_end(c: &[char], i: usize) -> Option<usize> {
+    if c.get(i) != Some(&'~') || !at_line_or_list_start(c, i) {
+        return None;
+    }
+    let mut fence = 0;
+    while i + fence < c.len() && c[i + fence] == '~' {
+        fence += 1;
+    }
+    if fence < 3 {
+        return None;
+    }
+    let mut j = i + fence;
+    while j < c.len() && c[j] != '\n' && c[j] != '\r' {
+        if c.get(j) == Some(&'~') && c.get(j + 1) == Some(&'~') && c.get(j + 2) == Some(&'~') {
+            return Some(j + 3);
+        }
+        j += 1;
+    }
+    let mut line_start = line_bounds(c, i).1;
+    while line_start < c.len() {
+        let mut k = line_start;
+        while k < c.len() && matches!(c[k], ' ' | '\t') {
+            k += 1;
+        }
+        let mut run = 0;
+        while k + run < c.len() && c[k + run] == '~' {
+            run += 1;
+        }
+        if run >= fence {
+            return Some(k + fence);
+        }
+        let (_, next) = line_bounds(c, line_start);
+        if next >= c.len() {
+            break;
+        }
+        line_start = next;
+    }
+    Some(c.len())
+}
+
+fn starts_ignore_ascii_case(c: &[char], i: usize, key: &str) -> bool {
+    let mut pos = i;
+    for k in key.chars() {
+        match c.get(pos) {
+            Some(&ch) if ch.eq_ignore_ascii_case(&k) => pos += 1,
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn is_web_address_stop(ch: char) -> bool {
+    matches!(ch as u32, 0x3000..=0x303F | 0xFF00..=0xFF0F | 0xFF1A..=0xFF20)
+}
+
+fn web_address_spans(c: &[char]) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut i = 0;
+    while i < c.len() {
+        let scheme = if starts_ignore_ascii_case(c, i, "https://") {
+            8
+        } else if starts_ignore_ascii_case(c, i, "http://") {
+            7
+        } else {
+            0
+        };
+        if scheme == 0 {
+            i += 1;
+            continue;
+        }
+        let mut j = i + scheme;
+        while j < c.len() && !c[j].is_whitespace() && !is_web_address_stop(c[j]) {
+            j += 1;
+        }
+        spans.push((i, j));
+        i = j.max(i + 1);
+    }
+    spans
+}
+
 /// End (exclusive) of the code, quoted prose or rooted `@path` span starting at `i`.
 fn unaddressed_end(c: &[char], i: usize) -> Option<usize> {
     let next = |from: usize, stop: &dyn Fn(char) -> bool| {
         c.get(from..).and_then(|s| s.iter().position(|&x| stop(x))).map(|p| from + p)
-    };
-    let fence = |mark: char| {
-        let is_fence = |j: usize| c.get(j..j + 3).is_some_and(|s| s.iter().all(|&x| x == mark));
-        is_fence(i).then(|| {
-            (i + 3..c.len()).find(|&j| is_fence(j)).map_or(c.len(), |j| j + 3)
-        })
     };
     match c[i] {
         '@' => {
@@ -70,11 +284,12 @@ fn unaddressed_end(c: &[char], i: usize) -> Option<usize> {
             };
             rooted.then(|| next(i, &char::is_whitespace).unwrap_or(c.len()))
         }
-        '`' => fence('`').or_else(|| {
-            next(i + 1, &|x| x == '`' || x == '\n').filter(|&j| c[j] == '`').map(|j| j + 1)
-        }),
-        '~' => fence('~'),
-        ' ' | '\t' | '>' if i == 0 || c[i - 1] == '\n' => {
+        '`' => backtick_long_fence_end(c, i)
+            .or_else(|| triple_backtick_fence_end(c, i))
+            .or_else(|| double_backtick_span_end(c, i))
+            .or_else(|| single_backtick_end(c, i)),
+        '~' => tilde_fence_end(c, i),
+        ' ' | '\t' | '>' if i == 0 || c[i - 1] == '\n' || c[i - 1] == '\r' => {
             let gt = next(i, &|x| x != ' ' && x != '\t').filter(|&j| c[j] == '>')?;
             Some(next(gt, &|x| x == '\n' || x == '\r').unwrap_or(c.len()))
         }
@@ -82,6 +297,259 @@ fn unaddressed_end(c: &[char], i: usize) -> Option<usize> {
         '"' => next(i + 1, &|x| x == '"' || x == '\n').filter(|&j| c[j] == '"').map(|j| j + 1),
         _ => None,
     }
+}
+
+fn is_blank_line(line: &[char]) -> bool {
+    line.iter().all(|ch| matches!(ch, ' ' | '\t' | '\r'))
+}
+
+fn is_indented_code_line(line: &[char]) -> bool {
+    let spaces = line.iter().take_while(|&&ch| ch == ' ').count();
+    spaces >= 4 || (spaces <= 3 && line.get(spaces) == Some(&'\t'))
+}
+
+fn is_heading_or_break_line(line: &[char]) -> bool {
+    let mut p = 0;
+    while p < line.len() && p < 3 && line[p] == ' ' {
+        p += 1;
+    }
+    let rest = &line[p..];
+    let heading = rest.iter().take_while(|&&ch| ch == '#').count();
+    if (1..=6).contains(&heading)
+        && rest.get(heading).is_none_or(|ch| ch.is_whitespace())
+    {
+        return true;
+    }
+    ['-', '_', '*'].into_iter().any(|mark| {
+        let mut i = 0;
+        let mut count = 0;
+        while i < rest.len() {
+            if rest[i] != mark {
+                return false;
+            }
+            count += 1;
+            i += 1;
+            while i < rest.len() && matches!(rest[i], ' ' | '\t') {
+                i += 1;
+            }
+        }
+        count >= 3
+    })
+}
+
+fn is_indented_content_owner(line: &[char]) -> bool {
+    let mut p = 0;
+    while p < line.len() && p < 3 && line[p] == ' ' {
+        p += 1;
+    }
+    let rest = &line[p..];
+    let Some(&first) = rest.first() else { return false };
+    if matches!(first, '*' | '+' | '-') {
+        return rest.get(1).is_none_or(|ch| matches!(ch, ' ' | '\t'));
+    }
+    if first.is_ascii_digit() {
+        let digits = rest.iter().take_while(|ch| ch.is_ascii_digit()).count();
+        if (1..=9).contains(&digits)
+            && matches!(rest.get(digits), Some('.' | ')'))
+            && rest.get(digits + 1).is_none_or(|ch| matches!(ch, ' ' | '\t'))
+        {
+            return true;
+        }
+    }
+    if rest.starts_with(&['[', '^']) {
+        if let Some(close) = rest.iter().position(|&ch| ch == ']') {
+            if close > 2 && rest.get(close + 1) == Some(&':') {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[derive(Default)]
+struct FenceTracker {
+    marker: Option<char>,
+    length: usize,
+}
+
+impl FenceTracker {
+    fn consume(&mut self, line: &[char]) -> bool {
+        let mut p = 0;
+        while p < line.len() && p < 3 && line[p] == ' ' {
+            p += 1;
+        }
+        let marker = match line.get(p) {
+            Some('`') => '`',
+            Some('~') => '~',
+            _ => return false,
+        };
+        let mut q = p;
+        while q < line.len() && line[q] == marker {
+            q += 1;
+        }
+        let length = q - p;
+        if length < 3 {
+            return false;
+        }
+        let suffix = &line[q..];
+        if let Some(open) = self.marker {
+            if marker != open || length < self.length || !suffix.iter().all(|&ch| ch == ' ') {
+                return false;
+            }
+            self.marker = None;
+            self.length = 0;
+            return true;
+        }
+        if marker == '`' && suffix.contains(&'`') {
+            return false;
+        }
+        self.marker = Some(marker);
+        self.length = length;
+        true
+    }
+}
+
+fn fence_ranges(c: &[char]) -> Vec<(usize, usize)> {
+    let mut tracker = FenceTracker::default();
+    let mut ranges = Vec::new();
+    let mut open_start = None;
+    let mut start = 0;
+    while start < c.len() {
+        let (end, next) = line_bounds(c, start);
+        let was_inside = tracker.marker.is_some();
+        let is_fence = tracker.consume(&c[start..end]);
+        if !was_inside && is_fence {
+            open_start = Some(start);
+        } else if was_inside && tracker.marker.is_none() {
+            if let Some(open) = open_start.take() {
+                ranges.push((open, next));
+            }
+        }
+        if next >= c.len() {
+            break;
+        }
+        start = next;
+    }
+    if let Some(open) = open_start {
+        ranges.push((open, c.len()));
+    }
+    ranges
+}
+
+fn indented_code_line_starts(words: &[char], fences: &[(usize, usize)]) -> HashSet<usize> {
+    let mut code_starts = HashSet::new();
+    let mut in_paragraph = false;
+    let mut in_owner = false;
+    let mut start = 0;
+    while start < words.len() {
+        let (end, next) = line_bounds(words, start);
+        let line = &words[start..end];
+        let in_fence = fences.iter().any(|&(from, to)| start >= from && start < to);
+        let mut is_code = false;
+        if in_fence {
+            in_paragraph = false;
+            in_owner = in_owner && !line.first().is_some_and(|ch| !matches!(ch, ' ' | '\t'));
+        } else if is_blank_line(line) {
+            in_paragraph = false;
+        } else if is_indented_code_line(line) {
+            is_code = !in_paragraph && !in_owner;
+            in_paragraph = !is_code;
+        } else {
+            in_owner = is_indented_content_owner(line)
+                || (in_owner && (in_paragraph || line.first() == Some(&' ')));
+            in_paragraph = !is_heading_or_break_line(line);
+        }
+        if is_code {
+            code_starts.insert(start);
+        }
+        if next >= words.len() {
+            break;
+        }
+        start = next;
+    }
+    code_starts
+}
+
+/// Length of the leading whitespace and reply quote prefix; the first words after it are never
+/// indented code (a send trims its text).
+fn leading_quote_prefix_len(c: &[char]) -> usize {
+    let mut p = 0;
+    while p < c.len() && c[p].is_whitespace() {
+        p += 1;
+    }
+    loop {
+        let mut q = p;
+        let mut quoted = 0;
+        loop {
+            if q >= c.len() || c[q] != '>' {
+                break;
+            }
+            let mut r = q + 1;
+            while r < c.len() && c[r] != '\n' && c[r] != '\r' {
+                r += 1;
+            }
+            if r >= c.len() {
+                break;
+            }
+            if c[r] == '\r' && c.get(r + 1) == Some(&'\n') {
+                r += 2;
+            } else {
+                r += 1;
+            }
+            while r < c.len() && matches!(c[r], ' ' | '\t') {
+                r += 1;
+            }
+            q = r;
+            quoted += 1;
+        }
+        if quoted == 0 || q >= c.len() {
+            break;
+        }
+        let mut r = q;
+        if c[r] == '\r' && c.get(r + 1) == Some(&'\n') {
+            r += 2;
+        } else if c[r] == '\n' || c[r] == '\r' {
+            r += 1;
+        } else {
+            break;
+        }
+        while r < c.len() && c[r].is_whitespace() {
+            r += 1;
+        }
+        p = r;
+    }
+    p
+}
+
+fn blank_indented_mentions(text: &str) -> String {
+    let c: Vec<char> = text.chars().collect();
+    let first = leading_quote_prefix_len(&c);
+    let words = &c[first..];
+    let fences = fence_ranges(words);
+    let code_starts = indented_code_line_starts(words, &fences);
+    if code_starts.is_empty() {
+        return text.to_string();
+    }
+    let mut out = c.clone();
+    let mut start = 0;
+    while start < c.len() {
+        let (end, next) = line_bounds(&c, start);
+        if start > first
+            && is_indented_code_line(&c[start..end])
+            && code_starts.contains(&(start - first))
+        {
+            for ch in &mut out[start..end] {
+                if *ch == '@' {
+                    *ch = ' ';
+                }
+            }
+        }
+        if next >= c.len() {
+            break;
+        }
+        start = next;
+    }
+    out.into_iter().collect()
 }
 
 fn blank_spans(c: &mut [char], end_of: fn(&[char], usize) -> Option<usize>) {
@@ -122,10 +590,8 @@ pub fn group_mention_body(
     )
 }
 
-// CJK runs the next word or full-width punctuation straight onto a name (`@Sage에게`, `@Sage，`).
-fn is_glued_end(after: &[char]) -> bool {
-    let Some(&c) = after.first() else { return false };
-    let cjk = matches!(
+fn is_cjk_char(c: char) -> bool {
+    matches!(
         c as u32,
         0x1100..=0x11FF
             | 0x2E80..=0x2FDF
@@ -146,18 +612,24 @@ fn is_glued_end(after: &[char]) -> bool {
             | 0x2A700..=0x2EBEF
             | 0x2F800..=0x2FA1F
             | 0x30000..=0x323AF
-    );
-    cjk || matches!(
-        c,
-        '\u{FF0C}'
-            | '\u{3001}'
-            | '\u{3002}'
-            | '\u{FF1A}'
-            | '\u{FF1B}'
-            | '\u{FF01}'
-            | '\u{FF1F}'
-            | '\u{FF09}'
     )
+}
+
+// CJK runs the next word or full-width punctuation straight onto a name (`@Sage에게`, `@Sage，`).
+fn is_glued_end(after: &[char]) -> bool {
+    let Some(&c) = after.first() else { return false };
+    is_cjk_char(c)
+        || matches!(
+            c,
+            '\u{FF0C}'
+                | '\u{3001}'
+                | '\u{3002}'
+                | '\u{FF1A}'
+                | '\u{FF1B}'
+                | '\u{FF01}'
+                | '\u{FF1F}'
+                | '\u{FF09}'
+        )
 }
 
 fn is_name_end(after: &[char]) -> bool {
@@ -188,22 +660,32 @@ pub fn extract_mentions(
     author_kind: &str,
     author_ref: &str,
 ) -> Vec<BotGroupMemberSummary> {
-    let masked: Vec<char> = mask_unaddressed(text).chars().collect();
+    let cleaned = blank_indented_mentions(text);
+    let masked: Vec<char> = mask_unaddressed(&cleaned).chars().collect();
+    let web_spans = web_address_spans(&masked);
     let mut matched = Vec::new();
     let mut seen = HashSet::new();
     let mut previous_end: Option<usize> = None;
 
     for i in 0..masked.len() {
-        if masked[i] != '@' || (i > 0 && is_mention_word_char(masked[i - 1])) {
+        if masked[i] != '@' {
+            continue;
+        }
+        if i > 0 && is_mention_word_char(masked[i - 1]) && !is_cjk_char(masked[i - 1]) {
             continue;
         }
         // `/`, `=` and `#` glue an `@` into a link (`example.org/@Alice`, `?to=@x`) unless right
-        // after a mention (`@Alice/@Bob`).
-        if i > 0
-            && matches!(masked[i - 1], '/' | '=' | '#')
-            && previous_end.is_none_or(|end| i - 1 > end)
-        {
-            continue;
+        // after a mention (`@Alice/@Bob`); CJK text inside a web address stays a link too.
+        if i > 0 && previous_end.is_none_or(|end| i - 1 > end) {
+            let previous = masked[i - 1];
+            if matches!(previous, '/' | '=' | '#') {
+                continue;
+            }
+            if is_cjk_char(previous)
+                && web_spans.iter().any(|&(from, to)| i - 1 >= from && i - 1 < to)
+            {
+                continue;
+            }
         }
         let rest = &masked[i + 1..];
         let mut longest_spelled = 0usize;

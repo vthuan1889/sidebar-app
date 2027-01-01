@@ -155,6 +155,86 @@ fn a_bot_reply_hands_off_to_the_member_named_after_a_quoted_path() {
     assert!(mentioned("see ```\n@alice\n``` done", "bot", "h/bob").is_empty());
 }
 
+#[test]
+fn tilde_fences_only_hide_mentions_from_a_line_or_list_start() {
+    for text in ["thanks~~~ @alice can you check?", "~~~ nice ~~~ @alice"] {
+        assert_eq!(owner_mentions(text), ["alice"], "{text:?}");
+    }
+    assert_eq!(owner_mentions("note~~~\n~~~\nfoo ~~~ bar\n@alice\n~~~\n@bob"), ["bob"]);
+    assert_eq!(owner_mentions("note~~~\n~~~~~\n~~~\n@alice\n~~~~~\n@bob"), ["bob"]);
+    assert_eq!(owner_mentions("~~~\n@alice\n~~~\n@bob"), ["bob"]);
+    assert_eq!(owner_mentions("  ~~~ts\n@alice\n  ~~~\n@bob"), ["bob"]);
+    assert_eq!(owner_mentions("1. - ~~~\n@alice\n~~~\n@bob"), ["bob"]);
+    assert!(owner_mentions("~~~\n@alice").is_empty());
+}
+
+#[test]
+fn double_backtick_code_spans_hide_mentions() {
+    assert_eq!(owner_mentions("Heads up ``@everyone`` x, @bob y"), ["bob"]);
+    assert_eq!(owner_mentions("Ask @bob about ``run `git status` with @alice please``"), ["bob"]);
+    assert_eq!(owner_mentions("`x ``y` @alice `` @bob"), ["alice", "bob"]);
+    assert_eq!(owner_mentions("@\"/a ``b/x.txt\" @alice see ``y``"), ["alice"]);
+}
+
+#[test]
+fn indented_code_blocks_hide_mentions_except_the_first_words() {
+    assert_eq!(owner_mentions("Example:\n\n    @everyone here\n    @alice too\n\n@bob check"), ["bob"]);
+    assert_eq!(owner_mentions("Example:\r\n\r\n\t@everyone\r\n@bob check"), ["bob"]);
+    assert_eq!(owner_mentions("# Title\n    @everyone\n@bob check"), ["bob"]);
+    assert_eq!(owner_mentions("```\nx\n```\n    @everyone\n@bob check"), ["bob"]);
+    assert_eq!(owner_mentions("Intro\n    @bob check"), ["bob"]);
+    assert_eq!(owner_mentions("- Review\n\n    @bob check"), ["bob"]);
+    assert_eq!(
+        owner_mentions("See:\n    ```js\n    a\n\n    @alice\n    ```\n@bob check"),
+        ["bob"]
+    );
+    assert_eq!(owner_mentions("    @everyone\n\n@bob check"), ["alice", "bob"]);
+    assert_eq!(owner_mentions("    @alice\n    @bob"), ["alice", "bob"]);
+    assert_eq!(
+        owner_mentions("> Replying to the earlier message from Alice:\n> hi\n\n    @bob look"),
+        ["bob"]
+    );
+    assert_eq!(
+        owner_mentions(
+            "> Replying to my earlier message:\n> hi\n\nSee:\n\n    @everyone\n\n@bob check"
+        ),
+        ["bob"]
+    );
+}
+
+#[test]
+fn longer_backtick_fences_close_only_at_a_run_as_long() {
+    for text in [
+        "````\nrun this:\n```\n@everyone hi\n````\n@alice over to you",
+        "````\n```\n@everyone\n`````\n@alice over to you",
+        "```\n@everyone\n``` @alice over to you",
+    ] {
+        assert_eq!(owner_mentions(text), ["alice"], "{text:?}");
+    }
+    for text in [
+        "Use ```` to wrap a block that has ``` inside, @bob",
+        "Use ```` to wrap a block that has ``` inside, @bob:\n````md\n```\n@everyone\n```\n````",
+        "- ```` wraps a block that has ``` inside, @bob:\n````md\n@everyone\n````",
+    ] {
+        assert_eq!(owner_mentions(text), ["bob"], "{text:?}");
+    }
+}
+
+#[test]
+fn a_mention_glued_after_cjk_text_resolves_unless_it_is_a_web_address() {
+    for text in [
+        "请@alice看一下",
+        "확인은@alice님",
+        "レビュー@aliceさん",
+        "前端/后端看https://example.com/目录，请@alice改",
+    ] {
+        assert_eq!(owner_mentions(text), ["alice"], "{text:?}");
+    }
+    assert_eq!(owner_mentions("@alice和@bob一起看"), ["alice", "bob"]);
+    assert_eq!(owner_mentions("请@everyone看"), ["alice", "bob"]);
+    assert!(owner_mentions("图标@2x和bob@alice https://example.com/目录@alice").is_empty());
+}
+
 struct Rig {
     eng: LocalEngine,
     paths: Paths,

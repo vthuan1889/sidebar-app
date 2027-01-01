@@ -271,7 +271,7 @@
 .ov-dot.st-waiting { background: var(--warn-ink, #f59e0b); }
 .ov-dot.st-unread,
 .ov-dot.st-read { background: var(--ok-ink, #10b981); }
-.ov-dot.pulse { animation: ovPulse 1.5s ease-in-out infinite; }
+.ov-dot.pulse { animation: ovPulse 1.5s steps(6, end) infinite; }
 
 @keyframes ovPulse {
 	0%, 100% { opacity: 1; transform: scale(1); }

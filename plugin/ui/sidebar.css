@@ -1173,7 +1173,7 @@
 .sb-bdot.st-working { background: var(--st-work); }
 .sb-bdot.st-done { background: var(--st-done); }
 .sb-bdot.st-waiting { background: var(--st-wait); }
-.sb-bdot.pulse { animation: sbPulse 1.5s ease-in-out infinite; }
+.sb-bdot.pulse { animation: sbPulse 1.5s steps(6, end) infinite; }
 
 .sb-bnum {
 	line-height: 1;
@@ -1632,7 +1632,7 @@
 .sb-tab-dot.st-unread { background: var(--st-done); }
 .sb-tab-dot.st-working { background: var(--st-work); }
 .sb-tab-dot.st-waiting { background: var(--st-wait); }
-.sb-tab-dot.pulse { animation: sbPulse 1.5s ease-in-out infinite; }
+.sb-tab-dot.pulse { animation: sbPulse 1.5s steps(6, end) infinite; }
 
 .sb-tab.cmd-only {
 	color: var(--sb-tab-cmd-ink);
@@ -2037,9 +2037,10 @@
 	background: var(--accent-ink);
 }
 
+/* steps(6, end): smooth easing redraws the whole window every frame; stepped timing keeps the pulse at a lower repaint rate. */
 .sb-dot.pulse,
 .sb-badge.pulse {
-	animation: sbPulse 1.5s ease-in-out infinite;
+	animation: sbPulse 1.5s steps(6, end) infinite;
 }
 
 @keyframes sbPulse {
@@ -2668,7 +2669,7 @@
 }
 
 .sb-bot-sdot.pulse {
-	animation: sbPulse 1.5s ease-in-out infinite;
+	animation: sbPulse 1.5s steps(6, end) infinite;
 }
 
 .sb-bot-body {

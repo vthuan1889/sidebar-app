@@ -2007,7 +2007,6 @@ local function project_host_status(h: any, bot_count: number): { [string]: any }
 		address = if type(h.address) == "string" then h.address else nil,
 		transport = tostring(h.transport or "unknown"),
 		online = h.online == true,
-		rtt_ms = tonumber(h.rtt_ms),
 		daemon_version = if type(h.daemon_version) == "string" then h.daemon_version else nil,
 		max_concurrent_workers = tonumber(h.max_concurrent_workers) or 0,
 		active_workers = tonumber(h.active_workers) or 0,
@@ -3086,6 +3085,19 @@ local function build_overview_bots_model(
 		}
 		else nil
 	return base
+end
+
+function M.sidebar_fingerprint(model: { [string]: any }): string?
+	local exact = model.now_sec
+	if type(exact) == "number" then
+		model.now_sec = exact - (exact % 60)
+	end
+	local ok, encoded = pcall(tern.json.encode, model)
+	model.now_sec = exact
+	if ok and type(encoded) == "string" then
+		return encoded
+	end
+	return nil
 end
 
 function M.build_sidebar_model(snap: any, bots_snap: any): { [string]: any }

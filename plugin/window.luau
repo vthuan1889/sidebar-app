@@ -35,6 +35,7 @@ local popout_nav_seq = 0
 local popout_poll_timer: TimerHandle? = nil
 local popout_hb_timer: TimerHandle? = nil
 local main_cmd_timer: TimerHandle? = nil
+local popout_poll = popout.new_poll_state()
 
 local last_sb_fp = ""
 local last_ov_fp = ""
@@ -63,7 +64,8 @@ local sync_views: (cx: WindowCx, force: boolean?) -> ()
 local open_overview: (cx: WindowCx, opts: any?) -> ()
 local close_overview: () -> ()
 local open_popout: (cx: WindowCx, opts: any?) -> ()
-local schedule_main_popout_poll: () -> ()
+local schedule_main_popout_tick: (delay_ms: number) -> ()
+local ensure_main_popout_poll: (cx: WindowCx?) -> ()
 local on_ui_event: (ev: { key: string, ev: string, value: string, [string]: any }, cx: WindowCx) -> ()
 
 local function safe_window_key(cx: WindowCx): string
@@ -87,38 +89,38 @@ local function apply_layout_css(override_width: number?)
 end
 
 local function update_sidebar_mount(snap: any, bots_snap: any, force: boolean?)
-	local model = state.build_sidebar_model(snap, bots_snap)
-	local ok_e, fp = pcall(tern.json.encode, model)
-	if not force and ok_e and type(fp) == "string" and fp == last_sb_fp then
-		return
-	end
-	last_sb_fp = if ok_e and type(fp) == "string" then fp else ""
-
-	if not sidebar_mounted then
-		if state.persisted.visible then
-			local ok_m = pcall(tern.ui.mount, "sidebar", {
-				ui = "sidebar",
-				slot = "sidebar.panel",
-				model = model,
-				event = on_ui_event,
-				closed = function(reason: string, err: string?)
-					sidebar_mounted = false
-					last_sb_fp = ""
-					if reason == "failed" then
-						tern.log.warn("sidebar-app sidebar mount failed:", tostring(err))
-					end
-				end,
-			})
-			sidebar_mounted = ok_m
-		end
-	else
-		if state.persisted.visible then
-			pcall(tern.ui.update, "sidebar", model)
-		else
+	if not state.persisted.visible then
+		if sidebar_mounted then
 			pcall(tern.ui.unmount, "sidebar")
 			sidebar_mounted = false
-			last_sb_fp = ""
 		end
+		last_sb_fp = ""
+		return
+	end
+	local model = state.build_sidebar_model(snap, bots_snap)
+	local fp = state.sidebar_fingerprint(model)
+	if not force and type(fp) == "string" and fp == last_sb_fp then
+		return
+	end
+	last_sb_fp = fp or ""
+
+	if not sidebar_mounted then
+		local ok_m = pcall(tern.ui.mount, "sidebar", {
+			ui = "sidebar",
+			slot = "sidebar.panel",
+			model = model,
+			event = on_ui_event,
+			closed = function(reason: string, err: string?)
+				sidebar_mounted = false
+				last_sb_fp = ""
+				if reason == "failed" then
+					tern.log.warn("sidebar-app sidebar mount failed:", tostring(err))
+				end
+			end,
+		})
+		sidebar_mounted = ok_m
+	else
+		pcall(tern.ui.update, "sidebar", model)
 	end
 end
 
@@ -171,7 +173,7 @@ sync_views = function(cx: WindowCx, force: boolean?)
 	apply_layout_css(nil)
 	update_sidebar_mount(snap, bots_snap, force)
 	update_overview_mount(snap, bots_snap, force)
-	if popout.is_popout_alive(my_window_key) then
+	if popout_poll.known_alive then
 		local pmodel = state.build_overview_model(
 			snap,
 			bots_snap,
@@ -337,8 +339,9 @@ open_popout = function(cx: WindowCx, opts: any?)
 			cx:toast("error", "Không thể mở cửa sổ riêng", tostring(err_nw))
 		end)
 	end
+	popout.poll_mark_pending(popout_poll, tern.now())
 	if not main_cmd_timer then
-		schedule_main_popout_poll()
+		schedule_main_popout_tick(100)
 	end
 end
 
@@ -1090,15 +1093,21 @@ on_ui_event = function(ev: { key: string, ev: string, value: string, [string]: a
 end
 
 -- ---------------------------------------------------------------------------
--- Periodic sweeps (agy 2s, tabless_working 30s)
+-- Periodic sweeps (agy 2s/12s, tabless_working 30s)
 -- ---------------------------------------------------------------------------
+local last_agy_refresh_ms = 0
+
 local function schedule_plan_tick()
 	tern.timer(2000, function(cx: WindowCx?)
 		if not cx or unloading then
 			plan_sweep_started = false
 			return
 		end
-		pcall(agy.refresh, cx)
+		local now_ms = tern.now()
+		if agy.should_refresh(last_agy_refresh_ms, now_ms) then
+			pcall(agy.refresh, cx)
+			last_agy_refresh_ms = tern.now()
+		end
 		if state.refresh_office_depts(os.time(), false) then
 			schedule_push(cx)
 		end
@@ -1128,6 +1137,7 @@ local function schedule_tabless_tick()
 		if last_snap and state.sweep_tabless_working(last_snap, os.time()) then
 			sync_views(cx, true)
 		end
+		ensure_main_popout_poll(cx)
 		schedule_tabless_tick()
 	end)
 end
@@ -1226,36 +1236,60 @@ local function schedule_popout_heartbeat()
 	end)
 end
 
-schedule_main_popout_poll = function()
+local function drain_popout_cmds(tcx: WindowCx)
+	local cmds = popout.drain_cmds()
+	if #cmds > 0 then
+		for _, cmd in ipairs(cmds) do
+			local payload = if type(cmd.payload) == "table" then cmd.payload else {}
+			payload.close_overview = nil
+			local ok_enc, enc = pcall(tern.json.encode, payload)
+			if ok_enc and type(enc) == "string" then
+				pcall(on_ui_event, { key = "act", ev = cmd.act, value = enc }, tcx)
+			end
+		end
+		pcall(sync_views, tcx, true)
+	end
+end
+
+schedule_main_popout_tick = function(delay_ms: number)
 	if main_cmd_timer then
 		main_cmd_timer:cancel()
 	end
-	local alive = popout.is_popout_alive(my_window_key)
-	if not alive then
-		popout.clear_model_cache()
-	end
-	local delay = if alive then 100 else 1000
-	main_cmd_timer = tern.timer(delay, function(tcx: WindowCx?)
+	main_cmd_timer = tern.timer(delay_ms, function(tcx: WindowCx?)
 		main_cmd_timer = nil
 		if unloading or popout_mode then
 			return
 		end
-		if tcx then
-			local cmds = popout.drain_cmds()
-			if #cmds > 0 then
-				for _, cmd in ipairs(cmds) do
-					local payload = if type(cmd.payload) == "table" then cmd.payload else {}
-					payload.close_overview = nil
-					local ok_enc, enc = pcall(tern.json.encode, payload)
-					if ok_enc and type(enc) == "string" then
-						pcall(on_ui_event, { key = "act", ev = cmd.act, value = enc }, tcx)
-					end
-				end
-				pcall(sync_views, tcx, true)
-			end
+		local was_alive = popout_poll.known_alive
+		local alive, st = popout.is_popout_alive(my_window_key)
+		local decision = popout.poll_tick(popout_poll, alive, st, tern.now(), os.time())
+		if tcx and decision.drain then
+			drain_popout_cmds(tcx)
 		end
-		schedule_main_popout_poll()
+		if decision.clear_cache then
+			popout.clear_model_cache()
+		end
+		if tcx and popout_poll.known_alive and not was_alive then
+			schedule_push(tcx)
+		end
+		if decision.poll_ms then
+			schedule_main_popout_tick(decision.poll_ms)
+		end
 	end)
+end
+
+ensure_main_popout_poll = function(cx: WindowCx?)
+	if main_cmd_timer then
+		return
+	end
+	local alive, st = popout.is_popout_alive(my_window_key)
+	local delay = popout.poll_boot(popout_poll, alive, st, os.time())
+	if delay then
+		schedule_main_popout_tick(delay)
+		if cx and popout_poll.known_alive then
+			schedule_push(cx)
+		end
+	end
 end
 
 local function boot(cx: WindowCx)
@@ -1325,6 +1359,8 @@ local function boot(cx: WindowCx)
 		schedule_push(dcx)
 	end)
 	pcall(agy.refresh, cx)
+	last_agy_refresh_ms = tern.now()
+	ensure_main_popout_poll(cx)
 	sync_views(cx, true)
 	if not plan_sweep_started then
 		plan_sweep_started = true
@@ -1334,7 +1370,6 @@ local function boot(cx: WindowCx)
 		tabless_sweep_started = true
 		schedule_tabless_tick()
 	end
-	schedule_main_popout_poll()
 end
 
 -- ---------------------------------------------------------------------------
@@ -1589,6 +1624,8 @@ tern.on("unload", function(_cx: WindowCx?)
 		main_cmd_timer:cancel()
 		main_cmd_timer = nil
 	end
+	popout_poll = popout.new_poll_state()
+	last_agy_refresh_ms = 0
 	popout.clear_model_cache()
 	if popout_mode then
 		local grace = if docking_out then 0 else 5

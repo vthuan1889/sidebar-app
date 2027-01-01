@@ -12,6 +12,7 @@ local AGY_SCAN_MAX = 4
 local AGY_DB_MIN_INTERVAL_MS = 1800
 local ACP_UNKNOWN_RESCAN_MS = 10000
 local AGY_SCREEN_RESCAN_MS = 1000
+local AGY_IDLE_POLL_MS = 12000
 
 M.SIDEBAR_TITLE = SIDEBAR_TITLE
 M.OVERVIEW_SESSION = "Kanban Tổng quan"
@@ -635,6 +636,7 @@ local acp_scan_cursor = 0
 local agy_debounce_timer: TimerHandle? = nil
 local agy_sessions_dir_ready = false
 local last_synced_agy_session: { [number]: string } = {}
+local fast_poll_needed = false
 
 local unloading = false
 local on_dirty_cb: ((WindowCx) -> ())? = nil
@@ -642,6 +644,10 @@ local on_dirty_cb: ((WindowCx) -> ())? = nil
 function M.init(on_dirty: (WindowCx) -> ())
 	unloading = false
 	on_dirty_cb = on_dirty
+end
+
+function M.should_refresh(last_ms: number, now_ms: number): boolean
+	return last_ms == 0 or fast_poll_needed or (now_ms - last_ms) >= AGY_IDLE_POLL_MS
 end
 
 local function notify_dirty(cx: WindowCx)
@@ -2205,6 +2211,22 @@ function M.refresh(cx: WindowCx)
 			refresh_agy_fts_async(cx, missing_fts_ids)
 		end
 	end
+	local needs_fast = #candidates > 0 or #acp_candidates > 0
+	if not needs_fast then
+		for _ in pairs(hook_by_pane) do
+			needs_fast = true
+			break
+		end
+	end
+	if not needs_fast then
+		for _, meta in pairs(agy_pane_cache) do
+			if meta.is_agy then
+				needs_fast = true
+				break
+			end
+		end
+	end
+	fast_poll_needed = needs_fast
 	if changed then
 		notify_dirty(cx)
 	end
@@ -2254,6 +2276,7 @@ end
 
 function M.cleanup()
 	unloading = true
+	fast_poll_needed = false
 	last_synced_agy_session = {}
 	if agy_debounce_timer then
 		agy_debounce_timer:cancel()

@@ -12,8 +12,24 @@ local trailing_timer: TimerHandle? = nil
 local trailing_model: { [string]: any }? = nil
 local MODEL_THROTTLE_MS = 140
 local CORRUPT_CMD_GRACE_MS = 5000
+local POLL_ALIVE_MS = 100
+local POLL_PENDING_MS = 100
+local POLL_RETRY_MS = 100
+local POLL_START_TIMEOUT_MS = 15000
 local cmd_seen: { [string]: number } = {}
 local cmd_executed: { [string]: boolean } = {}
+
+export type PollState = {
+	known_alive: boolean,
+	pending_until_ms: number,
+	retry_until_sec: number?,
+}
+
+export type PollDecision = {
+	drain: boolean,
+	clear_cache: boolean,
+	poll_ms: number?,
+}
 
 local function intent_path(): string
 	return tern.plugin.data .. "/popout-intent.json"
@@ -125,6 +141,77 @@ function M.write_state(
 		detail_tab = detail_tab,
 		reload_grace_until = grace,
 	})
+end
+
+function M.new_poll_state(): PollState
+	return {
+		known_alive = false,
+		pending_until_ms = 0,
+		retry_until_sec = nil,
+	}
+end
+
+function M.poll_mark_pending(state: PollState, now_ms: number)
+	state.pending_until_ms = now_ms + POLL_START_TIMEOUT_MS
+end
+
+function M.poll_boot(state: PollState, alive: boolean, st: { [string]: any }?, now_sec: number): number?
+	state.pending_until_ms = 0
+	if alive then
+		state.known_alive = true
+		state.retry_until_sec = nil
+		return POLL_ALIVE_MS
+	end
+	state.known_alive = false
+	local grace = if type(st) == "table" then tonumber(st.reload_grace_until) else nil
+	if grace and grace >= now_sec then
+		state.retry_until_sec = grace
+		return POLL_RETRY_MS
+	end
+	state.retry_until_sec = nil
+	return nil
+end
+
+function M.poll_tick(
+	state: PollState,
+	alive: boolean,
+	st: { [string]: any }?,
+	now_ms: number,
+	now_sec: number
+): PollDecision
+	if alive then
+		state.known_alive = true
+		state.pending_until_ms = 0
+		state.retry_until_sec = nil
+		return { drain = true, clear_cache = false, poll_ms = POLL_ALIVE_MS }
+	end
+	if state.known_alive then
+		state.known_alive = false
+		local pending_active = state.pending_until_ms > now_ms
+		if not pending_active then
+			state.pending_until_ms = 0
+		end
+		local grace = if type(st) == "table" then tonumber(st.reload_grace_until) else nil
+		local retry_active = grace ~= nil and grace >= now_sec
+		state.retry_until_sec = if retry_active then grace else nil
+		local next_poll = if pending_active then POLL_PENDING_MS elseif retry_active then POLL_RETRY_MS else nil
+		return { drain = true, clear_cache = true, poll_ms = next_poll }
+	end
+	if state.pending_until_ms > 0 then
+		if now_ms < state.pending_until_ms then
+			return { drain = true, clear_cache = false, poll_ms = POLL_PENDING_MS }
+		end
+		state.pending_until_ms = 0
+		return { drain = true, clear_cache = false, poll_ms = nil }
+	end
+	if state.retry_until_sec ~= nil then
+		if now_sec <= state.retry_until_sec then
+			return { drain = false, clear_cache = false, poll_ms = POLL_RETRY_MS }
+		end
+		state.retry_until_sec = nil
+		return { drain = true, clear_cache = false, poll_ms = nil }
+	end
+	return { drain = false, clear_cache = false, poll_ms = nil }
 end
 
 function M.is_popout_alive(my_window_key: string): (boolean, { [string]: any }?)

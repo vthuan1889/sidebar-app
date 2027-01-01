@@ -286,18 +286,412 @@ pub fn first_soul_purpose(soul: &str) -> String {
     String::new()
 }
 
+type BytePred = fn(u8) -> bool;
+
+#[derive(Clone, Copy)]
+enum Kind { Mixed, Either, Alnum, Any }
+
+#[derive(Clone, Copy)]
+enum Shape {
+    Run(&'static [u8], BytePred, usize, Kind, bool),
+    Legacy(&'static [u8], BytePred, usize, bool),
+    Pem, Jwt, SlackHook, DiscordHook, FeishuHook, OfficeHook, AzureHook,
+    Telegram, DiscordToken, SlackToken, GithubServer, GoogleOAuth, Sendgrid, Tailscale, Doppler, AwsKey,
+}
+
+fn word(b: u8) -> bool { b.is_ascii_alphanumeric() || b == b'_' }
+fn url(b: u8) -> bool { word(b) || b == b'-' }
+fn hex(b: u8) -> bool { matches!(b, b'0'..=b'9' | b'a'..=b'f') }
+fn word_slash(b: u8) -> bool { word(b) || matches!(b, b'+' | b'/' | b'-') }
+fn sentry(b: u8) -> bool { word(b) || matches!(b, b'=' | b'+' | b'/' | b'-') }
+fn sig(b: u8) -> bool { word(b) || matches!(b, b'%' | b'+' | b'/' | b'=' | b'-') }
+fn upper_digit(b: u8) -> bool { b.is_ascii_uppercase() || b.is_ascii_digit() }
+fn jwt_char(b: u8) -> bool { b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-') }
+fn digit(b: u8) -> bool { b.is_ascii_digit() }
+
+const SHAPES: &[Shape] = &[
+    Shape::Pem,
+    Shape::Legacy(b"sk-", url, 1, false),
+    Shape::Legacy(b"ghp_", word, 8, false),
+    Shape::Legacy(b"github_pat_", word, 8, false),
+    Shape::Legacy(b"xoxb-", word, 8, false),
+    Shape::Legacy(b"xapp-", word, 8, false),
+    Shape::Legacy(b"akia", url, 1, true),
+    Shape::Jwt,
+    Shape::SlackHook,
+    Shape::DiscordHook,
+    Shape::FeishuHook,
+    Shape::OfficeHook,
+    Shape::AzureHook,
+    Shape::Telegram,
+    Shape::DiscordToken,
+    Shape::SlackToken,
+    Shape::GithubServer,
+    Shape::GoogleOAuth,
+    Shape::Sendgrid,
+    Shape::Tailscale,
+    Shape::Doppler,
+    Shape::AwsKey,
+    Shape::Run(b"sk-ant-", url, 40, Kind::Either, false),
+    Shape::Run(b"sk-proj-", url, 40, Kind::Either, false),
+    Shape::Run(b"sk-svcacct-", url, 40, Kind::Either, false),
+    Shape::Run(b"sk-admin-", url, 40, Kind::Either, false),
+    Shape::Run(b"sk-or-v1-", hex, 64, Kind::Alnum, false),
+    Shape::Run(b"sk-", word, 32, Kind::Either, false),
+    Shape::Run(b"gsk_", word, 52, Kind::Mixed, false),
+    Shape::Run(b"hf_", word, 34, Kind::Mixed, false),
+    Shape::Run(b"r8_", word, 37, Kind::Mixed, false),
+    Shape::Run(b"xai-", word, 40, Kind::Either, true),
+    Shape::Run(b"lin_api_", word, 40, Kind::Either, true),
+    Shape::Run(b"ntn_", word, 40, Kind::Mixed, false),
+    Shape::Run(b"npm_", word, 36, Kind::Mixed, false),
+    Shape::Run(b"pypi-AgE", url, 50, Kind::Mixed, false),
+    Shape::Run(b"whsec_", word_slash, 32, Kind::Mixed, false),
+    Shape::Run(b"sk_live_", word, 24, Kind::Mixed, false),
+    Shape::Run(b"rk_live_", word, 24, Kind::Mixed, false),
+    Shape::Run(b"AIza", url, 35, Kind::Any, true),
+    Shape::Run(b"ghp_", word, 36, Kind::Either, false),
+    Shape::Run(b"gho_", word, 36, Kind::Either, false),
+    Shape::Run(b"ghu_", word, 36, Kind::Either, false),
+    Shape::Run(b"ghr_", word, 36, Kind::Either, false),
+    Shape::Run(b"ghs_", word, 36, Kind::Either, false),
+    Shape::Run(b"github_pat_", word, 36, Kind::Either, false),
+    Shape::Run(b"glpat-", url, 20, Kind::Mixed, false),
+    Shape::Run(b"gldt-", url, 20, Kind::Mixed, false),
+    Shape::Run(b"glrt-", url, 20, Kind::Mixed, false),
+    Shape::Run(b"glcbt-", url, 20, Kind::Mixed, false),
+    Shape::Run(b"glft-", url, 20, Kind::Mixed, false),
+    Shape::Run(b"glagent-", url, 20, Kind::Mixed, false),
+    Shape::Run(b"glsoat-", url, 20, Kind::Mixed, false),
+    Shape::Run(b"doop_v1_", hex, 64, Kind::Alnum, false),
+    Shape::Run(b"dopt_v1_", hex, 64, Kind::Alnum, false),
+    Shape::Run(b"dor_v1_", hex, 64, Kind::Alnum, false),
+    Shape::Run(b"sb_secret_", url, 22, Kind::Mixed, false),
+    Shape::Run(b"sbp_", hex, 40, Kind::Alnum, false),
+    Shape::Run(b"shpat_", word, 32, Kind::Alnum, false),
+    Shape::Run(b"shprt_", word, 32, Kind::Alnum, false),
+    Shape::Run(b"shpt_", word, 32, Kind::Alnum, false),
+    Shape::Run(b"sntrys_eyJ", sentry, 80, Kind::Any, false),
+    Shape::Run(b"ops_eyJ", sentry, 200, Kind::Any, false),
+    Shape::Run(b"orcawh_", url, 43, Kind::Any, false),
+];
+
+fn starts(b: &[u8], at: usize, needle: &[u8]) -> bool { b.get(at..at + needle.len()) == Some(needle) }
+fn find_ci(b: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || from >= b.len() { return None; }
+    b.get(from..)?.windows(needle.len()).position(|w| w.eq_ignore_ascii_case(needle)).map(|o| from + o)
+}
+fn start_ok(b: &[u8], at: usize) -> bool { at == 0 || !b[at - 1].is_ascii_alphanumeric() }
+fn end_ok(b: &[u8], end: usize) -> bool {
+    end >= b.len() || !(b[end].is_ascii_alphanumeric() || matches!(b[end], b'_' | b'-'))
+}
+fn run(b: &[u8], at: usize, class: BytePred) -> usize {
+    b.get(at..).map_or(0, |rest| rest.iter().take_while(|&&x| class(x)).count())
+}
+fn ends_ci(s: &[u8], suffix: &[u8]) -> bool {
+    s.len() >= suffix.len() && s[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+}
+fn kind_ok(w: &[u8], kind: Kind) -> bool {
+    let (lo, up, di, al) = (
+        w.iter().any(|b| b.is_ascii_lowercase()),
+        w.iter().any(|b| b.is_ascii_uppercase()),
+        w.iter().any(|b| b.is_ascii_digit()),
+        w.iter().any(|b| b.is_ascii_alphabetic()),
+    );
+    match kind {
+        Kind::Any => true,
+        Kind::Mixed => lo && up,
+        Kind::Either => (lo && up) || (di && al),
+        Kind::Alnum => di && al,
+    }
+}
+fn run_ok(b: &[u8], at: usize, class: BytePred, min: usize, kind: Kind) -> bool {
+    let len = run(b, at, class);
+    len >= min && kind_ok(&b[at..at + len.min(min.clamp(1, 41))], kind)
+}
+
+fn has_jwt(b: &[u8]) -> bool {
+    let mut from = 0;
+    while let Some(pos) = find_ci(b, from, b"eyJ") {
+        let start = pos + 3;
+        let header = run(b, start, jwt_char);
+        let payload = start + header + 1;
+        if header >= 10 && b.get(start + header) == Some(&b'.') {
+            let body = run(b, payload, jwt_char);
+            if body >= 10 && b.get(payload + body) == Some(&b'.')
+                && run(b, payload + body + 1, jwt_char) >= 10 { return true; }
+        }
+        from = pos + 1;
+    }
+    false
+}
+fn is_uuid_at(b: &[u8], at: usize) -> bool {
+    let mut pos = at;
+    for (i, len) in [8usize, 4, 4, 4, 12].into_iter().enumerate() {
+        if !b.get(pos..pos + len).is_some_and(|p| p.iter().all(|x| x.is_ascii_hexdigit())) { return false; }
+        pos += len;
+        if i < 4 {
+            if b.get(pos) != Some(&b'-') { return false; }
+            pos += 1;
+        }
+    }
+    true
+}
+fn has_slack_hook(b: &[u8]) -> bool {
+    let mut from = 0;
+    while let Some(pos) = find_ci(b, from, b"hooks.slack") {
+        from = pos + 1;
+        let mut j = pos + 11;
+        if starts(b, j, b"-gov") { j += 4; }
+        if !starts(b, j, b".com/") { continue; }
+        j += 5;
+        if !(starts(b, j, b"services/") || starts(b, j, b"triggers/")) { continue; }
+        j += 9;
+        let first = run(b, j, upper_digit);
+        if first < 8 || b.get(j + first) != Some(&b'/') { continue; }
+        j += first + 1;
+        let second = run(b, j, word);
+        if second < 8 || b.get(j + second) != Some(&b'/') { continue; }
+        if run_ok(b, j + second + 1, word, 24, Kind::Either) { return true; }
+    }
+    false
+}
+fn has_discord_hook(b: &[u8]) -> bool {
+    for host in [&b"discord.com/api/"[..], &b"discordapp.com/api/"[..]] {
+        let mut from = 0;
+        while let Some(pos) = find_ci(b, from, host) {
+            from = pos + 1;
+            let mut j = pos + host.len();
+            if b.get(j) == Some(&b'v') {
+                let d = run(b, j + 1, digit);
+                if d > 0 && b.get(j + 1 + d) == Some(&b'/') { j += d + 2; }
+            }
+            if !starts(b, j, b"webhooks/") { continue; }
+            j += 9;
+            let id = run(b, j, digit);
+            if !(17..=20).contains(&id) || b.get(j + id) != Some(&b'/') { continue; }
+            if run_ok(b, j + id + 1, url, 60, Kind::Either) { return true; }
+        }
+    }
+    false
+}
+fn has_feishu_hook(b: &[u8]) -> bool {
+    for host in [&b"open.feishu.cn/open-apis/bot/"[..], &b"open.larksuite.com/open-apis/bot/"[..]] {
+        if let Some(pos) = find_ci(b, 0, host) {
+            let mut j = pos + host.len();
+            if starts(b, j, b"v2/") { j += 3; }
+            if starts(b, j, b"hook/") && is_uuid_at(b, j + 5) { return true; }
+        }
+    }
+    false
+}
+fn has_office_hook(b: &[u8]) -> bool {
+    let Some(pos) = find_ci(b, 0, b"webhook.office.com/webhookb2/") else { return false; };
+    let mut j = pos + 29;
+    if !is_uuid_at(b, j) { return false; }
+    j += 36;
+    if b.get(j) != Some(&b'@') || !is_uuid_at(b, j + 1) { return false; }
+    j += 37;
+    if !starts(b, j, b"/IncomingWebhook/") { return false; }
+    j += 17;
+    if run(b, j, |x| x.is_ascii_hexdigit()) != 32 { return false; }
+    b.get(j + 32) == Some(&b'/') && is_uuid_at(b, j + 33)
+}
+fn has_azure_hook(b: &[u8]) -> bool {
+    for host in [&b"logic.azure.com"[..], &b"api.powerplatform.com"[..]] {
+        let mut from = 0;
+        while let Some(pos) = find_ci(b, from, host) {
+            from = pos + 1;
+            let limit = (pos + host.len() + 600).min(b.len());
+            let mut j = pos + host.len();
+            while j + 5 <= limit {
+                if matches!(b[j], b'?' | b'&' | b';') && starts(b, j + 1, b"sig=")
+                    && run_ok(b, j + 5, sig, 36, Kind::Mixed) { return true; }
+                j += 1;
+            }
+        }
+    }
+    false
+}
+fn has_sendgrid(b: &[u8], at: usize) -> bool {
+    if !starts(b, at, b"SG.") || !run_ok(b, at + 3, url, 22, Kind::Mixed) { return false; }
+    let dot = at + 3 + run(b, at + 3, url);
+    b.get(dot) == Some(&b'.') && run(b, dot + 1, url) >= 43
+}
+fn has_google_oauth(b: &[u8], at: usize) -> bool {
+    if starts(b, at, b"GOCSPX-") { return run_ok(b, at + 7, url, 28, Kind::Mixed); }
+    if starts(b, at, b"ya29.") {
+        let mut j = at + 5;
+        let p = run(b, j, url);
+        if p <= 20 && b.get(j + p) == Some(&b'.') { j += p + 1; }
+        return run_ok(b, j, url, 40, Kind::Mixed);
+    }
+    if starts(b, at, b"1//") && (at == 0 || !matches!(b[at - 1], b'+' | b'/')) {
+        let len = run(b, at + 3, url);
+        let w = &b[at + 3..at + 3 + len.min(40)];
+        return len >= 40 && w.iter().any(|x| x.is_ascii_digit())
+            && w.iter().any(|x| x.is_ascii_lowercase()) && w.iter().any(|x| x.is_ascii_uppercase());
+    }
+    false
+}
+fn has_telegram(b: &[u8], at: usize) -> bool {
+    if at > 0 && (b[at - 1].is_ascii_alphanumeric() || b[at - 1] == b'_') { return false; }
+    let d = run(b, at, digit);
+    if !(5..=15).contains(&d) || b.get(at + d) != Some(&b':') || telegram_in_ref(b, at) { return false; }
+    let start = at + d + 1;
+    let body = run(b, start, url);
+    if !(34..=35).contains(&body) { return false; }
+    let w = &b[start..start + body.min(35)];
+    if !(w.iter().any(|x| x.is_ascii_lowercase()) && w.iter().any(|x| x.is_ascii_uppercase())) { return false; }
+    let end = start + body;
+    end_ok(b, end) && !followed_by_code_ext(b, end)
+}
+fn telegram_in_ref(b: &[u8], at: usize) -> bool {
+    if at == 0 || !matches!(b[at - 1], b':' | b'.' | b'/') { return false; }
+    let prefix = &b[at.saturating_sub(41)..at - 1];
+    if [&b"token"[..], b"bot", b"key", b"telegram"].iter().any(|l| ends_ci(prefix, l)) { return false; }
+    let trimmed = prefix.strip_suffix(b":").unwrap_or(prefix);
+    let d = trimmed.iter().rev().take_while(|x| x.is_ascii_digit()).count();
+    if (1..=6).contains(&d) {
+        let before = &trimmed[..trimmed.len() - d];
+        if before.is_empty() || before.last() == Some(&b':') { return false; }
+    }
+    true
+}
+fn followed_by_code_ext(b: &[u8], end: usize) -> bool {
+    let rest = &b[end.min(b.len())..];
+    [&b".ts"[..], b".tsx", b".js", b".jsx", b".py", b".go", b".rs", b".java", b".kt", b".swift", b".cs"]
+        .iter()
+        .any(|ext| rest.get(..ext.len()).is_some_and(|s| s.eq_ignore_ascii_case(ext)))
+}
+fn has_discord_token(b: &[u8], at: usize) -> bool {
+    let (mut j, mut groups) = (at, 0);
+    while groups < 6 {
+        let Some(ch) = b.get(j..j + 4) else { break; };
+        if !matches!(ch[0], b'M' | b'N' | b'O')
+            || !matches!(ch[1], b'D' | b'T' | b'j' | b'z')
+            || !matches!(ch[2], b'A' | b'E' | b'I' | b'M' | b'Q' | b'U' | b'Y' | b'c' | b'g' | b'k')
+            || !matches!(ch[3], b'w' | b'x' | b'y' | b'z' | b'0'..=b'5') { break; }
+        j += 4;
+        groups += 1;
+    }
+    if groups < 5 { return false; }
+    for _ in 0..3 {
+        if b.get(j).is_some_and(|x| url(*x)) { j += 1; }
+    }
+    if b.get(j) != Some(&b'.') { return false; }
+    j += 1;
+    let middle = run(b, j, url);
+    if middle < 6 || b.get(j + middle) != Some(&b'.') { return false; }
+    run_ok(b, j + middle + 1, url, 27, Kind::Mixed)
+}
+fn has_slack_token(b: &[u8], at: usize) -> bool {
+    let mut j = at;
+    if starts(b, j, b"xoxe.") { j += 5; }
+    let prefix = if starts(b, j, b"xox") && b.get(j + 3).is_some_and(|x| b"abeoprs".contains(x)) {
+        j + 4
+    } else if starts(b, j, b"xapp") || starts(b, j, b"xwfp") {
+        j + 4
+    } else { return false; };
+    if b.get(prefix) != Some(&b'-') { return false; }
+    j = prefix + 1;
+    for _ in 0..4 {
+        let d = run(b, j, digit);
+        if d == 0 || b.get(j + d) != Some(&b'-') { break; }
+        j += d + 1;
+    }
+    run_ok(b, j, url, 20, Kind::Either)
+}
+fn has_github_server(b: &[u8], at: usize) -> bool {
+    if !starts(b, at, b"ghs_") { return false; }
+    let d = run(b, at + 4, digit);
+    if !(1..=12).contains(&d) { return false; }
+    let mut j = at + 4 + d;
+    if !starts(b, j, b"_eyJ") { return false; }
+    j += 4;
+    let header = run(b, j, jwt_char);
+    if header < 10 || b.get(j + header) != Some(&b'.') { return false; }
+    j += header + 1;
+    let payload = run(b, j, jwt_char);
+    payload >= 10 && b.get(j + payload) == Some(&b'.') && run(b, j + payload + 1, jwt_char) >= 10
+}
+fn has_tailscale(b: &[u8], at: usize) -> bool {
+    if !starts(b, at, b"tskey-") { return false; }
+    let j = at + 6;
+    let Some(kind) = ["api", "auth", "client", "scim", "webhook"].iter().find(|k| starts(b, j, k.as_bytes())) else {
+        return false;
+    };
+    let j = j + kind.len();
+    let id = run(b, j + 1, |x| x.is_ascii_alphanumeric());
+    b.get(j) == Some(&b'-') && id >= 10 && b.get(j + 1 + id) == Some(&b'-')
+        && run_ok(b, j + 2 + id, word, 18, Kind::Either)
+}
+fn has_doppler(b: &[u8], at: usize) -> bool {
+    if !starts(b, at, b"dp.") { return false; }
+    let class = |x: u8| x.is_ascii_lowercase() || x.is_ascii_digit() || matches!(x, b'_' | b'-');
+    let mut j = at + 3;
+    let seg = run(b, j, class);
+    if seg == 0 || b.get(j + seg) != Some(&b'.') { return false; }
+    j += seg + 1;
+    if starts(b, j, b"st.") {
+        let sub = run(b, j + 3, class);
+        if !(2..=35).contains(&sub) || b.get(j + 3 + sub) != Some(&b'.') { return false; }
+        j += 4 + sub;
+    }
+    run_ok(b, j, word, 40, Kind::Mixed)
+}
+fn matches_shape(b: &[u8], at: usize, shape: Shape) -> bool {
+    match shape {
+        Shape::Pem => b.windows(11).any(|w| w.eq_ignore_ascii_case(b"-----begin ")),
+        Shape::Legacy(prefix, class, min, ci) => {
+            if at > 0 && (b[at - 1].is_ascii_alphanumeric() || b[at - 1] == b'_') { return false; }
+            let hit = if ci {
+                b.get(at..at + prefix.len()).is_some_and(|s| s.eq_ignore_ascii_case(prefix))
+            } else { starts(b, at, prefix) };
+            hit && run(b, at + prefix.len(), class) >= min
+        }
+        Shape::Run(prefix, class, min, kind, need_end) => {
+            if !starts(b, at, prefix) { return false; }
+            let start = at + prefix.len();
+            let len = run(b, start, class);
+            len >= min && kind_ok(&b[start..start + len.min(min.clamp(1, 41))], kind)
+                && (!need_end || end_ok(b, start + len))
+        }
+        Shape::Jwt => has_jwt(b),
+        Shape::SlackHook => has_slack_hook(b),
+        Shape::DiscordHook => has_discord_hook(b),
+        Shape::FeishuHook => has_feishu_hook(b),
+        Shape::OfficeHook => has_office_hook(b),
+        Shape::AzureHook => has_azure_hook(b),
+        Shape::Telegram => has_telegram(b, at),
+        Shape::DiscordToken => has_discord_token(b, at),
+        Shape::SlackToken => has_slack_token(b, at),
+        Shape::GithubServer => has_github_server(b, at),
+        Shape::GoogleOAuth => has_google_oauth(b, at),
+        Shape::Sendgrid => has_sendgrid(b, at),
+        Shape::Tailscale => has_tailscale(b, at),
+        Shape::Doppler => has_doppler(b, at),
+        Shape::AwsKey => (starts(b, at, b"AKIA") || starts(b, at, b"ASIA"))
+            && run(b, at + 4, upper_digit) >= 16
+            && end_ok(b, at + 4 + run(b, at + 4, upper_digit)),
+    }
+}
+fn is_global(shape: Shape) -> bool {
+    matches!(shape, Shape::Pem | Shape::Jwt | Shape::SlackHook | Shape::DiscordHook
+        | Shape::FeishuHook | Shape::OfficeHook | Shape::AzureHook)
+}
 pub fn looks_like_secret(text: &str) -> bool {
-    let prefixes = [
-        "sk-",
-        "ghp_",
-        "github_pat_",
-        "xoxb-",
-        "xapp-",
-        "akia",
-        "-----begin ",
-    ];
-    let lower = text.to_ascii_lowercase();
-    prefixes.iter().any(|p| lower.contains(p))
+    let b = text.as_bytes();
+    for &shape in SHAPES {
+        if is_global(shape) && matches_shape(b, 0, shape) { return true; }
+    }
+    for i in 0..b.len() {
+        if !start_ok(b, i) { continue; }
+        for &shape in SHAPES {
+            if !is_global(shape) && matches_shape(b, i, shape) { return true; }
+        }
+    }
+    false
 }
 
 pub fn memory_add(db: &Db, home_dir: &Path, bot: &BotRecord, fact: &str) -> Result<String, String> {

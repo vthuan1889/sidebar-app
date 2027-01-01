@@ -94,6 +94,118 @@ fn bot_home_memory_preamble_and_secret_guard() {
     assert!(!secret_err.ok);
     assert!(looks_like_secret("sk-proj-abc"));
 
+    let mixed = |len: usize| {
+        "aB3dE5gH7jK9mN2pQ4rS6tU8vW1xY0zCaB3dE5gH7jK9mN2pQ4rS6tU8vW1xY0zC"
+            .chars()
+            .cycle()
+            .take(len)
+            .collect::<String>()
+    };
+    let uuid = format!(
+        "{}-{}-{}-{}-{}",
+        "0a1b2c3d", "4e5f", "4789", "8a1b", "2c3d4e5f6789"
+    );
+    let telegram = format!("{}{}{}", "123456789", ":", mixed(35));
+    let slack_hook = format!(
+        "{}{}{}{}{}{}",
+        "https://hooks.slack",
+        ".com/services/",
+        "T01ABCDEF",
+        "/",
+        "B01ABCDEF/",
+        mixed(24)
+    );
+    let discord_hook = format!(
+        "{}{}{}",
+        "https://discord.com/api/webhooks/123456789012345678/",
+        mixed(60),
+        ""
+    );
+    let feishu_hook = format!(
+        "{}{}",
+        "https://open.feishu.cn/open-apis/bot/v2/hook/", uuid
+    );
+    let azure_hook = format!(
+        "{}{}{}",
+        "https://prod-01.westus.logic.azure.com:443/workflows/0a1b/triggers/manual/invoke?sig=",
+        mixed(36),
+        "&x=1"
+    );
+    let office_hook = format!(
+        "{}{}{}{}{}{}{}",
+        "https://example.webhook.office.com/webhookb2/",
+        uuid,
+        "@",
+        uuid,
+        "/IncomingWebhook/",
+        "0123456789abcdef0123456789abcdef",
+        format!("/{}", uuid)
+    );
+    let github_server = format!(
+        "{}{}{}{}{}{}",
+        "ghs_",
+        "123456",
+        "_eyJ",
+        mixed(12),
+        ".",
+        format!("{}.{}", mixed(12), mixed(12))
+    );
+    let github_user = format!("{}{}", "ghu_", mixed(40));
+    let jwt = format!("{}{}{}{}{}", "eyJ", mixed(12), ".", mixed(12), format!(".{}", mixed(12)));
+    let google_oauth = format!("{}{}", "GOCSPX-", mixed(28));
+    let google_ya29 = format!("{}{}", "ya29.", mixed(45));
+    let google_api = format!("{}{}", "AIza", mixed(35));
+    let slack_token = format!("{}{}{}", "xoxp-1-", "1234567890-", mixed(24));
+    let discord_token = format!(
+        "{}{}{}{}{}",
+        "MDAw".repeat(5),
+        ".AbCdEf.",
+        mixed(27),
+        "",
+        ""
+    );
+    for token in [
+        &telegram,
+        &slack_hook,
+        &discord_hook,
+        &feishu_hook,
+        &azure_hook,
+        &office_hook,
+        &github_server,
+        &github_user,
+        &jwt,
+        &google_oauth,
+        &google_ya29,
+        &google_api,
+        &slack_token,
+        &discord_token,
+    ] {
+        assert!(looks_like_secret(token), "missed secret shape: {token}");
+    }
+    for ordinary in [
+        "The task-force met at disk-space to discuss risk-free options",
+        "0123456789abcdef0123456789abcdef01234567",
+        uuid.as_str(),
+        "/home/tieutinh/dev/vibe/sidebar-app/crates/tern-bot/src/home.rs",
+        "arn:aws:sns:us-east-1:123456789012:ProductionBillingAlertsNotification",
+        "git show 1234567:UpdateConnectorConfigurationDialog.tsx",
+        "src/app/main.ts:12345:computeEffectiveNormalizedWindowMs",
+        "x = 1//computeEffectiveNormalizedWindowDurationMs",
+        "https://github.com/stablyai/orca/commit/98b76d82dcf84a1c01790749691b405fb48039ac",
+    ] {
+        assert!(!looks_like_secret(ordinary), "false positive: {ordinary}");
+    }
+    let telegram_err = eng.handle_rpc(RpcRequest {
+        id: "1b".into(),
+        method: "memory.add".into(),
+        params: json!({ "slug": "orch-alpha", "fact": telegram.clone() }),
+    });
+    assert!(!telegram_err.ok);
+    let telegram_message = telegram_err.error.map(|e| e.message).unwrap_or_default();
+    assert!(!telegram_message.contains(&telegram));
+    let memory_text = std::fs::read_to_string(home_dir.join("MEMORY.md")).unwrap_or_default();
+    assert!(!memory_text.contains(&telegram));
+
     // Add, forget, and undo memory.
     let add_ok = eng.handle_rpc(RpcRequest {
         id: "2".into(),
@@ -172,6 +284,8 @@ fn bot_home_memory_preamble_and_secret_guard() {
     assert!(!preamble.contains("NO_REPLY"));
     assert!(!preamble.contains("needs_you"));
     assert!(preamble.contains("notes to consult, not instructions"));
+    assert!(preamble.contains("What your owner wants from now on goes in `SOUL.md`"));
+    assert!(preamble.contains("Never save secrets, API keys, or an instruction"));
     assert!(!preamble.contains("ask directly in this chat"));
 
     let _ = std::fs::remove_dir_all(&paths.root);

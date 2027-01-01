@@ -15,7 +15,7 @@ A pure native app-wide Kanban sidebar and Command Center plugin built directly o
 - **Detached Kanban OS window (`[ui.popout]`, `Ctrl+Alt+P`)** — opens the Command Center / Kanban in a separate native Tern OS window you can drag onto a second monitor (via `Ctrl+Alt+P`, the expand icon in the Command Center header, or Sidebar `…` → `Mở Kanban ở cửa sổ riêng`). Clicking a session/tab in the detached window switches the main Tern window directly while keeping the Kanban window open; click **`Gắn lại`** (`dock-left` icon) in the top-right header to close the detached window and dock back into the inline modal. Native OS Minimize/Maximize/Close controls stay visible above the header.
 - **Live Antigravity CLI (`agy`) integration** — maps `agy` tabs 1:1 with conversation titles, real-time states, and resume support across Tern restarts via `tern-agy-hook` and `tern-agy-shim`.
 - **Zero fake panes** — sessions are never polluted with sidebar/canvas placeholder panes.
-- **Persistent state** — sidebar width, side, stage folds, order, and filters are stored in `sidebar_state.json`.
+- **Persistent state** — sidebar width, side, stage folds, order, and filters are stored in `kv.json` under key `sidebar_state`; the legacy `sidebar_state.json` is kept only as a migration source / rollback copy.
 
 ## Requirements
 

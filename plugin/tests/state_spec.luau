@@ -5,7 +5,18 @@
 local files: { [string]: string } = {}
 local dirs: { [string]: boolean } = {}
 
--- Minimal JSON encoder/decoder for standalone mock environment if not provided by Tern.
+local function json_escape(s: string): string
+	return '"' .. string.gsub(s, '[%c"\\]', function(c: string)
+		if c == '"' then return '\\"' end
+		if c == "\\" then return "\\\\" end
+		if c == "\n" then return "\\n" end
+		if c == "\r" then return "\\r" end
+		if c == "\t" then return "\\t" end
+		return string.format("\\u%04x", string.byte(c))
+	end) .. '"'
+end
+
+-- Minimal JSON encoder/decoder mirroring Tern's JSON conversion for mocked tern.
 local function mock_json_encode(val: any): string
 	local t = type(val)
 	if val == nil then
@@ -15,60 +26,262 @@ local function mock_json_encode(val: any): string
 	elseif t == "number" then
 		return tostring(val)
 	elseif t == "string" then
-		return '"' .. string.gsub(val, '["\\]', "\\%0") .. '"'
+		return json_escape(val)
 	elseif t == "table" then
 		local n = 0
+		local is_array = true
 		for k in pairs(val) do
-			if type(k) ~= "number" or k < 1 or k ~= math.floor(k) then
-				n = -1
-				break
-			end
 			n += 1
+			if type(k) ~= "number" or k < 1 or k ~= math.floor(k) then
+				is_array = false
+			end
 		end
-		local parts = {}
-		if n == #val and n >= 0 then
-			for i = 1, #val do
-				table.insert(parts, mock_json_encode(val[i]))
+		if is_array and n > 0 then
+			for i = 1, n do
+				if val[i] == nil then
+					is_array = false
+					break
+				end
+			end
+		end
+		if is_array and n > 0 then
+			local parts = {}
+			for i = 1, n do
+				parts[i] = mock_json_encode(val[i])
 			end
 			return "[" .. table.concat(parts, ",") .. "]"
 		end
+		local items = {}
 		for k, v in pairs(val) do
-			if v ~= nil then
-				table.insert(parts, '"' .. tostring(k) .. '":' .. mock_json_encode(v))
+			if type(k) == "number" or type(k) == "string" then
+				table.insert(items, { tostring(k), v })
 			end
+		end
+		table.sort(items, function(a: any, b: any) return a[1] < b[1] end)
+		local parts = {}
+		for _, kv in ipairs(items) do
+			table.insert(parts, json_escape(kv[1]) .. ":" .. mock_json_encode(kv[2]))
 		end
 		return "{" .. table.concat(parts, ",") .. "}"
 	end
-	return "null"
+	error("cannot encode " .. t)
+end
+
+local function mock_json_decode(s: string): any
+	local pos = 1
+	local function skip_ws()
+		pos = string.find(s, "[^ \t\r\n]", pos) or (#s + 1)
+	end
+	local parse_value: () -> any
+	local function parse_string(): string
+		pos += 1
+		local out = {}
+		while true do
+			local c = string.sub(s, pos, pos)
+			if c == "" then error("unterminated string") end
+			if c == '"' then
+				pos += 1
+				break
+			end
+			if c == "\\" then
+				local esc = string.sub(s, pos + 1, pos + 1)
+				pos += 2
+				if esc == '"' or esc == "\\" or esc == "/" then
+					table.insert(out, esc)
+				elseif esc == "b" then
+					table.insert(out, "\b")
+				elseif esc == "f" then
+					table.insert(out, "\f")
+				elseif esc == "n" then
+					table.insert(out, "\n")
+				elseif esc == "r" then
+					table.insert(out, "\r")
+				elseif esc == "t" then
+					table.insert(out, "\t")
+				elseif esc == "u" then
+					local hex = string.sub(s, pos, pos + 3)
+					pos += 4
+					local code = tonumber(hex, 16) :: number
+					if code < 0x80 then
+						table.insert(out, string.char(code))
+					elseif code < 0x800 then
+						table.insert(out, string.char(0xC0 + math.floor(code / 0x40), 0x80 + code % 0x40))
+					else
+						table.insert(out, string.char(
+							0xE0 + math.floor(code / 0x1000),
+							0x80 + math.floor(code / 0x40) % 0x40,
+							0x80 + code % 0x40
+						))
+					end
+				else
+					error("bad escape")
+				end
+			else
+				table.insert(out, c)
+				pos += 1
+			end
+		end
+		return table.concat(out)
+	end
+	local function parse_number(): number
+		local start = pos
+		local _, e = string.find(s, "-?%d+%.?%d*[eE]?[%+%-]?%d*", pos)
+		if not e then error("bad number") end
+		pos = e + 1
+		return tonumber(string.sub(s, start, e)) :: number
+	end
+	local function parse_array(): { any }
+		pos += 1
+		local arr = {}
+		skip_ws()
+		if string.sub(s, pos, pos) == "]" then
+			pos += 1
+			return arr
+		end
+		while true do
+			skip_ws()
+			table.insert(arr, parse_value())
+			skip_ws()
+			local c = string.sub(s, pos, pos)
+			if c == "," then
+				pos += 1
+			elseif c == "]" then
+				pos += 1
+				break
+			else
+				error("bad array")
+			end
+		end
+		return arr
+	end
+	local function parse_object(): { [string]: any }
+		pos += 1
+		local obj = {}
+		skip_ws()
+		if string.sub(s, pos, pos) == "}" then
+			pos += 1
+			return obj
+		end
+		while true do
+			skip_ws()
+			if string.sub(s, pos, pos) ~= '"' then error("bad object key") end
+			local k = parse_string()
+			skip_ws()
+			if string.sub(s, pos, pos) ~= ":" then error("bad colon") end
+			pos += 1
+			skip_ws()
+			local v = parse_value()
+			if v ~= nil then
+				obj[k] = v
+			end
+			skip_ws()
+			local c = string.sub(s, pos, pos)
+			if c == "," then
+				pos += 1
+			elseif c == "}" then
+				pos += 1
+				break
+			else
+				error("bad object")
+			end
+		end
+		return obj
+	end
+	parse_value = function(): any
+		skip_ws()
+		local c = string.sub(s, pos, pos)
+		if c == "{" then
+			return parse_object()
+		elseif c == "[" then
+			return parse_array()
+		elseif c == '"' then
+			return parse_string()
+		elseif c == "t" then
+			pos += 4
+			return true
+		elseif c == "f" then
+			pos += 5
+			return false
+		elseif c == "n" then
+			pos += 4
+			return nil
+		else
+			return parse_number()
+		end
+	end
+	local v = parse_value()
+	skip_ws()
+	if pos <= #s then error("trailing JSON") end
+	return v
 end
 
 -- Simple test harness assumes `tern` mock or host runtime
 local fake_store: { [string]: any } = {}
-if _G.tern == nil then
-	_G.tern = {
-		fs = {
-			exists = function(p: string) return files[p] ~= nil end,
-			read = function(p: string) return files[p] or "" end,
-			write = function(p: string, s: string) files[p] = s end,
-			rename = function(a: string, b: string)
-				files[b] = files[a]
-				files[a] = nil
-			end,
-			remove = function(p: string) files[p] = nil end,
-			mkdir = function(p: string) dirs[p] = true end,
-		},
-		json = {
-			encode = function(v: any)
-				fake_store.__last = v
-				return mock_json_encode(v)
-			end,
-			decode = function(s: string)
-				-- Return injected fixture when testing load()
-				return fake_store[s]
-			end,
-		},
-	}
-end
+local kv_store: { [string]: string } = {}
+local kv_get_error = false
+local kv_set_error = false
+local kv_set_calls = 0
+local logs: { string } = {}
+local fs_read_error: { [string]: boolean } = {}
+local fs_exists_error: { [string]: boolean } = {}
+
+local mock_tern = {
+	fs = {
+		exists = function(p: string)
+			if fs_exists_error[p] then error("exists failed: " .. p) end
+			return files[p] ~= nil
+		end,
+		read = function(p: string)
+			if fs_read_error[p] then error("read failed: " .. p) end
+			return files[p] or ""
+		end,
+		write = function(p: string, s: string) files[p] = s end,
+		rename = function(a: string, b: string)
+			files[b] = files[a]
+			files[a] = nil
+		end,
+		remove = function(p: string) files[p] = nil end,
+		mkdir = function(p: string) dirs[p] = true end,
+	},
+	kv = {
+		get = function(key: string)
+			if kv_get_error then error("kv read failed") end
+			local raw = kv_store[key]
+			if raw == nil then return nil end
+			return mock_json_decode(raw)
+		end,
+		set = function(key: string, value: any)
+			if kv_set_error then error("kv write failed") end
+			if value == nil then
+				kv_store[key] = nil
+				return
+			end
+			kv_set_calls += 1
+			kv_store[key] = mock_json_encode(value)
+		end,
+	},
+	json = {
+		encode = function(v: any)
+			fake_store.__last = v
+			return mock_json_encode(v)
+		end,
+		decode = function(s: string)
+			-- Return injected fixture when testing load()
+			if fake_store[s] ~= nil then return fake_store[s] end
+			return mock_json_decode(s)
+		end,
+	},
+	now = function() return 0 end,
+	timer = function()
+		return { cancel = function() end }
+	end,
+	log = {
+		warn = function(msg: string)
+			table.insert(logs, tostring(msg))
+		end,
+	},
+}
+_G.tern = mock_tern
 
 local state = require("../lib/state")
 
@@ -77,6 +290,7 @@ local function check(cond: any, msg: string)
 	assert(cond, "FAIL: " .. msg)
 	passed += 1
 end
+check(tern == mock_tern, "mock tern is installed")
 
 -- 1. Backward-compatible schema load + legacy dock_mode="floating" -> auto_hide=true + unknown field preserved
 state.reset_for_test()
@@ -1458,5 +1672,178 @@ local s17_snap_unread = {
 }
 local s17_att_u = state.collect_attention(s17_snap_unread, s17_bots)
 check(#s17_att_u.unread == 1 and s17_att_u.unread[1].tab_title == "Unread Real Title", "s17 collect_attention unread replaces placeholder New Task Chat with pane title")
+
+-- 18. Durable state in tern.kv: roundtrip keeps table shapes and unknown fields
+local function clear_state_env()
+	for k in pairs(files) do files[k] = nil end
+	for k in pairs(kv_store) do kv_store[k] = nil end
+	for k in pairs(fs_read_error) do fs_read_error[k] = nil end
+	for k in pairs(fs_exists_error) do fs_exists_error[k] = nil end
+	for i = #logs, 1, -1 do logs[i] = nil end
+	kv_get_error = false
+	kv_set_error = false
+	kv_set_calls = 0
+	state.reset_for_test()
+end
+
+clear_state_env()
+state.load("/mock")
+state.persisted.groups["local::kv"] = "review"
+state.persisted.saved_sessions["local::kv"] = { host_name = "local", host_kind = "local", name = "kv", last_cwd = "d:/kv" }
+state.persisted.future_field = { keep = true, list = { "a", "b" }, mixed = { [1] = "one", a = "two" } }
+state.save()
+check(kv_store["sidebar_state"] ~= nil, "save writes state into tern.kv")
+check(files["/mock/sidebar_state.json"] == nil, "save no longer writes legacy sidebar_state.json")
+state.reset_for_test()
+local kv_reloaded = state.load("/mock")
+check(kv_reloaded.groups["local::kv"] == "review", "kv roundtrip keeps groups")
+check(kv_reloaded.saved_sessions["local::kv"].name == "kv", "kv roundtrip keeps saved_sessions")
+check(type(kv_reloaded.fold_groups) == "table" and next(kv_reloaded.fold_groups) == nil, "kv roundtrip keeps empty table shape")
+check(kv_reloaded.future_field.keep == true and kv_reloaded.future_field.list[2] == "b", "kv roundtrip keeps unknown fields and arrays")
+check(kv_reloaded.future_field.mixed["1"] == "one" and kv_reloaded.future_field.mixed.a == "two", "kv roundtrip turns numeric keys into text like JSON")
+
+-- 19. Migration from legacy sidebar_state.json into kv
+clear_state_env()
+local legacy_raw = mock_json_encode({
+	visible = false,
+	side = "right",
+	dock_mode = "floating",
+	width_px = 420,
+	groups = { ["local::legacy"] = "done" },
+	saved_sessions = { ["local::legacy"] = { host_name = "local", host_kind = "local", name = "legacy" } },
+})
+files["/mock/sidebar_state.json"] = legacy_raw
+local migrated = state.load("/mock")
+check(migrated.side == "right" and migrated.groups["local::legacy"] == "done", "legacy state loads")
+check(kv_store["sidebar_state"] ~= nil, "legacy state migrated into kv")
+check(files["/mock/sidebar_state.json"] == legacy_raw, "legacy file left in place as rollback copy")
+
+-- 20. Truncated legacy main falls back to intact .tmp and migrates
+clear_state_env()
+local good_raw = mock_json_encode({
+	side = "right",
+	groups = { ["local::tmp"] = "review" },
+	saved_sessions = { ["local::tmp"] = { host_name = "local", host_kind = "local", name = "tmp" } },
+})
+files["/mock/sidebar_state.json"] = string.sub(good_raw, 1, math.floor(#good_raw / 2))
+files["/mock/sidebar_state.json.tmp"] = good_raw
+local from_tmp = state.load("/mock")
+check(from_tmp.side == "right" and from_tmp.groups["local::tmp"] == "review", "truncated legacy falls back to .tmp")
+check(kv_store["sidebar_state"] ~= nil, ".tmp fallback migrated into kv")
+
+-- 21. Corrupt legacy with no fallback: defaults, warn once, saves continue
+clear_state_env()
+local corrupt_raw = string.sub(good_raw, 1, 30)
+files["/mock/sidebar_state.json"] = corrupt_raw
+local corrupt_loaded = state.load("/mock")
+check(corrupt_loaded.side == "left", "corrupt legacy loads defaults")
+check(#logs == 1 and string.find(logs[1], "/mock/sidebar_state.json", 1, true) ~= nil, "corrupt legacy logs one warning naming the left-in-place path")
+state.apply_snapshot({
+	sessions = {
+		{ id = 1, name = "new", host_name = "local", host_kind = "local", status = "none", tabs = {} },
+	},
+}, 1000)
+state.save()
+check(files["/mock/sidebar_state.json"] == corrupt_raw, "corrupt legacy file untouched by apply_snapshot/save")
+check(kv_store["sidebar_state"] ~= nil and kv_set_calls > 0, "corrupt legacy does not block saving defaults to kv")
+state.reset_for_test()
+files["/mock/sidebar_state.json"] = nil
+local saved_defaults = state.load("/mock")
+check(saved_defaults.saved_sessions["local::new"] ~= nil, "defaults saved to kv remain loadable")
+
+-- 22. Empty legacy file: defaults, warn once, saves continue
+clear_state_env()
+files["/mock/sidebar_state.json"] = ""
+local empty_loaded = state.load("/mock")
+check(empty_loaded.side == "left", "empty legacy loads defaults")
+check(#logs == 1 and string.find(logs[1], "/mock/sidebar_state.json", 1, true) ~= nil, "empty legacy logs one warning naming the path")
+state.persisted.groups["local::empty"] = "doing"
+state.save()
+check(kv_store["sidebar_state"] ~= nil and kv_set_calls == 1, "empty legacy does not block saves")
+
+-- 23. kv read error keeps store untouched until it reads again
+clear_state_env()
+local original_kv = mock_json_encode({ side = "right", groups = { ["local::keep"] = "done" } })
+kv_store["sidebar_state"] = original_kv
+kv_get_error = true
+local failed_read = state.load("/mock")
+check(failed_read.side == "left", "kv read error loads defaults")
+check(#logs == 1 and string.find(logs[1], "blocked", 1, true) ~= nil, "kv read error logs one blocked warning")
+state.persisted.groups["local::new"] = "doing"
+state.save()
+state.save()
+check(kv_store["sidebar_state"] == original_kv, "kv read error does not overwrite store")
+check(kv_set_calls == 0, "kv read error blocks kv.set")
+check(#logs == 1, "blocked retries do not warn again")
+kv_get_error = false
+state.save()
+check(state.persisted.groups["local::keep"] == "done", "recovered kv state restored")
+check(kv_store["sidebar_state"] ~= original_kv, "recovered kv read allows save")
+
+-- 24. fs.read raising on legacy blocks, then migrates when readable with nothing lost
+clear_state_env()
+local recover_raw = mock_json_encode({
+	side = "right",
+	groups = { ["local::recover"] = "review" },
+	saved_sessions = { ["local::recover"] = { host_name = "local", host_kind = "local", name = "recover" } },
+})
+files["/mock/sidebar_state.json"] = recover_raw
+fs_read_error["/mock/sidebar_state.json"] = true
+local unreadable = state.load("/mock")
+check(unreadable.side == "left", "unreadable legacy loads defaults")
+check(#logs == 1 and string.find(logs[1], "blocked", 1, true) ~= nil, "unreadable legacy logs one blocked warning")
+state.persisted.groups["local::temp"] = "doing"
+state.save()
+check(kv_store["sidebar_state"] == nil and kv_set_calls == 0, "unreadable legacy blocks save")
+check(files["/mock/sidebar_state.json"] == recover_raw, "unreadable legacy file untouched")
+check(#logs == 1, "blocked save retry does not warn again")
+fs_read_error["/mock/sidebar_state.json"] = nil
+state.save()
+check(kv_store["sidebar_state"] ~= nil, "readable legacy migrates on retry")
+check(state.persisted.groups["local::recover"] == "review", "readable legacy group restored")
+check(state.persisted.saved_sessions["local::recover"].name == "recover", "readable legacy saved session restored")
+
+-- 25. fs.exists raising on legacy blocks instead of treating it as absent
+clear_state_env()
+local exists_raw = mock_json_encode({ side = "right", groups = { ["local::exists"] = "review" } })
+files["/mock/sidebar_state.json"] = exists_raw
+fs_exists_error["/mock/sidebar_state.json"] = true
+local exists_failed = state.load("/mock")
+check(exists_failed.side == "left", "fs.exists error loads defaults")
+check(kv_store["sidebar_state"] == nil, "fs.exists error does not treat legacy as absent")
+state.save()
+check(kv_store["sidebar_state"] == nil, "fs.exists error blocks save")
+fs_exists_error["/mock/sidebar_state.json"] = nil
+state.save()
+check(kv_store["sidebar_state"] ~= nil and state.persisted.groups["local::exists"] == "review", "fs.exists recovery migrates legacy")
+
+-- 26. Unreadable main does not migrate older .tmp; later readable main wins
+clear_state_env()
+local main_raw = mock_json_encode({ side = "right", groups = { ["local::main"] = "done" } })
+local old_tmp_raw = mock_json_encode({ side = "right", groups = { ["local::tmp-old"] = "done" } })
+files["/mock/sidebar_state.json"] = main_raw
+files["/mock/sidebar_state.json.tmp"] = old_tmp_raw
+fs_read_error["/mock/sidebar_state.json"] = true
+local blocked_main = state.load("/mock")
+check(blocked_main.side == "left", "unreadable main with valid tmp loads defaults")
+check(kv_store["sidebar_state"] == nil, "unreadable main does not migrate older tmp")
+state.save()
+check(kv_store["sidebar_state"] == nil, "unreadable main blocks save")
+fs_read_error["/mock/sidebar_state.json"] = nil
+state.save()
+check(kv_store["sidebar_state"] ~= nil and state.persisted.groups["local::main"] == "done", "readable main migrates main not tmp")
+check(state.persisted.groups["local::tmp-old"] == nil, "older tmp not migrated after main recovers")
+
+-- 27. Failed save logs one warning with the error and does not raise
+clear_state_env()
+state.load("/mock")
+kv_set_error = true
+local ok_save = pcall(state.save)
+check(ok_save, "failed kv save does not raise into caller")
+check(
+	#logs == 1 and string.find(logs[1], "save failed", 1, true) ~= nil and string.find(logs[1], "kv write failed", 1, true) ~= nil,
+	"failed save logs one warning with the error"
+)
+kv_set_error = false
 
 print("ALL " .. tostring(passed) .. " STATE SPEC CHECKS PASSED")

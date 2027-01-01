@@ -407,6 +407,8 @@ end
 M.data_dir = nil :: string?
 M.state_path = nil :: string?
 M.persisted = default_persisted() :: PersistedState
+local STATE_KV_KEY = "sidebar_state"
+local load_blocked = false
 local closing_skeys: { [string]: number } = {}
 local agent_running_prev: { [string]: boolean } = {}
 local tabless_since: { [string]: number } = {}
@@ -447,10 +449,44 @@ function M.reset_for_test()
 	M.data_dir = nil
 	M.state_path = nil
 	M.persisted = default_persisted()
+	load_blocked = false
 	closing_skeys = {}
 	agent_running_prev = {}
 	tabless_since = {}
 	office_depts.reset_for_test()
+end
+
+local function warn(msg: string)
+	pcall(tern.log.warn, msg)
+end
+
+local function block_load(reason: string)
+	if not load_blocked then
+		warn("sidebar-app state load blocked: " .. reason)
+	end
+	load_blocked = true
+end
+
+local function read_state_file(path: string): ({ [string]: any }?, string)
+	local ok_ex, exists = pcall(tern.fs.exists, path)
+	if not ok_ex then
+		return nil, "uncertain"
+	end
+	if not exists then
+		return nil, "missing"
+	end
+	local ok_r, raw = pcall(tern.fs.read, path, 2 * 1024 * 1024)
+	if not ok_r or type(raw) ~= "string" then
+		return nil, "uncertain"
+	end
+	if raw == "" then
+		return nil, "corrupt"
+	end
+	local ok_d, parsed = pcall(tern.json.decode, raw)
+	if ok_d and type(parsed) == "table" then
+		return parsed :: { [string]: any }, "ok"
+	end
+	return nil, "corrupt"
 end
 
 function M.load(data_dir: string): PersistedState
@@ -458,18 +494,57 @@ function M.load(data_dir: string): PersistedState
 	M.state_path = data_dir .. "/sidebar_state.json"
 	office_depts.init(data_dir)
 	office_depts.refresh_if_due(os.time(), true)
-	local ok_ex, exists = pcall(tern.fs.exists, M.state_path)
-	if ok_ex and exists then
-		local ok_r, raw = pcall(tern.fs.read, M.state_path, 2 * 1024 * 1024)
-		if ok_r and type(raw) == "string" and raw ~= "" then
-			local ok_d, parsed = pcall(tern.json.decode, raw)
-			if ok_d and type(parsed) == "table" then
-				M.persisted = normalize_persisted(parsed :: { [string]: any })
-				return M.persisted
-			end
-		end
+
+	local ok_get, stored = pcall(tern.kv.get, STATE_KV_KEY)
+	if not ok_get then
+		-- Keep saves off until the store reads again so its data is never overwritten.
+		block_load("tern.kv.get: " .. tostring(stored))
+		M.persisted = default_persisted()
+		return M.persisted
 	end
+	if type(stored) == "table" then
+		load_blocked = false
+		M.persisted = normalize_persisted(stored :: { [string]: any })
+		return M.persisted
+	end
+
+	local main_path = M.state_path
+	local tmp_path = main_path .. ".tmp"
+	local legacy, status = read_state_file(main_path)
+	if status == "ok" then
+		load_blocked = false
+		M.persisted = normalize_persisted(legacy :: { [string]: any })
+		pcall(tern.kv.set, STATE_KV_KEY, M.persisted)
+		return M.persisted
+	end
+	if status == "uncertain" then
+		block_load("cannot read " .. main_path)
+		M.persisted = default_persisted()
+		return M.persisted
+	end
+
+	local tmp, tmp_status = read_state_file(tmp_path)
+	if tmp_status == "ok" then
+		load_blocked = false
+		M.persisted = normalize_persisted(tmp :: { [string]: any })
+		pcall(tern.kv.set, STATE_KV_KEY, M.persisted)
+		return M.persisted
+	end
+	if tmp_status == "uncertain" then
+		block_load("cannot read " .. tmp_path)
+		M.persisted = default_persisted()
+		return M.persisted
+	end
+
+	load_blocked = false
 	M.persisted = default_persisted()
+	if status == "corrupt" and tmp_status == "corrupt" then
+		warn("sidebar-app ignoring unreadable state files left in place: " .. main_path .. ", " .. tmp_path)
+	elseif status == "corrupt" then
+		warn("sidebar-app ignoring unreadable state file left in place: " .. main_path)
+	elseif tmp_status == "corrupt" then
+		warn("sidebar-app ignoring unreadable state file left in place: " .. tmp_path)
+	end
 	return M.persisted
 end
 
@@ -477,27 +552,16 @@ function M.save()
 	if not M.state_path or not M.data_dir then
 		return
 	end
-	pcall(tern.fs.mkdir, M.data_dir)
-	M.persisted.dock_mode = if M.persisted.auto_hide then "floating" else "inside"
-	local ok_e, encoded = pcall(tern.json.encode, M.persisted)
-	if not ok_e or type(encoded) ~= "string" then
-		return
+	if load_blocked then
+		pcall(M.load, M.data_dir)
+		if load_blocked then
+			return
+		end
 	end
-	local tmp = M.state_path .. ".tmp"
-	local ok_w = pcall(tern.fs.write, tmp, encoded)
-	if ok_w then
-		if type(tern.fs.rename) == "function" then
-			local ok_mv = pcall(tern.fs.rename, tmp, M.state_path)
-			if ok_mv then
-				return
-			end
-		end
-		pcall(tern.fs.write, M.state_path, encoded)
-		if type(tern.fs.remove) == "function" then
-			pcall(tern.fs.remove, tmp)
-		end
-	else
-		pcall(tern.fs.write, M.state_path, encoded)
+	M.persisted.dock_mode = if M.persisted.auto_hide then "floating" else "inside"
+	local ok_set, err = pcall(tern.kv.set, STATE_KV_KEY, M.persisted)
+	if not ok_set then
+		warn("sidebar-app state save failed: " .. tostring(err))
 	end
 end
 

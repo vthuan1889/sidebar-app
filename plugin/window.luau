@@ -1231,6 +1231,9 @@ schedule_main_popout_poll = function()
 		main_cmd_timer:cancel()
 	end
 	local alive = popout.is_popout_alive(my_window_key)
+	if not alive then
+		popout.clear_model_cache()
+	end
 	local delay = if alive then 100 else 1000
 	main_cmd_timer = tern.timer(delay, function(tcx: WindowCx?)
 		main_cmd_timer = nil
@@ -1586,6 +1589,7 @@ tern.on("unload", function(_cx: WindowCx?)
 		main_cmd_timer:cancel()
 		main_cmd_timer = nil
 	end
+	popout.clear_model_cache()
 	if popout_mode then
 		local grace = if docking_out then 0 else 5
 		popout.write_state(my_window_key, false, popout_tab, popout_bot_ref, popout_detail_tab, grace)

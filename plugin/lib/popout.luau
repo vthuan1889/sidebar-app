@@ -8,6 +8,12 @@ local M = {}
 local cmd_seq = 0
 local last_written_model_json = ""
 local last_write_time = 0
+local trailing_timer: TimerHandle? = nil
+local trailing_model: { [string]: any }? = nil
+local MODEL_THROTTLE_MS = 140
+local CORRUPT_CMD_GRACE_MS = 5000
+local cmd_seen: { [string]: number } = {}
+local cmd_executed: { [string]: boolean } = {}
 
 local function intent_path(): string
 	return tern.plugin.data .. "/popout-intent.json"
@@ -142,13 +148,14 @@ end
 function M.clear_model_cache()
 	last_written_model_json = ""
 	last_write_time = 0
+	if trailing_timer then
+		trailing_timer:cancel()
+		trailing_timer = nil
+	end
+	trailing_model = nil
 end
 
-function M.write_model(model: { [string]: any }, force: boolean?): boolean
-	local now = tern.now()
-	if not force and (now - last_write_time) < 0.14 then
-		return false
-	end
+local function write_model_now(model: { [string]: any }, force: boolean?): boolean
 	local ok_e, enc = pcall(tern.json.encode, model)
 	if not ok_e or type(enc) ~= "string" then
 		return false
@@ -160,10 +167,34 @@ function M.write_model(model: { [string]: any }, force: boolean?): boolean
 	local ok_w = pcall(tern.fs.write, model_path(), enc)
 	if ok_w then
 		last_written_model_json = enc
-		last_write_time = now
+		last_write_time = tern.now()
 		return true
 	end
 	return false
+end
+
+function M.write_model(model: { [string]: any }, force: boolean?): boolean
+	local now = tern.now()
+	if not force and (now - last_write_time) < MODEL_THROTTLE_MS then
+		trailing_model = model
+		if not trailing_timer then
+			trailing_timer = tern.timer(MODEL_THROTTLE_MS - (now - last_write_time), function()
+				trailing_timer = nil
+				local pending = trailing_model
+				trailing_model = nil
+				if pending then
+					write_model_now(pending, false)
+				end
+			end)
+		end
+		return false
+	end
+	if trailing_timer then
+		trailing_timer:cancel()
+		trailing_timer = nil
+	end
+	trailing_model = nil
+	return write_model_now(model, force)
 end
 
 function M.read_model_if_changed(last_raw: string?): (any?, string?)
@@ -201,13 +232,25 @@ end
 function M.drain_cmds(): { { act: string, payload: { [string]: any } } }
 	local dir = cmds_dir()
 	local ok_l, files = pcall(tern.fs.list, dir)
-	if not ok_l or type(files) ~= "table" or #files == 0 then
+	if not ok_l or type(files) ~= "table" then
 		return {}
 	end
+	local present: { [string]: boolean } = {}
 	local json_files: { string } = {}
 	for _, f in ipairs(files) do
 		if type(f) == "string" and string.sub(f, -5) == ".json" then
 			table.insert(json_files, f)
+			present[f] = true
+		end
+	end
+	for fname in pairs(cmd_seen) do
+		if not present[fname] then
+			cmd_seen[fname] = nil
+		end
+	end
+	for fname in pairs(cmd_executed) do
+		if not present[fname] then
+			cmd_executed[fname] = nil
 		end
 	end
 	if #json_files == 0 then
@@ -215,19 +258,40 @@ function M.drain_cmds(): { { act: string, payload: { [string]: any } } }
 	end
 	table.sort(json_files)
 	local now_sec = os.time()
+	local now_ms = tern.now()
 	local out: { { act: string, payload: { [string]: any } } } = {}
 	for _, fname in ipairs(json_files) do
 		local full = dir .. "/" .. fname
 		local obj = read_json(full, 256 * 1024)
-		pcall(tern.fs.remove, full)
-		if obj and type(obj.act) == "string" and obj.act ~= "" then
-			local ts = tonumber(obj.ts) or now_sec
-			if (now_sec - ts) <= 30 then
-				table.insert(out, {
-					act = obj.act,
-					payload = if type(obj.payload) == "table" then obj.payload else {},
-				})
+		if obj then
+			cmd_seen[fname] = nil
+			if not cmd_executed[fname] then
+				if type(obj.act) == "string" and obj.act ~= "" then
+					local ts = tonumber(obj.ts) or now_sec
+					if (now_sec - ts) <= 30 then
+						table.insert(out, {
+							act = obj.act,
+							payload = if type(obj.payload) == "table" then obj.payload else {},
+						})
+					end
+				end
+				cmd_executed[fname] = true
 			end
+			pcall(tern.fs.remove, full)
+		else
+			local first = cmd_seen[fname]
+			if not first then
+				cmd_seen[fname] = now_ms
+				break
+			end
+			if (now_ms - first) <= CORRUPT_CMD_GRACE_MS then
+				break
+			end
+			local ok_rm = pcall(tern.fs.remove, full)
+			if not ok_rm then
+				break
+			end
+			cmd_seen[fname] = nil
 		end
 	end
 	return out

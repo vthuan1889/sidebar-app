@@ -13,6 +13,7 @@ use tern_bot::paths::Paths;
 use tern_bot::staff_sandbox::{
     audit_now_entry, append_staff_audit_log, evaluate_command_policy, evaluate_path_access,
     force_staff_thread_key, is_bot_allowed_for_principal, is_hard_restricted_bot,
+    materialize_omp_sandbox_extension,
     sign_principal_headers, verify_principal_headers, wrap_untrusted_staff_envelope,
 };
 use tern_bot::transport::HostTransport;
@@ -182,6 +183,50 @@ fn hmac_principal_and_hard_restricted_bots_fail_closed() {
     let owner = owner_principal();
     assert!(is_bot_allowed_for_principal(&owner, "TTKK1", "kkauto"));
     assert!(is_bot_allowed_for_principal(&owner, "TT-PC-2", "core-config"));
+}
+
+#[test]
+fn staff_sandbox_rejects_shell_expansions_in_commands_and_omp_hook() {
+    let dir = tmp_dir("sandbox-expansion");
+    let work_dir = dir.join("studio").join("loi-co-nhan");
+    let bot_home = dir.join(".tern-bots").join("bots").join("video-channel-loi-co-nhan");
+    fs::create_dir_all(&work_dir).unwrap();
+    fs::create_dir_all(&bot_home).unwrap();
+    let wdirs = vec![work_dir.to_string_lossy().to_string()];
+    let blocked = [
+        "cat $HOME/secret.txt",
+        "cat ${HOME}/secret.txt",
+        "echo $(whoami)",
+        "echo `whoami`",
+        "type %USERPROFILE%\\secret.txt",
+        "powershell -NoProfile -Command $env:USERPROFILE",
+    ];
+    for cmd in blocked {
+        assert!(
+            evaluate_command_policy(cmd, &wdirs, &bot_home).is_err(),
+            "expected shell expansion to be rejected: {cmd}"
+        );
+    }
+    assert!(
+        evaluate_command_policy("lib3d.cmd search --query lantern", &wdirs, &bot_home).is_ok()
+    );
+
+    let paths = Paths::resolve(Some(&dir)).unwrap();
+    let principal = lead_principal();
+    let ext = materialize_omp_sandbox_extension(
+        &paths,
+        "chat_expansion",
+        &principal,
+        "video-channel-loi-co-nhan",
+        &wdirs,
+        &bot_home,
+    )
+    .unwrap();
+    let script = fs::read_to_string(ext).unwrap();
+    assert!(
+        script.contains("shell_expansion"),
+        "omp sandbox hook must reject shell expansions"
+    );
 }
 
 #[test]

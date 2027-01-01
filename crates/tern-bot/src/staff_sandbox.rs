@@ -580,6 +580,34 @@ fn looks_like_explicit_or_escape_path(tok: &str) -> bool {
         || norm.starts_with("./")
 }
 
+fn has_shell_expansion(command: &str) -> bool {
+    let bytes = command.as_bytes();
+    let mut in_single = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\'' {
+            in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        if !in_single && (b == b'$' || b == b'`') {
+            return true;
+        }
+        if b == b'%' {
+            let mut j = i + 1;
+            while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                j += 1;
+            }
+            if j > i + 1 && j < bytes.len() && bytes[j] == b'%' {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 pub fn evaluate_command_policy(
     command: &str,
     working_dirs: &[String],
@@ -588,6 +616,9 @@ pub fn evaluate_command_policy(
     let trimmed = command.trim();
     if trimmed.is_empty() {
         return Err("staff_sandbox_denied: empty command".into());
+    }
+    if has_shell_expansion(trimmed) {
+        return Err("staff_sandbox_denied: shell expansion is forbidden in staff commands".into());
     }
     let norm_lower = trimmed.replace('\\', "/").to_ascii_lowercase();
     for seg in DENIED_SEGMENTS {
@@ -807,6 +838,11 @@ export default function staffSandboxHook(pi: {{ on: (ev: string, fn: (event: any
           auditBlock(tool, reason);
           return {{ block: true, reason: `[staff-sandbox-hook] ${{reason}}` }};
         }}
+      }}
+      if (/\$[A-Za-z_{{(]|`|%[A-Za-z0-9_]+%/.test(cmd)) {{
+        const reason = "shell_expansion_forbidden";
+        auditBlock(tool, reason);
+        return {{ block: true, reason: `[staff-sandbox-hook] ${{reason}}` }};
       }}
       const isReadonlyStudioCmd = /(^|[\\/\s])(lib3d|music)\.cmd\s+(search|list|ls|show|info|status|get|help)\b/i.test(cmd)
         && !/[;|&><`\r\n]|\$\(/.test(cmd);

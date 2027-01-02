@@ -1095,3 +1095,272 @@ fn ensure_mail_pending_if_unclaimed_never_clobbers_in_flight_or_delivered() {
 
     let _ = std::fs::remove_dir_all(&paths.root);
 }
+
+#[test]
+fn queued_busy_and_waiting_record_diagnostic_and_clear_on_claim() {
+    let paths = temp_paths("queued_diag_note");
+    let eng = Arc::new(LocalEngine::open(paths.clone()).unwrap());
+    eng.set_local_host_name("TT-PC-2");
+    let hub = Arc::new(Hub::new(Arc::clone(&eng)));
+    let _cmds = spawn_mock_bridge(&hub);
+    let (_bot_id, chat_id) = make_bot(&eng, "diagbot", "omp");
+    let pane_id = 910_001u64;
+    let _ = eng.handle_rpc(RpcRequest {
+        id: "bind_diag".into(),
+        method: "bots.bind_chat_pane".into(),
+        params: json!({ "chat_id": chat_id, "pane_id": pane_id, "session_name": "bot:diagbot" }),
+    });
+
+    hub.apply_fleet_snapshot(fleet_with_pane(
+        "TT-PC-2",
+        "bot:diagbot",
+        FleetPane {
+            id: pane_id,
+            title: "omp — diagbot".into(),
+            program: "omp".into(),
+            kind: "agent".into(),
+            is_agent: true,
+            agent_kind: Some("omp".into()),
+            agent_state: Some("working".into()),
+            status: Some("working".into()),
+            busy: true,
+            ..Default::default()
+        },
+    ));
+
+    let m_busy = eng
+        .db
+        .send_mail(NewMailInput {
+            from_addr: "bot:TT-PC-2/sender".into(),
+            to_addr: "bot:TT-PC-2/diagbot".into(),
+            to_chat_id: Some(chat_id.clone()),
+            msg_type: "note".into(),
+            body: "wait while busy".into(),
+            thread_key: Some("home".into()),
+            wake_state: Some("pending".into()),
+            wake_mode: Some("auto".into()),
+            urgency: MailUrgency::Normal,
+            ..Default::default()
+        })
+        .unwrap();
+
+    let receipt = hub.deliver_bot_wake(WakeRequest {
+        host: "TT-PC-2".into(),
+        bot_slug: "diagbot".into(),
+        target_chat_id: Some(chat_id.clone()),
+        thread_key: Some("home".into()),
+        title: None,
+        mail_id: Some(m_busy.id.clone()),
+        mail_summary: Some(m_busy.clone()),
+        msg_type: "note".into(),
+        body: m_busy.body.clone(),
+        policy: WakePolicy::AutoOpen,
+        wake_mode: WakeMode::Auto,
+        urgency: MailUrgency::Normal,
+        ack_on_push: true,
+        hop_count: 0,
+        timeout: Duration::from_secs(3),
+    });
+    assert_eq!(receipt.status, "queued_busy");
+    let after_busy = eng.db.get_mail(&m_busy.id).unwrap().unwrap();
+    assert_eq!(after_busy.wake_state.as_deref(), Some("pending"));
+    assert_eq!(after_busy.wake_attempts, 0);
+    assert_eq!(
+        after_busy.wake_error.as_deref(),
+        Some(format!("queued_busy:pane:{pane_id}").as_str())
+    );
+
+    // Claiming clears queued_* diagnostic note.
+    let claimed = eng.db.claim_pending_wakes(&[m_busy.id.clone()]).unwrap();
+    assert_eq!(claimed.len(), 1);
+    assert_eq!(claimed[0].wake_error, None);
+
+    // Waiting pane records queued_waiting:pane:<pid>.
+    hub.apply_fleet_snapshot(fleet_with_pane(
+        "TT-PC-2",
+        "bot:diagbot",
+        FleetPane {
+            id: pane_id,
+            title: "omp — diagbot".into(),
+            program: "omp".into(),
+            kind: "agent".into(),
+            is_agent: true,
+            agent_kind: Some("omp".into()),
+            agent_state: Some("waiting_input".into()),
+            status: Some("waiting".into()),
+            busy: false,
+            ..Default::default()
+        },
+    ));
+    let m_wait = eng
+        .db
+        .send_mail(NewMailInput {
+            from_addr: "bot:TT-PC-2/sender".into(),
+            to_addr: "bot:TT-PC-2/diagbot".into(),
+            to_chat_id: Some(chat_id.clone()),
+            msg_type: "note".into(),
+            body: "wait while waiting".into(),
+            thread_key: Some("home".into()),
+            wake_state: Some("pending".into()),
+            wake_mode: Some("auto".into()),
+            urgency: MailUrgency::Normal,
+            ..Default::default()
+        })
+        .unwrap();
+    let r_wait = hub.deliver_bot_wake(WakeRequest {
+        host: "TT-PC-2".into(),
+        bot_slug: "diagbot".into(),
+        target_chat_id: Some(chat_id.clone()),
+        thread_key: Some("home".into()),
+        title: None,
+        mail_id: Some(m_wait.id.clone()),
+        mail_summary: Some(m_wait.clone()),
+        msg_type: "note".into(),
+        body: m_wait.body.clone(),
+        policy: WakePolicy::AutoOpen,
+        wake_mode: WakeMode::Auto,
+        urgency: MailUrgency::Normal,
+        ack_on_push: true,
+        hop_count: 0,
+        timeout: Duration::from_secs(3),
+    });
+    assert_eq!(r_wait.status, "queued_waiting");
+    let after_wait = eng.db.get_mail(&m_wait.id).unwrap().unwrap();
+    assert_eq!(
+        after_wait.wake_error.as_deref(),
+        Some(format!("queued_waiting:pane:{pane_id}").as_str())
+    );
+
+    // Real retry errors (non queued_*) are preserved across claim.
+    eng.db
+        .set_mail_wake_state(
+            &m_wait.id,
+            "pending",
+            Some("auto"),
+            Some("recovered_stale_in_flight"),
+        )
+        .unwrap();
+    let claimed_wait = eng.db.claim_pending_wakes(&[m_wait.id.clone()]).unwrap();
+    assert_eq!(claimed_wait.len(), 1);
+    assert_eq!(
+        claimed_wait[0].wake_error.as_deref(),
+        Some("recovered_stale_in_flight")
+    );
+
+    let _ = std::fs::remove_dir_all(&paths.root);
+}
+
+#[test]
+fn dm_reply_from_unrelated_task_chat_does_not_hijack_thread_chat() {
+    let paths = temp_paths("dm_reply_no_hijack");
+    let eng = LocalEngine::open(paths.clone()).unwrap();
+    eng.set_local_host_name("TTKK1");
+    let (bot_a_id, _a_home) = make_bot(&eng, "minato", "omp");
+    let (bot_b_id, _b_home) = make_bot(&eng, "studio-ddk", "omp");
+
+    let a_dm_chat = eng
+        .db
+        .create_thread_chat(
+            &bot_a_id,
+            "thread",
+            "DM: ttkk1/studio-ddk",
+            "omp",
+            Some("bot:minato".into()),
+            Some("dm:ttkk1/studio-ddk"),
+            None,
+        )
+        .unwrap();
+    let b_dm_chat = eng
+        .db
+        .create_thread_chat(
+            &bot_b_id,
+            "thread",
+            "DM: ttkk1/minato",
+            "omp",
+            Some("bot:studio-ddk".into()),
+            Some("dm:ttkk1/minato"),
+            None,
+        )
+        .unwrap();
+    let b_task_chat = eng
+        .db
+        .create_chat(&bot_b_id, "task", "Busy Task", "omp", Some("bot:studio-ddk".into()))
+        .unwrap();
+
+    // Case 1: Dedicated DM mail lands on b_dm_chat, reply sent from unrelated b_task_chat.
+    let dm_orig = eng
+        .db
+        .send_mail(NewMailInput {
+            from_addr: "bot:TTKK1/minato".into(),
+            from_chat_id: Some(a_dm_chat.id.clone()),
+            to_addr: "bot:TTKK1/studio-ddk".into(),
+            to_chat_id: Some(b_dm_chat.id.clone()),
+            msg_type: "note".into(),
+            body: "QA note".into(),
+            thread_key: Some("dm:ttkk1/minato".into()),
+            wake_state: Some("pending".into()),
+            wake_mode: Some("auto".into()),
+            urgency: MailUrgency::Normal,
+            ..Default::default()
+        })
+        .unwrap();
+    let reply_from_task = eng
+        .db
+        .reply_to_mail_with_chat(&dm_orig.id, "bot:TTKK1/studio-ddk", Some(&b_task_chat.id), "noted")
+        .unwrap();
+    assert_eq!(reply_from_task.from_chat_id.as_deref(), Some(b_dm_chat.id.as_str()));
+
+    let followup = eng
+        .db
+        .reply_to_mail_with_chat(&reply_from_task.id, "bot:TTKK1/minato", Some(&a_dm_chat.id), "follow-up")
+        .unwrap();
+    assert_eq!(followup.to_chat_id.as_deref(), Some(b_dm_chat.id.as_str()));
+
+    // Case 2: Replying from the SAME task chat that owns a custom thread preserves from_chat_id.
+    let custom_orig = eng
+        .db
+        .send_mail(NewMailInput {
+            from_addr: "bot:TTKK1/minato".into(),
+            from_chat_id: Some(a_dm_chat.id.clone()),
+            to_addr: "bot:TTKK1/studio-ddk".into(),
+            to_chat_id: Some(b_task_chat.id.clone()),
+            msg_type: "note".into(),
+            body: "custom thread".into(),
+            thread_key: Some("ep01-khach-duong".into()),
+            wake_state: Some("pending".into()),
+            wake_mode: Some("auto".into()),
+            urgency: MailUrgency::Normal,
+            ..Default::default()
+        })
+        .unwrap();
+    let custom_reply = eng
+        .db
+        .reply_to_mail_with_chat(&custom_orig.id, "bot:TTKK1/studio-ddk", Some(&b_task_chat.id), "same chat reply")
+        .unwrap();
+    assert_eq!(custom_reply.from_chat_id.as_deref(), Some(b_task_chat.id.as_str()));
+
+    // Case 3: Dedicated thread_key with to_chat_id=None replied from unrelated task chat clears from_chat_id.
+    let unbound_dm = eng
+        .db
+        .send_mail(NewMailInput {
+            from_addr: "bot:TTKK1/minato".into(),
+            from_chat_id: Some(a_dm_chat.id.clone()),
+            to_addr: "bot:TTKK1/studio-ddk".into(),
+            to_chat_id: None,
+            msg_type: "note".into(),
+            body: "unbound dm".into(),
+            thread_key: Some("dm:ttkk1/minato".into()),
+            wake_state: Some("pending".into()),
+            wake_mode: Some("auto".into()),
+            urgency: MailUrgency::Normal,
+            ..Default::default()
+        })
+        .unwrap();
+    let unbound_reply = eng
+        .db
+        .reply_to_mail_with_chat(&unbound_dm.id, "bot:TTKK1/studio-ddk", Some(&b_task_chat.id), "reply")
+        .unwrap();
+    assert_eq!(unbound_reply.from_chat_id, None);
+
+    let _ = std::fs::remove_dir_all(&paths.root);
+}

@@ -937,23 +937,33 @@ impl Hub {
         mail_id: Option<&str>,
         mode: WakeMode,
     ) {
+        self.ensure_mail_pending_in_db_with_note(host, mail_id, mode, None);
+    }
+
+    fn ensure_mail_pending_in_db_with_note(
+        self: &Arc<Self>,
+        host: &str,
+        mail_id: Option<&str>,
+        mode: WakeMode,
+        note: Option<&str>,
+    ) {
         let Some(mid) = mail_id else { return };
         if self.is_local_target(host) {
             let _ = self
                 .engine
                 .db
-                .ensure_mail_pending_if_unclaimed(mid, Some(mode.as_str()));
+                .ensure_mail_pending_if_unclaimed_with_note(mid, Some(mode.as_str()), note);
         } else {
-            let _ = self.route_rpc(
-                host,
-                "mail.set_wake_state",
-                json!({
-                    "mail_id": mid,
-                    "state": "pending",
-                    "mode": mode.as_str(),
-                    "only_if_unclaimed": true,
-                }),
-            );
+            let mut params = json!({
+                "mail_id": mid,
+                "state": "pending",
+                "mode": mode.as_str(),
+                "only_if_unclaimed": true,
+            });
+            if let Some(n) = note {
+                params["error"] = json!(n);
+            }
+            let _ = self.route_rpc(host, "mail.set_wake_state", params);
             self.dirty_wake_targets
                 .lock()
                 .unwrap()
@@ -1360,12 +1370,14 @@ impl Hub {
         ) {
             match state {
                 LivePaneState::Working => {
-                    self.ensure_mail_pending_in_db(
-                        &canonical_host,
-                        req.mail_id.as_deref(),
-                        effective_mode,
-                    );
                     if !req.urgency.wakes_when_working() {
+                        let note = format!("queued_busy:pane:{pid}");
+                        self.ensure_mail_pending_in_db_with_note(
+                            &canonical_host,
+                            req.mail_id.as_deref(),
+                            effective_mode,
+                            Some(&note),
+                        );
                         self.mark_bot_dirty_if_remote(&canonical_host, &req.bot_slug);
                         return WakeDeliveryReceipt {
                             status: "queued_busy".into(),
@@ -1377,6 +1389,11 @@ impl Hub {
                             error: None,
                         };
                     }
+                    self.ensure_mail_pending_in_db(
+                        &canonical_host,
+                        req.mail_id.as_deref(),
+                        effective_mode,
+                    );
                     self.notify_mail_change();
                     let is_local = self.is_local_target(&canonical_host);
                     if is_local
@@ -1490,10 +1507,12 @@ impl Hub {
                     }
                 }
                 LivePaneState::Waiting => {
-                    self.ensure_mail_pending_in_db(
+                    let note = format!("queued_waiting:pane:{pid}");
+                    self.ensure_mail_pending_in_db_with_note(
                         &canonical_host,
                         req.mail_id.as_deref(),
                         effective_mode,
+                        Some(&note),
                     );
                     self.mark_bot_dirty_if_remote(&canonical_host, &req.bot_slug);
                     return WakeDeliveryReceipt {
@@ -1686,7 +1705,12 @@ impl Hub {
             && let Some(cid) = chat_id.as_deref()
             && self.has_fresh_omp_mail_listener(&req.bot_slug, cid)
         {
-            self.ensure_mail_pending_in_db(&canonical_host, req.mail_id.as_deref(), effective_mode);
+            self.ensure_mail_pending_in_db_with_note(
+                &canonical_host,
+                req.mail_id.as_deref(),
+                effective_mode,
+                Some("queued_busy:omp_listener"),
+            );
             return WakeDeliveryReceipt {
                 status: "queued_busy".into(),
                 mode: Some("omp_extension".into()),
@@ -2253,8 +2277,19 @@ impl Hub {
             let is_local = self.is_local_target(&host);
 
             match live_pane {
-                Some((_, LivePaneState::Waiting)) => {
+                Some((pid, LivePaneState::Waiting)) => {
                     // NEVER hijack waiting_input dialogs regardless of urgency.
+                    let note = format!("queued_waiting:pane:{pid}");
+                    for m in &mails {
+                        if m.wake_error.as_deref() != Some(note.as_str()) {
+                            self.ensure_mail_pending_in_db_with_note(
+                                &host,
+                                Some(&m.id),
+                                wake_mode,
+                                Some(&note),
+                            );
+                        }
+                    }
                     continue;
                 }
                 Some((pid, LivePaneState::Working)) => {
@@ -2264,6 +2299,17 @@ impl Hub {
                         .cloned()
                         .collect();
                     if urgent.is_empty() {
+                        let note = format!("queued_busy:pane:{pid}");
+                        for m in &mails {
+                            if m.wake_error.as_deref() != Some(note.as_str()) {
+                                self.ensure_mail_pending_in_db_with_note(
+                                    &host,
+                                    Some(&m.id),
+                                    wake_mode,
+                                    Some(&note),
+                                );
+                            }
+                        }
                         continue;
                     }
                     let chat_ref = chat_opt.as_ref().map(|c| c.id.as_str()).unwrap_or("");
@@ -2456,6 +2502,18 @@ impl Hub {
                     {
                         if mails.iter().any(|m| m.parsed_urgency().wakes_when_working()) {
                             self.notify_mail_change();
+                        } else {
+                            let note = "queued_busy:omp_listener";
+                            for m in &mails {
+                                if m.wake_error.as_deref() != Some(note) {
+                                    self.ensure_mail_pending_in_db_with_note(
+                                        &host,
+                                        Some(&m.id),
+                                        wake_mode,
+                                        Some(note),
+                                    );
+                                }
+                            }
                         }
                         continue;
                     }

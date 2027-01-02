@@ -161,6 +161,15 @@ impl Db {
         mail_id: &str,
         mode: Option<&str>,
     ) -> Result<bool, String> {
+        self.ensure_mail_pending_if_unclaimed_with_note(mail_id, mode, None)
+    }
+
+    pub fn ensure_mail_pending_if_unclaimed_with_note(
+        &self,
+        mail_id: &str,
+        mode: Option<&str>,
+        note: Option<&str>,
+    ) -> Result<bool, String> {
         let conn = self.conn();
         let n = conn
             .execute(
@@ -168,13 +177,15 @@ impl Db {
                  SET wake_state = 'pending',
                      wake_mode = COALESCE(?1, wake_mode),
                      wake_error = CASE
-                         WHEN wake_error GLOB 'pause_redrive_once*' THEN wake_error
-                         ELSE NULL
+                         WHEN wake_error GLOB 'pause_redrive_once*' AND ?2 IS NULL THEN wake_error
+                         WHEN wake_error GLOB 'pause_redrive_once*' AND ?2 IS NOT NULL
+                             THEN 'pause_redrive_once: ' || ?2
+                         ELSE ?2
                      END
-                 WHERE id = ?2
+                 WHERE id = ?3
                    AND acked_at IS NULL
                    AND (wake_state IS NULL OR wake_state = 'pending')",
-                params![mode, mail_id],
+                params![mode, note, mail_id],
             )
             .map_err(|e| format!("ensure mail pending if unclaimed failed: {e}"))?;
         Ok(n > 0)
@@ -604,7 +615,8 @@ impl Db {
                     "UPDATE mail_messages
                      SET wake_state = 'in_flight',
                          wake_attempts = wake_attempts + 1,
-                         leased_at = ?1
+                         leased_at = ?1,
+                         wake_error = CASE WHEN wake_error LIKE 'queued_%' THEN NULL ELSE wake_error END
                      WHERE id = ?2 AND wake_state = 'pending' AND acked_at IS NULL",
                     params![now, mid],
                 )
@@ -868,6 +880,7 @@ impl Db {
                 params![now_unix_ms(), question_msg_id],
             );
         }
+        let orig_thread_key_clone = orig.thread_key.clone();
         let reply_thread_key = match orig.thread_key.as_deref() {
             Some(tk) if tk.starts_with("dm:") => {
                 if let Some(orig_peer) = orig.from_addr.strip_prefix("bot:")
@@ -883,10 +896,36 @@ impl Db {
             }
             _ => orig.thread_key,
         };
-        let clean_from_chat_id = from_chat_id
+        let mut clean_from_chat_id = from_chat_id
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
+        if let Some(ref sender_cid) = clean_from_chat_id.clone() {
+            let orig_to_cid = orig
+                .to_chat_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if orig_to_cid != Some(sender_cid.as_str()) {
+                let sender_chat = self.get_chat(sender_cid).ok().flatten();
+                if let Some(ocid) = orig_to_cid {
+                    if let Some(orig_chat) = self.get_chat(ocid).ok().flatten()
+                        && let Some(ref sc) = sender_chat
+                        && sc.bot_id == orig_chat.bot_id
+                        && is_dedicated_thread_key(orig_chat.thread_key.as_deref())
+                        && sc.thread_key.as_deref() != orig_chat.thread_key.as_deref()
+                    {
+                        clean_from_chat_id = Some(ocid.to_string());
+                    }
+                } else if is_dedicated_thread_key(orig_thread_key_clone.as_deref())
+                    && sender_chat
+                        .as_ref()
+                        .is_some_and(|sc| sc.kind == "task" && sc.thread_key.is_none())
+                {
+                    clean_from_chat_id = None;
+                }
+            }
+        }
         self.send_mail(NewMailInput {
             from_addr: from_addr.to_string(),
             from_chat_id: clean_from_chat_id,
@@ -1079,6 +1118,12 @@ impl Db {
             .map_err(|e| format!("commit mark_passive_mails_acked tx failed: {e}"))?;
         Ok(total)
     }
+}
+
+fn is_dedicated_thread_key(tk: Option<&str>) -> bool {
+    tk.map(str::trim).is_some_and(|s| {
+        s.starts_with("dm:") || s.starts_with("item:") || s.starts_with("group:")
+    })
 }
 
 fn row_to_mail(r: &rusqlite::Row<'_>) -> rusqlite::Result<MailMessageSummary> {

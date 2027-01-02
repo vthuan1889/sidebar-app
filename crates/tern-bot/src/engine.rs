@@ -3030,7 +3030,9 @@ impl LocalEngine {
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
                 if only_if_unclaimed && state == "pending" {
-                    let updated = self.db.ensure_mail_pending_if_unclaimed(mail_id, mode)?;
+                    let updated = self
+                        .db
+                        .ensure_mail_pending_if_unclaimed_with_note(mail_id, mode, error)?;
                     Ok(json!({ "ok": true, "updated": updated }))
                 } else {
                     self.db.set_mail_wake_state(mail_id, state, mode, error)?;
